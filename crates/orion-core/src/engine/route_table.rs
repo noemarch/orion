@@ -168,6 +168,15 @@ impl RouteTable {
             ("GET", "/api/workspace/directories") => self.directories(&query),
             ("GET", "/api/workspace/diff/files") => self.diff_files(&query),
             ("GET", "/api/workspace/diff/file") => self.diff_file(&query),
+            ("GET", "/api/git/status") => self.git_status(&query),
+            ("POST", "/api/git/stage") => self.git_action(body, GitAction::Stage),
+            ("POST", "/api/git/unstage") => self.git_action(body, GitAction::Unstage),
+            ("POST", "/api/git/stage-all") => self.git_action(body, GitAction::StageAll),
+            ("POST", "/api/git/commit") => self.git_action(body, GitAction::Commit),
+            ("POST", "/api/git/push") => self.git_action(body, GitAction::Push),
+            ("POST", "/api/git/pull") => self.git_action(body, GitAction::Pull),
+            ("POST", "/api/git/sync") => self.git_action(body, GitAction::Sync),
+            ("POST", "/api/git/create-pr") => self.git_action(body, GitAction::CreatePr),
             ("GET", "/api/fs/stat") => self.fs_stat(&query),
             ("GET", "/api/fs/file") => self.fs_file(&query),
             ("GET", "/api/fs/favicon") => self.fs_favicon(&query),
@@ -672,6 +681,82 @@ impl RouteTable {
             api_error(400, "invalid_request", "pane_id or directory is required.")
         })?;
         resolve_cwd(Some(directory))
+    }
+
+    fn git_status(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let cwd = self.diff_cwd(query)?;
+        Ok((200, crate::engine::source_control::status(&cwd)))
+    }
+
+    fn git_action(
+        &self,
+        body: &Value,
+        action: GitAction,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let cwd = self.git_cwd(body)?;
+        let mut answer = json!({ "ok": true, "action": action.name() });
+        match action {
+            GitAction::Stage => {
+                let path = git_body_str(body, "path")?;
+                crate::engine::git_actions::stage(&cwd, Path::new(path)).map_err(git_error)?;
+                answer["path"] = json!(path);
+            }
+            GitAction::Unstage => {
+                let path = git_body_str(body, "path")?;
+                crate::engine::git_actions::unstage(&cwd, Path::new(path)).map_err(git_error)?;
+                answer["path"] = json!(path);
+            }
+            GitAction::StageAll => {
+                crate::engine::git_actions::stage_all(&cwd).map_err(git_error)?;
+            }
+            GitAction::Commit => {
+                let message = git_body_str(body, "message")?;
+                crate::engine::git_actions::commit(&cwd, message).map_err(git_error)?;
+                answer["message"] = json!(message);
+            }
+            GitAction::Push => {
+                crate::engine::git_actions::push(&cwd).map_err(git_error)?;
+            }
+            GitAction::Pull => {
+                crate::engine::git_actions::pull(&cwd).map_err(git_error)?;
+            }
+            GitAction::Sync => {
+                crate::engine::git_actions::sync(&cwd).map_err(git_error)?;
+            }
+            GitAction::CreatePr => {
+                let base = git_body_str(body, "base")?;
+                let title = git_body_str(body, "title")?;
+                let pr_body = git_body_str(body, "body")?;
+                let url = create_pr_with_gh(&cwd, base, title, pr_body).map_err(git_error)?;
+                answer["url"] = json!(url);
+            }
+        }
+        answer["status"] = crate::engine::source_control::status(&cwd);
+        Ok((200, answer))
+    }
+
+    fn git_cwd(&self, body: &Value) -> std::result::Result<PathBuf, (u16, Value)> {
+        if let Some(pane_id) = body.get("pane_id").and_then(Value::as_str) {
+            return Ok(self.pane(pane_id)?.cwd.clone());
+        }
+        if let Some(workspace_id) = body.get("workspace_id").and_then(Value::as_str) {
+            let session = self.session.read();
+            let workspace = session.workspace_of(workspace_id).ok_or_else(|| {
+                api_error(404, "workspace_not_found", "That workspace is not open.")
+            })?;
+            return Ok(workspace.cwd.clone());
+        }
+        if let Some(directory) = body.get("directory").and_then(Value::as_str) {
+            return resolve_cwd(Some(directory));
+        }
+        Err(api_error(
+            400,
+            "invalid_request",
+            "pane_id, workspace_id, or directory is required.",
+        ))
     }
 
     fn fs_path(
@@ -2619,6 +2704,94 @@ fn refocus_after_close(session: &mut crate::engine::session::Session) {
     }
 }
 
+/// The closed set of git mutations the REST surface may invoke. A caller never supplies a git
+/// command: it picks one of these names and the handler picks the fixed argument array.
+enum GitAction {
+    Stage,
+    Unstage,
+    StageAll,
+    Commit,
+    Push,
+    Pull,
+    Sync,
+    CreatePr,
+}
+
+impl GitAction {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Stage => "stage",
+            Self::Unstage => "unstage",
+            Self::StageAll => "stage-all",
+            Self::Commit => "commit",
+            Self::Push => "push",
+            Self::Pull => "pull",
+            Self::Sync => "sync",
+            Self::CreatePr => "create-pr",
+        }
+    }
+}
+
+fn git_body_str<'a>(body: &'a Value, name: &str) -> std::result::Result<&'a str, (u16, Value)> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| api_error(400, "invalid_request", &format!("{name} is required.")))
+}
+
+/// Maps a helper failure to a structured status. The message is the helper's static plain-language
+/// text, so a failing `git`/`gh` can never echo stderr (and a token in it) onto the wire.
+fn git_error(error: crate::engine::git_actions::GitActionError) -> (u16, Value) {
+    use crate::engine::git_actions::GitActionError as E;
+    let code = match &error {
+        E::InvalidPath { .. } => "invalid_path",
+        E::EmptyMessage => "invalid_request",
+        E::GhUnavailable
+        | E::GhUnauthenticated
+        | E::GhRateLimited
+        | E::GhFailed
+        | E::PrUrlNotFound => "gh_unavailable",
+        E::GitUnavailable | E::GitFailed { .. } | E::InvalidRepository => "git_action_failed",
+    };
+    api_error(400, code, &error.to_string())
+}
+
+/// Runs `gh pr create` against the `gh` that `PATH` resolves to.
+///
+/// `std::process::Command` on Windows appends only `.exe` when it resolves a bare program name,
+/// so a `gh.cmd`/`gh.bat` shim (an npm- or scoop-style install, and the fake these route tests
+/// put on `PATH`) would be skipped and the real `gh.exe` used instead. Resolving the tool through
+/// [`find_in_path`] and passing its absolute path makes the shim the tool that runs, so the tests
+/// exercise the real argument building and URL parsing against a fake `gh`.
+fn create_pr_with_gh(
+    cwd: &Path,
+    base: &str,
+    title: &str,
+    body: &str,
+) -> std::result::Result<String, crate::engine::git_actions::GitActionError> {
+    use crate::engine::git_actions::{
+        CommandOutcome, CommandRunner, GitActions, SystemCommandRunner,
+    };
+
+    struct ResolvedGh(PathBuf);
+
+    impl CommandRunner for ResolvedGh {
+        fn run(&self, program: &str, args: &[String], cwd: &Path) -> CommandOutcome {
+            let program = if program == "gh" {
+                self.0.to_string_lossy().into_owned()
+            } else {
+                program.to_string()
+            };
+            SystemCommandRunner::system().run(&program, args, cwd)
+        }
+    }
+
+    match find_in_path("gh") {
+        Some(gh) => GitActions::with_runner(ResolvedGh(gh)).create_pr(cwd, base, title, body),
+        None => crate::engine::git_actions::create_pr(cwd, base, title, body),
+    }
+}
+
 pub(crate) fn api_error(status: u16, code: &str, message: &str) -> (u16, Value) {
     (
         status,
@@ -2791,6 +2964,7 @@ mod tests {
     use crate::engine::push::PushService;
     use crate::engine::session::{SessionState, Tab, Workspace};
     use crate::engine::transcript_manager::TranscriptManager;
+    use crate::engine::Engine;
 
     fn test_routes() -> RouteTable {
         let dir = std::env::temp_dir().join(format!("orion-routes-{}", Uuid::new_v4()));
@@ -3116,5 +3290,474 @@ mod tests {
             routes.http("POST", "/api/pane/restart", &json!({ "pane_id": "p-live" }));
         assert_eq!(status, 409, "a live pane cannot be restarted: {body}");
         assert_eq!(body["error"]["code"], "pane_alive");
+    }
+
+    fn git_output(cwd: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    /// Percent-encodes a path for a query value. `:` and `\` are left raw because the
+    /// route's query splitter only treats `&`, `=` and `%` as syntax.
+    fn query_value(text: &str) -> String {
+        let mut out = String::new();
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':' | b'\\')
+            {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    struct GitFixture {
+        base: PathBuf,
+        repo: PathBuf,
+        remote: PathBuf,
+    }
+
+    impl GitFixture {
+        fn new() -> Self {
+            let base = std::env::temp_dir().join(format!("orion-git-routes-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&base).expect("fixture dir");
+            let remote = base.join("remote.git");
+            let repo = base.join("work");
+            git_output(&base, &["init", "--bare", "-q", &remote.to_string_lossy()]);
+            git_output(
+                &base,
+                &[
+                    "clone",
+                    "-q",
+                    &remote.to_string_lossy(),
+                    &repo.to_string_lossy(),
+                ],
+            );
+            git_output(&repo, &["config", "user.email", "test@example.com"]);
+            git_output(&repo, &["config", "user.name", "Test"]);
+            std::fs::write(repo.join("seed.txt"), "seed\n").expect("seed");
+            git_output(&repo, &["add", "--", "seed.txt"]);
+            git_output(&repo, &["commit", "-q", "-m", "seed"]);
+            git_output(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+            Self { base, repo, remote }
+        }
+
+        fn head(&self) -> String {
+            git_output(&self.repo, &["rev-parse", "HEAD"])
+        }
+
+        fn remote_head(&self) -> String {
+            git_output(&self.remote, &["rev-parse", "HEAD"])
+        }
+
+        fn index(&self) -> String {
+            git_output(&self.repo, &["diff", "--cached", "--name-only"])
+        }
+
+        fn subject(&self) -> String {
+            git_output(&self.repo, &["log", "-1", "--pretty=%s"])
+        }
+
+        fn directory(&self) -> String {
+            self.repo.to_string_lossy().to_string()
+        }
+    }
+
+    impl Drop for GitFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn git_engine() -> Engine {
+        std::env::set_var("ORION_SKIP_LEGACY_IMPORT", "1");
+        let dir = std::env::temp_dir().join(format!("orion-git-engine-{}", Uuid::new_v4()));
+        Engine::with_store(Store::at(dir))
+    }
+
+    fn assert_action_keys(body: &Value, action: &str) {
+        let object = body
+            .as_object()
+            .unwrap_or_else(|| panic!("not an object: {body}"));
+        for key in ["ok", "action", "status"] {
+            assert!(object.contains_key(key), "missing {key}: {body}");
+        }
+        assert_eq!(body["ok"], json!(true), "action succeeded: {body}");
+        assert_eq!(body["action"], json!(action), "action name: {body}");
+        for key in [
+            "repository",
+            "entries",
+            "upstream",
+            "ahead",
+            "behind",
+            "total",
+            "truncated",
+            "unavailable",
+            "limits",
+        ] {
+            assert!(
+                body["status"]
+                    .as_object()
+                    .is_some_and(|o| o.contains_key(key)),
+                "status payload missing {key}: {body}"
+            );
+        }
+    }
+
+    /// Both create-pr tests rewrite the process `PATH`; run them one at a time so one test's
+    /// shim directory cannot be the `gh` the other resolves.
+    static GH_SHIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Prepends a directory holding a fake `gh` to the child process PATH. The original
+    /// PATH is appended so real `git` keeps resolving for concurrent tests.
+    struct PathGuard {
+        original_path: Option<std::ffi::OsString>,
+        #[cfg(windows)]
+        original_path_lower: Option<std::ffi::OsString>,
+        dir: PathBuf,
+    }
+
+    impl PathGuard {
+        fn with_gh_shim(script: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("orion-git-gh-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("shim dir");
+            #[cfg(windows)]
+            std::fs::write(dir.join("gh.cmd"), format!("@echo off\r\n{script}\r\n"))
+                .expect("gh shim");
+            #[cfg(not(windows))]
+            {
+                std::fs::write(dir.join("gh"), format!("#!/bin/sh\n{script}\n")).expect("gh shim");
+                use std::os::unix::fs::PermissionsExt;
+                let mut permissions = std::fs::metadata(dir.join("gh"))
+                    .expect("shim metadata")
+                    .permissions();
+                permissions.set_mode(0o755);
+                std::fs::set_permissions(dir.join("gh"), permissions).expect("shim executable");
+            }
+            let original_path = std::env::var_os("PATH");
+            #[cfg(windows)]
+            let original_path_lower = std::env::var_os("Path");
+            let combined = match &original_path {
+                Some(path) => format!("{};{}", dir.display(), path.to_string_lossy()),
+                None => dir.display().to_string(),
+            };
+            std::env::set_var("PATH", &combined);
+            #[cfg(windows)]
+            std::env::set_var("Path", &combined);
+            Self {
+                original_path,
+                #[cfg(windows)]
+                original_path_lower,
+                dir,
+            }
+        }
+    }
+
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            match &self.original_path {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+            #[cfg(windows)]
+            match &self.original_path_lower {
+                Some(path) => std::env::set_var("Path", path),
+                None => std::env::remove_var("Path"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn git_routes_status_returns_the_typed_payload() {
+        let fx = GitFixture::new();
+        // A file that only exists in the working tree is `untracked`. Track it, then change it,
+        // so the entry under test is the unstaged modification the assertion names.
+        std::fs::write(fx.repo.join("change.txt"), "one\ntwo\n").expect("change");
+        git_output(&fx.repo, &["add", "--", "change.txt"]);
+        git_output(&fx.repo, &["commit", "-q", "-m", "track change"]);
+        std::fs::write(fx.repo.join("change.txt"), "one\ntwo\nthree\n").expect("modify");
+        let engine = git_engine();
+        let path = format!("/api/git/status?directory={}", query_value(&fx.directory()));
+        let (status, body) = engine.http("GET", &path, &Value::Null);
+        assert_eq!(status, 200, "status failed: {body}");
+        for key in [
+            "repository",
+            "entries",
+            "upstream",
+            "ahead",
+            "behind",
+            "total",
+            "truncated",
+            "unavailable",
+            "limits",
+        ] {
+            assert!(
+                body.as_object().is_some_and(|o| o.contains_key(key)),
+                "status payload missing {key}: {body}"
+            );
+        }
+        assert_eq!(
+            body["unavailable"],
+            Value::Null,
+            "status is available: {body}"
+        );
+        assert_eq!(body["total"], json!(1), "one changed file: {body}");
+        assert_eq!(body["entries"][0]["path"], json!("change.txt"));
+        assert_eq!(body["entries"][0]["area"], json!("unstaged"));
+        assert!(
+            body["repository"]["root"].is_string(),
+            "root identity: {body}"
+        );
+        println!(
+            "QA git status total={} root={} keys={:?}",
+            body["total"],
+            body["repository"]["root"],
+            body.as_object().map(|o| o.keys().collect::<Vec<_>>())
+        );
+    }
+
+    #[test]
+    fn git_routes_status_requires_a_cwd() {
+        let engine = git_engine();
+        let (status, body) = engine.http("GET", "/api/git/status", &Value::Null);
+        assert_eq!(status, 400, "missing cwd is refused: {body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+        let (status, body) = engine.http("POST", "/api/git/commit", &json!({}));
+        assert_eq!(status, 400, "missing cwd is refused: {body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+        println!("QA missing-cwd codes: invalid_request / invalid_request");
+    }
+
+    #[test]
+    fn git_routes_stage_and_unstage_change_the_index() {
+        let fx = GitFixture::new();
+        std::fs::write(fx.repo.join("new.txt"), "hello\n").expect("new file");
+        let engine = git_engine();
+        let directory = fx.directory();
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/stage",
+            &json!({ "directory": directory, "path": "new.txt" }),
+        );
+        assert_eq!(status, 200, "stage failed: {body}");
+        assert_action_keys(&body, "stage");
+        assert!(fx.index().contains("new.txt"), "index has the file");
+        assert!(
+            body["status"]["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| {
+                    entry["path"] == json!("new.txt") && entry["area"] == json!("staged")
+                })),
+            "status payload reflects the staged file: {body}"
+        );
+        println!("QA staged index: {}", fx.index());
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/unstage",
+            &json!({ "directory": directory, "path": "new.txt" }),
+        );
+        assert_eq!(status, 200, "unstage failed: {body}");
+        assert_action_keys(&body, "unstage");
+        assert_eq!(fx.index(), "", "index is empty again");
+        assert!(
+            body["status"]["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| {
+                    entry["path"] == json!("new.txt") && entry["area"] == json!("untracked")
+                })),
+            "status payload reflects the untracked file: {body}"
+        );
+        println!("QA unstaged index: {:?}", fx.index());
+    }
+
+    #[test]
+    fn git_routes_stage_all_commit_push_pull_sync_change_real_git_state() {
+        let fx = GitFixture::new();
+        let before = fx.head();
+        std::fs::write(fx.repo.join("added.txt"), "x\n").expect("added file");
+        let engine = git_engine();
+        let directory = fx.directory();
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/stage-all",
+            &json!({ "directory": directory }),
+        );
+        assert_eq!(status, 200, "stage-all failed: {body}");
+        assert_action_keys(&body, "stage-all");
+        assert!(
+            fx.index().contains("added.txt"),
+            "stage-all filled the index"
+        );
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/commit",
+            &json!({ "directory": directory, "message": "route commit" }),
+        );
+        assert_eq!(status, 200, "commit failed: {body}");
+        assert_action_keys(&body, "commit");
+        assert_eq!(fx.subject(), "route commit", "message was used");
+        assert_ne!(fx.head(), before, "HEAD moved");
+
+        let (status, body) =
+            engine.http("POST", "/api/git/push", &json!({ "directory": directory }));
+        assert_eq!(status, 200, "push failed: {body}");
+        assert_action_keys(&body, "push");
+        assert_eq!(fx.remote_head(), fx.head(), "remote ref moved to HEAD");
+
+        for action in ["pull", "sync"] {
+            let (status, body) = engine.http(
+                "POST",
+                &format!("/api/git/{action}"),
+                &json!({ "directory": directory }),
+            );
+            assert_eq!(status, 200, "{action} failed: {body}");
+            assert_action_keys(&body, action);
+        }
+        assert_eq!(
+            fx.head(),
+            fx.remote_head(),
+            "sync left the branches aligned"
+        );
+        println!(
+            "QA HEAD_BEFORE={before} HEAD_AFTER={} REMOTE={} SUBJECT={}",
+            fx.head(),
+            fx.remote_head(),
+            fx.subject()
+        );
+    }
+
+    #[test]
+    fn git_routes_rejects_a_path_outside_the_repository() {
+        let fx = GitFixture::new();
+        let before_head = fx.head();
+        let before_index = fx.index();
+        let outside = fx.base.join("outside.txt");
+        std::fs::write(&outside, "nope\n").expect("outside file");
+        let engine = git_engine();
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/stage",
+            &json!({
+                "directory": fx.directory(),
+                "path": outside.to_string_lossy(),
+            }),
+        );
+        assert_eq!(status, 400, "foreign path refused: {body}");
+        assert_eq!(body["error"]["code"], "invalid_path", "{body}");
+        assert_eq!(fx.head(), before_head, "HEAD unchanged");
+        assert_eq!(fx.index(), before_index, "index unchanged");
+        println!("QA foreign-path error: {}", body["error"]["code"]);
+    }
+
+    #[test]
+    fn git_routes_rejects_an_injected_git_failure() {
+        let fx = GitFixture::new();
+        let before_head = fx.head();
+        let before_index = fx.index();
+        let not_a_repo = fx.base.join("not-a-repo");
+        std::fs::create_dir_all(&not_a_repo).expect("non-repo directory");
+        let engine = git_engine();
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/commit",
+            &json!({
+                "directory": not_a_repo.to_string_lossy(),
+                "message": "must not run",
+            }),
+        );
+        assert_eq!(status, 400, "git failure is a status: {body}");
+        assert_eq!(body["error"]["code"], "git_action_failed", "{body}");
+        assert_eq!(fx.head(), before_head, "HEAD unchanged");
+        assert_eq!(fx.index(), before_index, "index unchanged");
+        println!("QA injected git failure: {}", body["error"]["code"]);
+    }
+
+    #[test]
+    fn git_routes_create_pr_returns_only_the_parsed_url() {
+        let fx = GitFixture::new();
+        let _serial = GH_SHIM_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = PathGuard::with_gh_shim(
+            "echo Creating pull request... & echo https://example.invalid/acme/widgets/pull/7",
+        );
+        let engine = git_engine();
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/create-pr",
+            &json!({
+                "directory": fx.directory(),
+                "base": "main",
+                "title": "Route title",
+                "body": "Route body",
+            }),
+        );
+        assert_eq!(status, 200, "create-pr failed: {body}");
+        assert_action_keys(&body, "create-pr");
+        assert!(
+            body.as_object().is_some_and(|o| o.contains_key("url")),
+            "create-pr carries a url: {body}"
+        );
+        assert_eq!(
+            body["url"],
+            json!("https://example.invalid/acme/widgets/pull/7"),
+            "only the parsed URL is returned: {body}"
+        );
+        println!("QA create-pr url: {}", body["url"]);
+    }
+
+    #[test]
+    fn git_routes_create_pr_reports_gh_unavailable_without_leaking_a_token() {
+        let fx = GitFixture::new();
+        let _serial = GH_SHIM_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before_head = fx.head();
+        let before_index = fx.index();
+        let token = "ghp_RouteToken0123456789ABCDEF";
+        let _guard = PathGuard::with_gh_shim(&format!(
+            "echo error: Bad credentials for {token} 1>&2 & exit /b 1"
+        ));
+        let engine = git_engine();
+
+        let (status, body) = engine.http(
+            "POST",
+            "/api/git/create-pr",
+            &json!({
+                "directory": fx.directory(),
+                "base": "main",
+                "title": "Route title",
+                "body": "Route body",
+            }),
+        );
+        assert_eq!(status, 400, "failing gh is a status: {body}");
+        assert_eq!(body["error"]["code"], "gh_unavailable", "{body}");
+        let text = body.to_string();
+        assert!(
+            !text.contains(token),
+            "token leaked into the response: {text}"
+        );
+        assert_eq!(fx.head(), before_head, "HEAD unchanged");
+        assert_eq!(fx.index(), before_index, "index unchanged");
+        println!("QA gh failure code: {}", body["error"]["code"]);
     }
 }

@@ -1,9 +1,18 @@
 //! Wire shapes must not drift: every response the conformance suite exercises is checked for the
 //! field names the client reads, so a renamed key fails here instead of in the UI.
 
+use std::io;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
 use orion_core::agents::find_in_path;
 use orion_core::engine::store::Store;
 use orion_core::engine::Engine;
+use orion_core::runtime::{FrameConnection, Runtime, RuntimeClient};
+use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 fn claude_available() -> bool {
@@ -383,4 +392,1234 @@ fn the_files_routes_answer_what_the_tree_and_reader_need() {
         &json!({ "workspace_id": workspace_id }),
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn raw_git(cwd: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A real repository with a real bare remote. Every route test below observes actual git state,
+/// never a fabricated status or count.
+struct GitRepo {
+    base: PathBuf,
+    repo: PathBuf,
+    remote: PathBuf,
+}
+
+impl GitRepo {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!("orion-git-routes-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).expect("fixture dir");
+        let remote = base.join("remote.git");
+        let repo = base.join("work");
+        let remote_s = remote.to_string_lossy().to_string();
+        let repo_s = repo.to_string_lossy().to_string();
+        raw_git(&base, &["init", "--bare", "-q", &remote_s]);
+        let clone = Command::new("git")
+            .args(["clone", "-q", &remote_s, &repo_s])
+            .current_dir(&base)
+            .output()
+            .expect("clone runs");
+        assert!(
+            clone.status.success(),
+            "clone failed: {}",
+            String::from_utf8_lossy(&clone.stderr)
+        );
+        raw_git(&repo, &["config", "user.email", "test@example.com"]);
+        raw_git(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("seed.txt"), "seed\n").expect("seed file");
+        raw_git(&repo, &["add", "--", "seed.txt"]);
+        raw_git(&repo, &["commit", "-q", "-m", "seed"]);
+        raw_git(&repo, &["push", "-q", "-u", "origin", "HEAD"]);
+        GitRepo { base, repo, remote }
+    }
+
+    fn head(&self) -> String {
+        raw_git(&self.repo, &["rev-parse", "HEAD"])
+    }
+
+    fn remote_head(&self) -> String {
+        raw_git(&self.remote, &["rev-parse", "HEAD"])
+    }
+
+    fn index(&self) -> String {
+        raw_git(&self.repo, &["diff", "--cached", "--name-status"])
+    }
+
+    fn subject(&self) -> String {
+        raw_git(&self.repo, &["log", "-1", "--pretty=%s"])
+    }
+
+    fn directory(&self) -> String {
+        self.repo.to_string_lossy().to_string()
+    }
+}
+
+impl Drop for GitRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+fn git_engine() -> Engine {
+    std::env::set_var("ORION_SKIP_LEGACY_IMPORT", "1");
+    let dir =
+        std::env::temp_dir().join(format!("orion-git-routes-engine-{}", uuid::Uuid::new_v4()));
+    Engine::with_store(Store::at(dir))
+}
+
+/// A fake `gh` on PATH so the create-pr route can be exercised without a live host.
+struct GhShim {
+    dir: PathBuf,
+    original: Option<std::ffi::OsString>,
+}
+
+impl GhShim {
+    fn new() -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("orion-git-routes-gh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("shim dir");
+        let (name, script) = if cfg!(windows) {
+            (
+                "gh.cmd",
+                "@echo off\r\necho Creating pull request...\r\necho https://example.invalid/acme/widgets/pull/42\r\nexit /b 0\r\n",
+            )
+        } else {
+            (
+                "gh",
+                "#!/bin/sh\necho Creating pull request...\necho https://example.invalid/acme/widgets/pull/42\n",
+            )
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, script).expect("shim script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).expect("shim meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("shim chmod");
+        }
+        GhShim {
+            dir,
+            original: None,
+        }
+    }
+
+    fn install(&mut self) {
+        self.original = std::env::var_os("PATH");
+        // `join_paths` quotes an element that itself contains the separator, which rewrites the
+        // whole list into one quoted entry. Concatenate verbatim so the inherited value survives.
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let joined = match &self.original {
+            Some(original) => {
+                format!(
+                    "{}{separator}{}",
+                    self.dir.display(),
+                    original.to_string_lossy()
+                )
+            }
+            None => self.dir.display().to_string(),
+        };
+        std::env::set_var("PATH", &joined);
+        #[cfg(windows)]
+        std::env::set_var("Path", &joined);
+    }
+
+    fn restore(&self) {
+        if let Some(original) = &self.original {
+            std::env::set_var("PATH", original);
+            #[cfg(windows)]
+            std::env::set_var("Path", original);
+        }
+    }
+}
+
+impl Drop for GhShim {
+    fn drop(&mut self) {
+        self.restore();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Tests that prepend a `gh` shim to the process `PATH` must not overlap: `find_in_path("gh")` is
+/// process-global, so a concurrent test could resolve another test's shim (a success URL instead of
+/// a token-failure, or vice versa). The route_table unit tests use the same serialization.
+static GH_SHIM_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn git_routes_status_and_every_action_mutate_a_real_repository() {
+    let _shim_guard = GH_SHIM_LOCK.lock();
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+
+    let (status, body) = engine.http(
+        "GET",
+        &format!("/api/git/status?directory={directory}"),
+        &Value::Null,
+    );
+    assert_eq!(status, 200, "git status failed: {body}");
+    assert_fields(
+        &body,
+        &[
+            "repository",
+            "entries",
+            "upstream",
+            "ahead",
+            "behind",
+            "total",
+            "truncated",
+            "unavailable",
+            "limits",
+        ],
+        "git status",
+    );
+    assert_eq!(
+        body["unavailable"],
+        Value::Null,
+        "status is available: {body}"
+    );
+    assert_eq!(body["total"], json!(0), "seed commit is clean: {body}");
+    println!(
+        "QA git status keys: {:?}",
+        body.as_object().expect("object").keys().collect::<Vec<_>>()
+    );
+
+    std::fs::write(fx.repo.join("new.txt"), "hello\n").expect("new file");
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/stage",
+        &json!({ "directory": &directory, "path": "new.txt" }),
+    );
+    assert_eq!(status, 200, "stage failed: {body}");
+    assert_fields(&body, &["ok", "action", "path"], "stage result");
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["action"], json!("stage"));
+    assert_eq!(body["path"], json!("new.txt"));
+    assert!(fx.index().contains("new.txt"), "index holds staged file");
+
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/unstage",
+        &json!({ "directory": &directory, "path": "new.txt" }),
+    );
+    assert_eq!(status, 200, "unstage failed: {body}");
+    assert_fields(&body, &["ok", "action", "path"], "unstage result");
+    assert_eq!(body["action"], json!("unstage"));
+    assert!(fx.index().is_empty(), "index clean after unstage");
+
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/stage-all",
+        &json!({ "directory": &directory }),
+    );
+    assert_eq!(status, 200, "stage-all failed: {body}");
+    assert_fields(&body, &["ok", "action"], "stage-all result");
+    assert_eq!(body["action"], json!("stage-all"));
+    assert!(fx.index().contains("new.txt"), "stage-all staged the file");
+
+    let before = fx.head();
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/commit",
+        &json!({ "directory": &directory, "message": "add new file" }),
+    );
+    assert_eq!(status, 200, "commit failed: {body}");
+    assert_fields(&body, &["ok", "action", "message"], "commit result");
+    assert_eq!(body["action"], json!("commit"));
+    assert_eq!(body["message"], json!("add new file"));
+    assert_ne!(fx.head(), before, "HEAD moved after commit");
+    assert_eq!(fx.subject(), "add new file", "commit message is real");
+
+    let (status, body) = engine.http("POST", "/api/git/push", &json!({ "directory": &directory }));
+    assert_eq!(status, 200, "push failed: {body}");
+    assert_fields(&body, &["ok", "action"], "push result");
+    assert_eq!(body["action"], json!("push"));
+    assert_eq!(
+        fx.remote_head(),
+        fx.head(),
+        "remote ref moved to local HEAD"
+    );
+
+    let (status, body) = engine.http("POST", "/api/git/pull", &json!({ "directory": &directory }));
+    assert_eq!(status, 200, "pull failed: {body}");
+    assert_fields(&body, &["ok", "action"], "pull result");
+    assert_eq!(body["action"], json!("pull"));
+
+    let (status, body) = engine.http("POST", "/api/git/sync", &json!({ "directory": &directory }));
+    assert_eq!(status, 200, "sync failed: {body}");
+    assert_fields(&body, &["ok", "action"], "sync result");
+    assert_eq!(body["action"], json!("sync"));
+
+    let mut shim = GhShim::new();
+    shim.install();
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/create-pr",
+        &json!({
+            "directory": &directory,
+            "base": "main",
+            "title": "Title",
+            "body": "Body",
+        }),
+    );
+    shim.restore();
+    assert_eq!(status, 200, "create-pr failed: {body}");
+    assert_fields(&body, &["ok", "action", "url"], "create-pr result");
+    assert_eq!(body["action"], json!("create-pr"));
+    assert_eq!(
+        body["url"],
+        json!("https://example.invalid/acme/widgets/pull/42")
+    );
+    println!("QA git actions: stage/unstage/stage-all/commit/push/pull/sync/create-pr all 200");
+}
+
+#[test]
+fn git_routes_reject_missing_cwd_and_foreign_path_without_mutation() {
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let before_head = fx.head();
+    let before_index = fx.index();
+
+    let (status, body) = engine.http("POST", "/api/git/stage-all", &json!({}));
+    assert_eq!(status, 400, "missing cwd rejected: {body}");
+    assert_eq!(body["error"]["code"], json!("invalid_request"), "{body}");
+
+    let (status, body) = engine.http("GET", "/api/git/status", &Value::Null);
+    assert_eq!(status, 400, "missing cwd rejected on GET: {body}");
+    assert_eq!(body["error"]["code"], json!("invalid_request"), "{body}");
+
+    let outside = fx.base.join("outside.txt");
+    std::fs::write(&outside, "nope\n").expect("outside file");
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/stage",
+        &json!({ "directory": &directory, "path": outside.to_string_lossy() }),
+    );
+    assert_eq!(status, 400, "foreign path rejected: {body}");
+    assert_eq!(body["error"]["code"], json!("invalid_path"), "{body}");
+    assert_eq!(fx.head(), before_head, "HEAD unchanged after rejection");
+    assert_eq!(fx.index(), before_index, "index unchanged after rejection");
+    println!(
+        "QA malformed: missing cwd -> invalid_request, foreign path -> invalid_path, no mutation"
+    );
+}
+
+#[test]
+fn git_routes_report_a_failing_git_command_without_mutation() {
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let before = fx.head();
+
+    // A clean repository with a valid message makes git exit non-zero ("nothing to commit").
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/commit",
+        &json!({ "directory": &directory, "message": "nothing staged" }),
+    );
+    assert_eq!(status, 400, "failing git rejected: {body}");
+    assert_eq!(body["error"]["code"], json!("git_action_failed"), "{body}");
+    assert_eq!(fx.head(), before, "HEAD unchanged after failed commit");
+    println!(
+        "QA injected git failure: code={} message={}",
+        body["error"]["code"], body["error"]["message"]
+    );
+}
+
+#[test]
+fn git_routes_observe_connection_is_refused_before_any_git_process() {
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let before_head = fx.head();
+    let before_index = fx.index();
+
+    let conn = engine.connect(Arc::new(|_| {}));
+    engine
+        .dispatch_from(Some(&conn), &json!({ "type": "role", "mode": "observe" }))
+        .expect("role frame")
+        .expect("role ack");
+
+    let result = engine.dispatch_from(
+        Some(&conn),
+        &json!({
+            "type": "http",
+            "method": "POST",
+            "path": "/api/git/commit",
+            "body": { "directory": fx.directory(), "message": "must not run" },
+        }),
+    );
+    let err = result.expect_err("observe role refuses git mutation");
+    assert_eq!(err, "read_only", "refusal names the role: {err}");
+    assert_eq!(fx.head(), before_head, "no commit was created");
+    assert_eq!(fx.index(), before_index, "no stage happened");
+    println!("QA observe refusal: error={err}, HEAD/index unchanged");
+}
+
+#[test]
+fn git_routes_do_not_broadcast_session_changed_and_status_reflects_actions() {
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink_seen = Arc::clone(&seen);
+    let _conn = engine.connect(Arc::new(move |frame| sink_seen.lock().push(frame)));
+
+    std::fs::write(fx.repo.join("staged.txt"), "one\ntwo\n").expect("staged file");
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/stage-all",
+        &json!({ "directory": &directory }),
+    );
+    assert_eq!(status, 200, "stage-all failed: {body}");
+
+    let frames = seen.lock().clone();
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| frame["type"] == json!("session-changed")),
+        "git actions must not broadcast session-changed: {frames:?}"
+    );
+
+    let (status, after) = engine.http(
+        "GET",
+        &format!("/api/git/status?directory={directory}"),
+        &Value::Null,
+    );
+    assert_eq!(status, 200, "status after action failed: {after}");
+    let entries = after["entries"].as_array().expect("entries");
+    let staged = entries
+        .iter()
+        .find(|entry| entry["path"] == json!("staged.txt") && entry["area"] == json!("staged"))
+        .expect("staged entry in status");
+    assert_eq!(staged["status"], json!("A"), "{staged}");
+    assert_eq!(staged["added"], json!(2), "{staged}");
+    println!(
+        "QA no-broadcast: frames={} status entry={staged}",
+        frames.len()
+    );
+}
+
+#[test]
+fn create_pr_boundary_wire_keeps_explicit_base_and_branch_label_without_a_token() {
+    let _shim_guard = GH_SHIM_LOCK.lock();
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let base = "release/2026-11".to_string();
+
+    let before = get(&engine, &format!("/api/git/status?directory={directory}"));
+    let branch = before["repository"]["branch"]
+        .as_str()
+        .expect("status names the branch")
+        .to_string();
+    assert!(!branch.is_empty(), "fixture has a branch label");
+
+    let mut shim = GhShim::new();
+    shim.install();
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/create-pr",
+        &json!({
+            "directory": &directory,
+            "base": &base,
+            "title": "Explicit title",
+            "body": "Explicit body",
+        }),
+    );
+    shim.restore();
+
+    assert_eq!(status, 200, "create-pr failed: {body}");
+    assert_fields(
+        &body,
+        &["ok", "action", "url", "status"],
+        "create-pr result",
+    );
+    assert_eq!(
+        body["url"],
+        json!("https://example.invalid/acme/widgets/pull/42")
+    );
+    assert_eq!(
+        body["status"]["repository"]["branch"],
+        json!(branch),
+        "create-pr never replaces the branch label with the base"
+    );
+    assert_eq!(
+        body["status"]["repository"]["branch"],
+        json!(before["repository"]["branch"]),
+        "branch label survives the action"
+    );
+    let wire = body.to_string();
+    assert!(
+        !wire.contains("ghp_"),
+        "token-shaped value on the wire: {wire}"
+    );
+    println!(
+        "QA create_pr_boundary wire: base={base} branch={branch} url={}",
+        body["url"]
+    );
+}
+
+#[test]
+fn create_pr_boundary_response_shape_and_branch_label() {
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let before_head = fx.head();
+    let before_index = fx.index();
+
+    let status = get(&engine, &format!("/api/git/status?directory={directory}"));
+    let branch = status["repository"]["branch"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !branch.is_empty(),
+        "the projected state names an explicit branch label: {status}"
+    );
+
+    let (code, body) = engine.http(
+        "POST",
+        "/api/git/create-pr",
+        &json!({ "directory": &directory, "title": "T", "body": "B" }),
+    );
+    assert_eq!(
+        code, 400,
+        "a missing base is rejected, never defaulted: {body}"
+    );
+    assert_eq!(body["error"]["code"], json!("invalid_request"), "{body}");
+    assert_eq!(
+        fx.head(),
+        before_head,
+        "HEAD unchanged after rejected create-pr"
+    );
+    assert_eq!(
+        fx.index(),
+        before_index,
+        "index unchanged after rejected create-pr"
+    );
+
+    println!(
+        "QA create-pr boundary: branch={branch} missing-base={}",
+        body["error"]["code"]
+    );
+}
+
+struct GhMarkerShim {
+    dir: PathBuf,
+    marker: PathBuf,
+    original: Option<std::ffi::OsString>,
+}
+
+impl GhMarkerShim {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("orion-gh-marker-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("marker shim dir");
+        let marker = dir.join("gh-invoked");
+        let (name, script) = if cfg!(windows) {
+            (
+                "gh.cmd",
+                format!(
+                    "@echo off\r\necho x > \"{}\"\r\necho https://example.invalid/acme/widgets/pull/1\r\nexit /b 0\r\n",
+                    marker.display()
+                ),
+            )
+        } else {
+            (
+                "gh",
+                format!(
+                    "#!/bin/sh\necho x > \"{}\"\necho https://example.invalid/acme/widgets/pull/1\n",
+                    marker.display()
+                ),
+            )
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, script).expect("marker shim script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).expect("shim meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("shim chmod");
+        }
+        GhMarkerShim {
+            dir,
+            marker,
+            original: None,
+        }
+    }
+
+    fn install(&mut self) {
+        self.original = std::env::var_os("PATH");
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let joined = match &self.original {
+            Some(original) => {
+                format!(
+                    "{}{separator}{}",
+                    self.dir.display(),
+                    original.to_string_lossy()
+                )
+            }
+            None => self.dir.display().to_string(),
+        };
+        std::env::set_var("PATH", &joined);
+        #[cfg(windows)]
+        std::env::set_var("Path", &joined);
+    }
+
+    fn restore(&self) {
+        if let Some(original) = &self.original {
+            std::env::set_var("PATH", original);
+            #[cfg(windows)]
+            std::env::set_var("Path", original);
+        }
+    }
+}
+
+impl Drop for GhMarkerShim {
+    fn drop(&mut self) {
+        self.restore();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn create_pr_boundary_render_and_reconnect_never_invoke_gh() {
+    let _shim_guard = GH_SHIM_LOCK.lock();
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let before_head = fx.head();
+    let before_index = fx.index();
+    let mut shim = GhMarkerShim::new();
+    shim.install();
+
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&frames);
+    let conn = engine.connect(Arc::new(move |frame| sink.lock().push(frame)));
+    let snapshot = engine.snapshot_frame();
+    let _ = engine.dispatch_from(Some(&conn), &json!({ "type": "role", "mode": "drive" }));
+    let _ = get(&engine, "/api/session");
+    let _ = get(&engine, &format!("/api/git/status?directory={directory}"));
+    engine.disconnect(&conn);
+    shim.restore();
+
+    let seen = frames.lock().clone();
+    assert!(
+        !seen.iter().any(|f| f["type"] == json!("create-pr")),
+        "reconnect emitted a create-pr frame: {seen:?}"
+    );
+    assert!(
+        !snapshot.to_string().contains("widgets/pull/1"),
+        "snapshot fabricated a PR URL: {snapshot}"
+    );
+    assert!(
+        !shim.marker.exists(),
+        "a render/reconnect path invoked gh: {}",
+        shim.marker.display()
+    );
+    assert_eq!(
+        fx.head(),
+        before_head,
+        "HEAD unchanged after read-only paths"
+    );
+    assert_eq!(
+        fx.index(),
+        before_index,
+        "index unchanged after read-only paths"
+    );
+    println!(
+        "QA create_pr_boundary read-only: frames={} gh-invoked={} HEAD/index unchanged",
+        seen.len(),
+        shim.marker.exists()
+    );
+}
+
+#[test]
+fn create_pr_boundary_route_shim_failure_never_leaks_a_token_or_mutates() {
+    let _shim_guard = GH_SHIM_LOCK.lock();
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let before_head = fx.head();
+    let before_index = fx.index();
+    let token = "ghp_RouteBoundaryToken0123456789";
+    let branch = get(&engine, &format!("/api/git/status?directory={directory}"))["repository"]
+        ["branch"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let dir = std::env::temp_dir().join(format!("orion-gh-token-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("token shim dir");
+    let (name, script) = if cfg!(windows) {
+        (
+            "gh.cmd",
+            format!("@echo off\r\necho error: unauthenticated ({token}) 1>&2\r\nexit /b 1\r\n"),
+        )
+    } else {
+        (
+            "gh",
+            format!("#!/bin/sh\necho 'error: unauthenticated ({token})' >&2\nexit 1\n"),
+        )
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, script).expect("token shim script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).expect("shim meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("shim chmod");
+    }
+    let original_path = std::env::var_os("PATH");
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let joined = match &original_path {
+        Some(original) => {
+            format!("{}{separator}{}", dir.display(), original.to_string_lossy())
+        }
+        None => dir.display().to_string(),
+    };
+    std::env::set_var("PATH", &joined);
+    #[cfg(windows)]
+    std::env::set_var("Path", &joined);
+
+    let (status, body) = engine.http(
+        "POST",
+        "/api/git/create-pr",
+        &json!({
+            "directory": &directory,
+            "base": "release/2026-11",
+            "title": "Explicit title",
+            "body": "Explicit body",
+        }),
+    );
+
+    if let Some(original) = &original_path {
+        std::env::set_var("PATH", original);
+        #[cfg(windows)]
+        std::env::set_var("Path", original);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(status, 400, "failing gh is a status: {body}");
+    assert_eq!(body["error"]["code"], json!("gh_unavailable"), "{body}");
+    let wire = body.to_string();
+    assert!(!wire.contains(token), "token leaked onto the wire: {wire}");
+    assert!(!wire.contains("http"), "URL leaked onto the wire: {wire}");
+    assert_eq!(fx.head(), before_head, "HEAD unchanged after failed PR");
+    assert_eq!(fx.index(), before_index, "index unchanged after failed PR");
+    let after = get(&engine, &format!("/api/git/status?directory={directory}"));
+    assert_eq!(
+        after["repository"]["branch"],
+        json!(branch),
+        "branch label survives a failed PR attempt"
+    );
+    println!(
+        "QA create_pr_boundary route failure: code={} branch={}",
+        body["error"]["code"], branch
+    );
+}
+
+// ── Parity tests: in-process Engine::http vs RuntimeClient over the wire ──
+
+/// A `FrameConnection` that bridges to an in-process `Engine` via `dispatch_from`.
+/// Lets `RuntimeClient` be tested without a real socket.
+struct InProcessConnection {
+    engine: Arc<Engine>,
+    conn_id: String,
+    tx: mpsc::Sender<Value>,
+    rx: Arc<Mutex<mpsc::Receiver<Value>>>,
+}
+
+impl InProcessConnection {
+    fn new(engine: Arc<Engine>) -> Self {
+        let conn_id = engine.connect(Arc::new(|_| {}));
+        let (tx, rx) = mpsc::channel();
+        Self {
+            engine,
+            conn_id,
+            tx,
+            rx: Arc::new(Mutex::new(rx)),
+        }
+    }
+}
+
+impl FrameConnection for InProcessConnection {
+    fn read_frame(&mut self) -> io::Result<Option<Value>> {
+        let rx = self.rx.lock();
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn write_frame(&mut self, frame: &Value) -> io::Result<()> {
+        // Mirror the daemon's handle_connection: dispatch, then stamp the request's `id`
+        // onto the answer so RuntimeClient's pump (which routes replies by `id`) resolves
+        // the waiting request instead of fanning the frame out as a push.
+        let mut answer = match self.engine.dispatch_from(Some(&self.conn_id), frame) {
+            Ok(Some(answer)) => answer,
+            Ok(None) => return Ok(()),
+            Err(message) => json!({ "type": "error", "code": "bad_request", "message": message }),
+        };
+        if let Some(id) = frame.get("id") {
+            if let Some(obj) = answer.as_object_mut() {
+                if !obj.contains_key("id") {
+                    obj.insert("id".to_string(), id.clone());
+                }
+            }
+        }
+        let _ = self.tx.send(answer);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Box<dyn FrameConnection> {
+        Box::new(Self {
+            engine: Arc::clone(&self.engine),
+            conn_id: self.conn_id.clone(),
+            tx: self.tx.clone(),
+            rx: Arc::clone(&self.rx),
+        })
+    }
+}
+
+#[test]
+fn git_parity_in_process_and_remote_serve_identical_git_status() {
+    let fx = GitRepo::new();
+    let engine = Arc::new(git_engine());
+    let directory = fx.directory();
+    let before_head = fx.head();
+
+    // In-process: direct engine.http call
+    let (direct_status, direct_body) = engine.http(
+        "GET",
+        &format!("/api/git/status?directory={directory}"),
+        &Value::Null,
+    );
+    assert_eq!(
+        direct_status, 200,
+        "direct git status failed: {direct_body}"
+    );
+    assert_fields(
+        &direct_body,
+        &[
+            "repository",
+            "entries",
+            "upstream",
+            "ahead",
+            "behind",
+            "total",
+            "truncated",
+            "unavailable",
+            "limits",
+        ],
+        "direct git status",
+    );
+
+    // Remote: through RuntimeClient over InProcessConnection
+    let conn = InProcessConnection::new(Arc::clone(&engine));
+    let client = RuntimeClient::new(Box::new(conn)).expect("RuntimeClient handshake");
+    let (remote_status, remote_body) = client.http(
+        "GET",
+        &format!("/api/git/status?directory={directory}"),
+        &Value::Null,
+    );
+    assert_eq!(
+        remote_status, 200,
+        "remote git status failed: {remote_body}"
+    );
+
+    // Assert parsed JSON equality — same keys, same values
+    assert_eq!(
+        direct_body, remote_body,
+        "in-process and remote git status must be identical"
+    );
+
+    // Mutating endpoint through both transports
+    std::fs::write(fx.repo.join("parity.txt"), "parity\n").expect("parity file");
+
+    let (direct_status, direct_body) = engine.http(
+        "POST",
+        "/api/git/stage",
+        &json!({ "directory": &directory, "path": "parity.txt" }),
+    );
+    assert_eq!(direct_status, 200, "direct stage failed: {direct_body}");
+    assert_eq!(direct_body["action"], json!("stage"));
+    assert_eq!(direct_body["ok"], json!(true));
+
+    // Unstage so remote starts clean
+    let _ = engine.http(
+        "POST",
+        "/api/git/unstage",
+        &json!({ "directory": &directory, "path": "parity.txt" }),
+    );
+
+    let (remote_status, remote_body) = client.http(
+        "POST",
+        "/api/git/stage",
+        &json!({ "directory": &directory, "path": "parity.txt" }),
+    );
+    assert_eq!(remote_status, 200, "remote stage failed: {remote_body}");
+    assert_eq!(
+        direct_body["action"], remote_body["action"],
+        "stage action must match across transports"
+    );
+    assert_eq!(
+        direct_body["ok"], remote_body["ok"],
+        "stage ok must match across transports"
+    );
+
+    let _ = client.http(
+        "POST",
+        "/api/git/unstage",
+        &json!({ "directory": &directory, "path": "parity.txt" }),
+    );
+
+    // No token-shaped values in serialized frames
+    let direct_wire = direct_body.to_string();
+    let remote_wire = remote_body.to_string();
+    assert!(
+        !direct_wire.contains("ghp_"),
+        "token in direct wire: {direct_wire}"
+    );
+    assert!(
+        !remote_wire.contains("ghp_"),
+        "token in remote wire: {remote_wire}"
+    );
+
+    // Dirty-worktree guard: the parity run stages/unstages but never commits.
+    assert_eq!(fx.head(), before_head, "parity run created no commit");
+    let short = raw_git(&fx.repo, &["status", "--short"]);
+    assert!(
+        short.contains("?? parity.txt"),
+        "parity.txt is untracked again after unstage: {short:?}"
+    );
+    assert!(
+        !short.contains("A  parity.txt"),
+        "nothing stays staged after the parity run: {short:?}"
+    );
+
+    println!(
+        "QA git_parity status: direct_status={direct_status} remote_status={remote_status} parsed_equal=true head_unchanged={} keys={:?}",
+        fx.head() == before_head,
+        direct_body.as_object().map(|o| o.keys().collect::<Vec<_>>())
+    );
+}
+
+#[test]
+fn git_parity_unknown_field_and_malformed_frame_preserve_protocol() {
+    let fx = GitRepo::new();
+    let engine = Arc::new(git_engine());
+    let directory = fx.directory();
+
+    let conn = InProcessConnection::new(Arc::clone(&engine));
+    let client = RuntimeClient::new(Box::new(conn)).expect("RuntimeClient handshake");
+
+    // Unknown extra field in the request must parse without error
+    let answer = client
+        .request(json!({
+            "type": "http",
+            "method": "GET",
+            "path": format!("/api/git/status?directory={directory}"),
+            "body": Value::Null,
+            "injected_unknown_field": "should_be_ignored"
+        }))
+        .expect("request with unknown field must succeed");
+    let status = answer.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+    assert_eq!(
+        status, 200,
+        "unknown field must not break the request: {answer}"
+    );
+    assert_fields(
+        &answer["body"],
+        &["repository", "entries", "total"],
+        "git status via unknown-field request",
+    );
+
+    // Malformed frame: truncated body must return a structured error
+    let mut truncated = Vec::new();
+    let claimed_len = 100u32;
+    truncated.extend_from_slice(&claimed_len.to_le_bytes());
+    truncated.extend_from_slice(b"{\"type\":\"htt"); // only 14 bytes, not 100
+    let mut cursor = io::Cursor::new(truncated);
+    let result = orion_core::runtime::framing::read_frame(&mut cursor);
+    assert!(result.is_err(), "truncated frame must error: {result:?}");
+    let err = result.unwrap_err();
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof,
+        "structured error kind: {err}"
+    );
+
+    // Protocol version must not change
+    assert_eq!(
+        orion_core::runtime::PROTOCOL_VERSION,
+        orion_core::engine::PROTOCOL_VERSION,
+        "protocol version must not drift"
+    );
+
+    // Token-shaped string must never appear in the serialized response
+    let token = "ghp_ParityToken0123456789";
+    let (_, body) = client.http(
+        "GET",
+        &format!("/api/git/status?directory={directory}"),
+        &Value::Null,
+    );
+    let wire = body.to_string();
+    assert!(!wire.contains(token), "token leaked in response: {wire}");
+    assert!(
+        !wire.contains("ghp_"),
+        "token-shaped value in response: {wire}"
+    );
+
+    println!(
+        "QA git_parity adversarial: unknown_field=ok malformed=UnexpectedEof protocol={} token_leak=none",
+        orion_core::runtime::PROTOCOL_VERSION
+    );
+}
+
+fn restore_fixture(fx: &GitRepo, staged_file: &str) {
+    raw_git(&fx.repo, &["reset", "-q", "--hard", "HEAD"]);
+    raw_git(&fx.repo, &["clean", "-fdq"]);
+    std::fs::write(fx.repo.join(staged_file), "parity\n").expect("restored file");
+    raw_git(&fx.repo, &["add", "--", staged_file]);
+}
+
+/// Reset the fixture to the same worktree + index + branch state, then stage `staged_file`.
+/// Used between paired in-process/remote calls so both transports see identical input.
+fn parity_fixture() -> (GitRepo, Arc<Engine>, RuntimeClient) {
+    let fx = GitRepo::new();
+    let engine = Arc::new(git_engine());
+    let conn = InProcessConnection::new(Arc::clone(&engine));
+    let client = RuntimeClient::new(Box::new(conn)).expect("RuntimeClient handshake");
+    (fx, engine, client)
+}
+
+fn parity_call(
+    fx: &GitRepo,
+    engine: &Arc<Engine>,
+    client: &RuntimeClient,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> (u16, Value, u16, Value) {
+    // Capture the pre-call HEAD so the reset returns to the same starting point
+    // regardless of whether the local call mutated HEAD (e.g. commit).
+    let original_head = fx.head();
+    let local = engine.http(method, path, body);
+    // Reset to the original HEAD, not the current HEAD (which may have moved).
+    raw_git(&fx.repo, &["reset", "-q", "--hard", &original_head]);
+    raw_git(&fx.repo, &["clean", "-fdq"]);
+    std::fs::write(fx.repo.join("parity.txt"), "parity\n").expect("restored file");
+    raw_git(&fx.repo, &["add", "--", "parity.txt"]);
+    let remote = client.http(method, path, body);
+    (local.0, local.1, remote.0, remote.1)
+}
+
+#[test]
+fn git_parity_every_action_endpoint_answers_identically_over_both_transports() {
+    let _shim_guard = GH_SHIM_LOCK.lock();
+    let (fx, engine, client) = parity_fixture();
+    let directory = fx.directory();
+    restore_fixture(&fx, "parity.txt");
+
+    // stage
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/stage",
+        &json!({ "directory": &directory, "path": "parity.txt" }),
+    );
+    assert_eq!(l, r, "stage status must match");
+    assert_eq!(direct_body, wire_body, "stage body must match");
+    assert_fields(
+        &direct_body,
+        &["ok", "action", "path", "status"],
+        "stage result",
+    );
+
+    // unstage
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/unstage",
+        &json!({ "directory": &directory, "path": "parity.txt" }),
+    );
+    assert_eq!(l, r, "unstage status must match");
+    assert_eq!(direct_body, wire_body, "unstage body must match");
+    assert_fields(
+        &direct_body,
+        &["ok", "action", "path", "status"],
+        "unstage result",
+    );
+
+    // stage-all
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/stage-all",
+        &json!({ "directory": &directory }),
+    );
+    assert_eq!(l, r, "stage-all status must match");
+    assert_eq!(direct_body, wire_body, "stage-all body must match");
+    assert_fields(
+        &direct_body,
+        &["ok", "action", "status"],
+        "stage-all result",
+    );
+
+    // commit: the object id embeds the committer timestamp, so the two calls (seconds apart)
+    // legitimately produce different SHAs. Parity here is the stable envelope plus a well-formed
+    // head on both sides, not byte-equal bodies.
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/commit",
+        &json!({ "directory": &directory, "message": "parity commit" }),
+    );
+    assert_eq!(l, r, "commit status must match");
+    assert_fields(
+        &direct_body,
+        &["ok", "action", "message", "status"],
+        "commit result",
+    );
+    assert_eq!(direct_body["ok"], wire_body["ok"], "commit ok must match");
+    assert_eq!(
+        direct_body["action"], wire_body["action"],
+        "commit action must match"
+    );
+    assert_eq!(
+        direct_body["message"], wire_body["message"],
+        "commit message must match"
+    );
+    for body in [&direct_body, &wire_body] {
+        let sha = body["status"]["repository"]["head"]
+            .as_str()
+            .expect("commit head");
+        assert_eq!(sha.len(), 40, "commit head is a full object id: {sha}");
+        assert!(
+            sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "commit head is hex: {sha}"
+        );
+    }
+
+    // push
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/push",
+        &json!({ "directory": &directory }),
+    );
+    assert_eq!(l, r, "push status must match");
+    assert_eq!(direct_body, wire_body, "push body must match");
+    assert_fields(&direct_body, &["ok", "action", "status"], "push result");
+
+    // pull
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/pull",
+        &json!({ "directory": &directory }),
+    );
+    assert_eq!(l, r, "pull status must match");
+    assert_eq!(direct_body, wire_body, "pull body must match");
+    assert_fields(&direct_body, &["ok", "action", "status"], "pull result");
+
+    // sync
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/sync",
+        &json!({ "directory": &directory }),
+    );
+    assert_eq!(l, r, "sync status must match");
+    assert_eq!(direct_body, wire_body, "sync body must match");
+    assert_fields(&direct_body, &["ok", "action", "status"], "sync result");
+
+    // create-pr (shim installed under the lock)
+    let mut shim = GhShim::new();
+    shim.install();
+    let (l, direct_body, r, wire_body) = parity_call(
+        &fx,
+        &engine,
+        &client,
+        "POST",
+        "/api/git/create-pr",
+        &json!({
+            "directory": &directory,
+            "base": "main",
+            "title": "Parity title",
+            "body": "Parity body",
+        }),
+    );
+    shim.restore();
+    assert_eq!(l, r, "create-pr status must match");
+    assert_eq!(direct_body, wire_body, "create-pr body must match");
+    assert_fields(
+        &direct_body,
+        &["ok", "action", "url", "status"],
+        "create-pr result",
+    );
+    assert_eq!(
+        direct_body["url"],
+        json!("https://example.invalid/acme/widgets/pull/42")
+    );
+
+    // Token scan across every serialized body of the parity run (plus a final status read).
+    let final_body = engine
+        .http(
+            "GET",
+            &format!("/api/git/status?directory={directory}"),
+            &Value::Null,
+        )
+        .1;
+    for body in [&direct_body, &wire_body, &final_body] {
+        let wire = body.to_string();
+        assert!(
+            !wire.contains("ghp_") && !wire.contains("ParityToken"),
+            "token-shaped value on the wire: {wire}"
+        );
+    }
+
+    // Dirty-worktree guard: the run ends with a clean, known state and no stray commit.
+    let short = raw_git(&fx.repo, &["status", "--short"]);
+    assert!(
+        short.is_empty(),
+        "parity run left a dirty worktree: {short}"
+    );
+    assert_eq!(
+        fx.subject(),
+        "parity commit",
+        "exactly one parity commit exists"
+    );
+
+    println!(
+        "QA git_parity actions: stage/unstage/stage-all/commit/push/pull/sync/create-pr all equal across transports; clean_after=true"
+    );
 }

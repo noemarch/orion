@@ -173,6 +173,13 @@ impl FrameDispatch {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "http has no path".to_string())?;
                 let body = request.get("body").cloned().unwrap_or(Value::Null);
+                let mutating = !matches!(
+                    method.to_ascii_uppercase().as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                );
+                if mutating && path.starts_with("/api/git/") {
+                    self.connections.require_interact(connection)?;
+                }
                 let (status, body) = (self.http)(method, path, &body);
                 Ok(Some(json!({ "status": status, "body": body })))
             }
@@ -372,5 +379,58 @@ mod tests {
         let mut query = HashMap::new();
         query.insert("pane_id".to_string(), "p1".to_string());
         assert_eq!(query.get("pane_id").unwrap(), "p1");
+    }
+
+    #[test]
+    fn git_routes_observe_refusal_never_calls_the_http_handler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink_calls = Arc::clone(&calls);
+        let connections = Arc::new(ConnectionRegistry::new());
+        let fd = FrameDispatch::new(
+            Arc::new(SessionState::new()),
+            Arc::clone(&connections),
+            Arc::new(move |_, _, _| {
+                sink_calls.fetch_add(1, Ordering::SeqCst);
+                (200, Value::Null)
+            }),
+        );
+        let conn = connections.connect(Arc::new(|_| {}));
+        connections.set_role(&conn, Role::Observe);
+
+        let err = fd
+            .dispatch_from(
+                Some(&conn),
+                &json!({
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/api/git/commit",
+                    "body": {},
+                }),
+                "0.0.0",
+                1,
+            )
+            .expect_err("observe role refuses git mutation");
+        assert_eq!(err, "read_only", "refusal names the role: {err}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the handler that would spawn git was never called"
+        );
+
+        fd.dispatch_from(
+            Some(&conn),
+            &json!({ "type": "http", "method": "GET", "path": "/api/git/status" }),
+            "0.0.0",
+            1,
+        )
+        .expect("read-only git route is allowed")
+        .expect("answer");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a read-only git route still reaches the handler"
+        );
     }
 }
