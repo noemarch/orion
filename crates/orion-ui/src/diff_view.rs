@@ -20,7 +20,7 @@
 //! width; `app.rs` pushes the width the view actually receives in via
 //! [`ChangesView::set_available_width`].
 //!
-//! Polling: 2s timer like `ChatView` (the engine already owns `notify`
+//! Polling: 5s timer like `ChatView` (the engine already owns `notify`
 //! watchers; GPUI views poll rather than adding a second watcher to
 //! `orion-ui`), and only while visible (the Changes lens is active).
 
@@ -354,7 +354,7 @@ impl ChangesView {
         }
     }
 
-    /// Whether the 2s poll runs (the Changes lens is active).
+    /// Whether the 5s poll runs (the Changes lens is active).
     pub fn set_visible(&mut self, visible: bool) {
         if self.visible == visible {
             return;
@@ -525,6 +525,40 @@ impl ChangesView {
         self.pump_refresh(cx);
     }
 
+    /// Select the file a Source Control row names and point the comparison at
+    /// the row's area. The scope is set directly rather than through
+    /// [`Self::set_scope`] so the one patch fetch below is the only one; a path
+    /// the current list does not contain is still selected, so its patch answer
+    /// explains the absence instead of leaving a different file's patch up.
+    pub fn select_file_in_scope(
+        &mut self,
+        path: &str,
+        scope: RepoDiffScope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.last_list_body = None;
+            self.refresh();
+        }
+        let index = self
+            .list
+            .as_ref()
+            .and_then(|list| list.files.iter().position(|file| file.path == path));
+        if let Some(index) = index {
+            self.select_file_now(index, cx);
+        } else {
+            self.selected_path = Some(path.to_string());
+            self.selected_old_path = None;
+            self.patch = None;
+            self.last_patch_body = None;
+            self.error = None;
+            self.patch_error = None;
+            self.refresh_patch();
+            self.pump_refresh(cx);
+        }
+    }
+
     /// The width the parent gave this view (px); `app.rs` pushes it in during
     /// its own render so the split clamps against real room, not guesses.
     pub fn set_available_width(&mut self, width: f32) {
@@ -583,6 +617,18 @@ impl ChangesView {
     /// The patch fetch's failure, if any, in plain language.
     pub fn patch_error(&self) -> Option<&str> {
         self.patch_error.as_deref()
+    }
+
+    /// The comparison scope currently driving the list and patch fetches
+    /// (read-only; a Source Control row sets it when it selects a file).
+    pub fn scope(&self) -> RepoDiffScope {
+        self.scope
+    }
+
+    /// The path the diff column is following, including a path whose patch
+    /// answer has not arrived or is unavailable (read-only).
+    pub fn selected_path(&self) -> Option<&str> {
+        self.selected_path.as_deref()
     }
 
     /// The last changed-file list a fetch answered (read-only; the review pane
@@ -1258,6 +1304,7 @@ impl Render for ChangesView {
                     patch_column = patch_column.child(
                         div()
                             .id(self.next_row_id())
+                            .debug_selector(|| "changes-no-patch".to_string())
                             .px_3()
                             .py_2()
                             .text_size(px(12.0 * Theme::current().density_scale()))
@@ -1673,6 +1720,191 @@ mod tests {
                         "B's own answer is applied"
                     );
                 });
+            });
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_selects_diff_staged_row_sets_scope_and_path(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|_window, app| app.new(ChangesView::new));
+            cx.update(|_window, app| {
+                view.update(app, |v, cx| {
+                    v.apply_list(two_file_list());
+                    assert_eq!(v.scope, RepoDiffScope::Workspace);
+                    v.select_file_in_scope("b.rs", RepoDiffScope::Staged, cx);
+                });
+            });
+            cx.update(|_window, app| {
+                let v = view.read(app);
+                assert_eq!(
+                    v.scope,
+                    RepoDiffScope::Staged,
+                    "the row's area drives the comparison scope"
+                );
+                assert_eq!(
+                    v.selected_path.as_deref(),
+                    Some("b.rs"),
+                    "the row's file is the selection"
+                );
+                assert!(
+                    v.patch_pending(),
+                    "one patch fetch is requested for the staged file"
+                );
+                println!(
+                    "QA staged row: scope={} path={:?} patch_pending={}",
+                    v.scope.as_str(),
+                    v.selected_path.as_deref(),
+                    v.patch_pending()
+                );
+            });
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_selects_diff_stale_response_does_not_overwrite_newer_selection(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|_window, app| app.new(ChangesView::new));
+            cx.update(|_window, app| {
+                view.update(app, |v, cx| {
+                    v.apply_list(two_file_list());
+                    v.select_file_in_scope("a.rs", RepoDiffScope::Workspace, cx);
+                    v.select_file_in_scope("b.rs", RepoDiffScope::Staged, cx);
+                });
+            });
+            let patch_a = RepoDiffFilePatch::parse(&patch_json(
+                "a.rs",
+                Some("@@ -1 +1 @@\n-old\n+new\n"),
+                None,
+            ))
+            .expect("parse A");
+            cx.update(|_window, app| {
+                view.update(app, |v, _cx| {
+                    v.apply_patch_for("a.rs", patch_a);
+                    assert!(
+                        v.current_patch().is_none(),
+                        "a late answer for the old file is discarded"
+                    );
+                    assert_eq!(
+                        v.selected_path.as_deref(),
+                        Some("b.rs"),
+                        "the newer selection stands"
+                    );
+                    println!(
+                        "QA stale response: selected={:?} patch={:?}",
+                        v.selected_path.as_deref(),
+                        v.current_patch().map(|patch| patch.file.path.as_str())
+                    );
+                });
+            });
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_selects_diff_missing_path_shows_no_patch(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|_window, app| app.new(ChangesView::new));
+            cx.update(|_window, app| {
+                view.update(app, |v, cx| {
+                    v.apply_list(two_file_list());
+                    v.select_file_in_scope("gone.rs", RepoDiffScope::Staged, cx);
+                });
+            });
+            cx.update(|_window, app| {
+                let v = view.read(app);
+                assert_eq!(
+                    v.selected_path.as_deref(),
+                    Some("gone.rs"),
+                    "the missing path is selected, not a different file"
+                );
+            });
+            let no_patch = RepoDiffFilePatch::parse(&patch_json(
+                "gone.rs",
+                None,
+                Some("not in the staged list"),
+            ))
+            .expect("parse no-patch");
+            cx.update(|_window, app| {
+                view.update(app, |v, _cx| v.apply_patch_for("gone.rs", no_patch));
+            });
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, cx| {
+                view.update(cx, |v, _cx| v.set_available_width(640.0));
+                view.clone().into_any_element()
+            });
+            assert!(
+                cx.debug_bounds("changes-no-patch").is_some(),
+                "the No patch explanation is on screen"
+            );
+            cx.update(|_window, app| {
+                let v = view.read(app);
+                let patch = v.current_patch().expect("the no-patch answer");
+                assert_eq!(
+                    patch.file.path, "gone.rs",
+                    "the patch belongs to the selected path"
+                );
+                assert!(patch.patch_text().is_none(), "there is no diff text");
+                assert_eq!(patch.unavailable.as_deref(), Some("not in the staged list"));
+                println!(
+                    "QA missing path: selected={:?} unavailable={:?}",
+                    v.selected_path.as_deref(),
+                    patch.unavailable.as_deref()
+                );
+            });
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_selects_diff_list_refresh_keeps_selection_and_scroll(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|_window, app| app.new(ChangesView::new));
+            cx.update(|_window, app| {
+                view.update(app, |v, cx| {
+                    v.apply_list(two_file_list());
+                    v.select_file_in_scope("b.rs", RepoDiffScope::Staged, cx);
+                    v.patch_scroll.set_offset(point(px(0.), px(-120.0)));
+                });
+            });
+            let before = cx.update(|_window, app| {
+                let v = view.read(app);
+                (v.selected_path.clone(), v.patch_scroll.offset())
+            });
+            cx.update(|_window, app| {
+                view.update(app, |v, _cx| {
+                    v.apply_list(
+                        RepoDiffFileList::parse(&file_list_json(json!([
+                            {"path": "a.rs", "old_path": null, "status": "modified",
+                             "additions": 3, "deletions": 1, "binary": null},
+                            {"path": "b.rs", "old_path": null, "status": "added",
+                             "additions": 9, "deletions": 0, "binary": null},
+                        ])))
+                        .expect("parse"),
+                    );
+                });
+            });
+            cx.update(|_window, app| {
+                let v = view.read(app);
+                assert_eq!(
+                    v.selected_path, before.0,
+                    "the selected path survives a list refresh"
+                );
+                assert_eq!(
+                    v.patch_scroll.offset(),
+                    before.1,
+                    "the diff scroll survives a list refresh"
+                );
+                println!(
+                    "QA refresh: selected={:?} offset={:?}",
+                    v.selected_path.as_deref(),
+                    v.patch_scroll.offset()
+                );
             });
         }
     );
