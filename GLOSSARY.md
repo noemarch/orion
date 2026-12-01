@@ -74,3 +74,23 @@ _Avoid_: saved focus, previous focus handle
 #### Confirmation Dialog
 A gpui-kit alert dialog that asks whether to close a running agent or session. It keeps kit-owned focus behavior and uses a specific consequence statement and "Close" outcome verb.
 _Avoid_: custom modal, alert prompt
+
+---
+
+### Source Control
+
+#### Source Control
+The right-column mode and native GPUI panel that shows the working tree's real git state and performs git operations from explicit clicks only. It reads `GET /api/git/status` and drives the shared `ChangesView` diff without starting a second diff poll. Its primary action follows repository state through `StageAll`, `Commit`, `Push`, `Pull`, `Sync`, `CreatePr`, or `None`. See `docs/adr/0005-source-control-panel.md`.
+_Avoid_: git panel, VCS view
+
+#### Staged
+The index side of a changed path. A staged change is recorded in the index and is what a commit writes. In `GET /api/git/status` it carries `area: "staged"`.
+_Avoid_: indexed, in index
+
+#### Unstaged
+The working-tree side of a changed path that is not yet in the index. In `GET /api/git/status` it carries `area: "unstaged"`.
+_Avoid_: dirty working copy
+
+#### Untracked
+A path git has never recorded in the index or HEAD. It has no diff against HEAD, so its added lines are counted from the file itself. In `GET /api/git/status` it carries `area: "untracked"` and status `?`.
+_Avoid_: new file as a status name
