@@ -23,6 +23,8 @@ pub mod settings;
 pub mod shell_model;
 pub mod shell_picker;
 pub mod sidebar;
+pub mod source_control;
+pub mod source_control_entities;
 pub mod sprites;
 pub mod terminal;
 pub mod terminal_font;
