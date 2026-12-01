@@ -247,13 +247,33 @@ pub const REVIEW_MIN_WIDTH_PX: f32 = 320.0;
 pub const REVIEW_COLLAPSE_BREAKPOINT_PX: f32 = 1200.0;
 
 /// What the right-hand column shows. Review keeps the diff review; Transcript
-/// shows the same agent's live transcript. Pure state, so the shell can switch
-/// modes without a window and the two bodies share one column slot.
+/// shows the same agent's live transcript; Source Control shows the git status
+/// panel. Pure state, so the shell can switch modes without a window and all
+/// three bodies share one column slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightColumnMode {
     #[default]
     Review,
     Transcript,
+    SourceControl,
+}
+
+impl RightColumnMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Review => Self::Transcript,
+            Self::Transcript => Self::SourceControl,
+            Self::SourceControl => Self::Review,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Review => "Review",
+            Self::Transcript => "Transcript",
+            Self::SourceControl => "Source Control",
+        }
+    }
 }
 
 /// The three columns of the reference layout: session list, conversation, and

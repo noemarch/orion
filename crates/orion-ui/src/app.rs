@@ -34,6 +34,7 @@ use crate::shell_model::{
 };
 use crate::shell_picker::{ShellPickerEvent, ShellPickerModal};
 use crate::sidebar::{focus_search, FocusSidebarSearch, SidebarEvent, TabEntry, WorkspaceEntry};
+use crate::source_control::{SourceControl, SourceControlEvent};
 use crate::terminal::{TerminalPane, TerminalPaneEvent};
 use crate::theme::{Theme, ICON_SIZE_PX, MARK_SIZE_PX, TOUCH_TARGET_PX};
 use crate::workspace::WorkspaceSidebar;
@@ -73,6 +74,14 @@ pub struct OrionApp {
     /// The read-only transcript in the right column. It shares the focused
     /// pane with the center chat but never offers a composer or stop control.
     transcript_view: Entity<ChatView>,
+    /// The Source Control panel in the right column. It observes the same
+    /// [`ChangesView`] as Review, so its draft and row selection survive a
+    /// mode switch without being rebuilt.
+    source_control: Entity<SourceControl>,
+    /// The pane the Source Control panel was last wired to. A pane whose PTY
+    /// handle is not available yet still gets its status fetched once; render
+    /// must not re-attach (and re-fetch) on every frame while it waits.
+    source_control_pane: Option<String>,
     /// Whether the left sidebar is mounted. When false the sidebar div is not
     /// mounted at all (zero width); the entity stays alive so selection and
     /// scroll survive a hide/show cycle. Distinct from the narrow-width rail.
@@ -535,6 +544,7 @@ impl OrionApp {
         let file_tree = cx.new(FileTree::new);
         let changes_view = cx.new(ChangesView::new);
         let review_pane = cx.new(|cx| ReviewPane::new(changes_view.clone(), cx));
+        let source_control = cx.new(|cx| SourceControl::new(changes_view.clone(), window, cx));
         let settings = cx.new(SettingsModal::new);
         let new_workspace = cx.new(NewWorkspaceModal::new);
         let shell_picker = cx.new(ShellPickerModal::new);
@@ -554,6 +564,8 @@ impl OrionApp {
             file_tree,
             changes_view,
             review_pane,
+            source_control,
+            source_control_pane: None,
             review_open: true,
             right_column_mode: RightColumnMode::Review,
             sidebar_open: true,
@@ -675,6 +687,16 @@ impl OrionApp {
                 this.restart_pane(pane_id.clone(), cx);
             },
         );
+        // A row click is a view event: the diff lives in the Review column, so
+        // the shell switches back to it instead of leaving the click invisible.
+        let source_control_events = app.source_control.clone();
+        let source_control_sub = cx.subscribe(
+            &source_control_events,
+            |this, _, _event: &SourceControlEvent, cx| {
+                this.right_column_mode = RightColumnMode::Review;
+                cx.notify();
+            },
+        );
         let sidebar_observe = cx.observe(&app.workspace_sidebar, |this, view, cx| {
             // The sidebar notifies on every pulse tick while a status animates.
             // Its session data is unchanged on those ticks, so skip the costly
@@ -717,6 +739,7 @@ impl OrionApp {
             chat_sub,
             split_chat_sub,
             terminal_sub,
+            source_control_sub,
             sidebar_observe,
             bounds_observe,
         ];
@@ -803,6 +826,20 @@ impl OrionApp {
         let engine = Arc::clone(&self.engine);
         if !restarted && self.attached_pane.as_deref() == Some(pane_id) {
             return;
+        }
+        // The Source Control panel shares the Changes view and the same pane,
+        // but it only needs the runtime and pane_id to fetch status — not a
+        // live PTY handle. Wire it before the pane guard so a pane without a
+        // live handle (a headless fixture, a pane that has not spawned yet)
+        // still shows repository status. Once per pane: render retries the
+        // attach while the PTY handle is missing, and each retry would spawn
+        // another status GET and race the panel's own state. Attaching only
+        // refreshes; it never dispatches the draft.
+        if self.source_control_pane.as_deref() != Some(pane_id) {
+            self.source_control_pane = Some(pane_id.to_string());
+            self.source_control.update(cx, |view, cx| {
+                view.attach(cx, Arc::clone(&engine), pane_id.to_string());
+            });
         }
         let Some(pane) = engine.pane_by_id(pane_id) else {
             return;
@@ -2339,20 +2376,10 @@ impl Render for OrionApp {
                                         .min_w(px(TOUCH_TARGET_PX))
                                         .child(
                                             Button::new("right-column-mode-button")
-                                                .label(match self.right_column_mode {
-                                                    RightColumnMode::Review => "Review",
-                                                    RightColumnMode::Transcript => "Transcript",
-                                                })
+                                                .label(self.right_column_mode.label())
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.right_column_mode =
-                                                        match this.right_column_mode {
-                                                            RightColumnMode::Review => {
-                                                                RightColumnMode::Transcript
-                                                            }
-                                                            RightColumnMode::Transcript => {
-                                                                RightColumnMode::Review
-                                                            }
-                                                        };
+                                                        this.right_column_mode.next();
                                                     cx.notify();
                                                 })),
                                         ),
@@ -2362,6 +2389,9 @@ impl Render for OrionApp {
                             RightColumnMode::Review => self.review_pane.clone().into_any_element(),
                             RightColumnMode::Transcript => {
                                 self.transcript_view.clone().into_any_element()
+                            }
+                            RightColumnMode::SourceControl => {
+                                self.source_control.clone().into_any_element()
                             }
                         }),
                 );
@@ -3115,6 +3145,21 @@ mod tests {
         machines: Value,
         machines_status: u16,
         conversation: Value,
+        git_status: Value,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl ShellFixture {
+        fn new() -> Self {
+            Self {
+                snapshot: shell_snapshot(),
+                machines: one_host(),
+                machines_status: 200,
+                conversation: tool_conversation(),
+                git_status: git_status_payload(json!([])),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
 
     impl Runtime for ShellFixture {
@@ -3123,6 +3168,10 @@ mod tests {
         }
 
         fn http(&self, method: &str, path: &str, _body: &Value) -> (u16, Value) {
+            self.calls
+                .lock()
+                .expect("calls lock")
+                .push((method.to_string(), path.to_string()));
             if method == "GET" && path == "/api/session" {
                 return (200, json!({ "snapshot": self.snapshot }));
             }
@@ -3134,6 +3183,9 @@ mod tests {
             }
             if method == "GET" && path.starts_with("/api/pane/conversation") {
                 return (200, self.conversation.clone());
+            }
+            if method == "GET" && path.starts_with("/api/git/status") {
+                return (200, self.git_status.clone());
             }
             (200, Value::Null)
         }
@@ -3211,6 +3263,43 @@ mod tests {
         })
     }
 
+    fn git_status_payload(entries: Value) -> Value {
+        json!({
+            "repository": {
+                "root": "/repo", "branch": "main", "head": "abc123",
+                "detached": false, "unborn": false,
+            },
+            "entries": entries,
+            "upstream": "origin/main",
+            "ahead": 0,
+            "behind": 0,
+            "total": entries.as_array().map_or(0, Vec::len),
+            "truncated": false,
+            "unavailable": null,
+            "limits": {
+                "max_files": 2000, "max_list_bytes": 1048576, "max_patch_bytes": 262144,
+            },
+        })
+    }
+
+    fn git_entry(path: &str, area: &str, letter: &str) -> Value {
+        json!({
+            "path": path, "old_path": null, "status": letter, "area": area,
+            "added": 3, "deleted": 1, "binary": null,
+        })
+    }
+
+    fn posts(fixture: &ShellFixture) -> Vec<String> {
+        fixture
+            .calls
+            .lock()
+            .expect("calls lock")
+            .iter()
+            .filter(|(method, _)| method == "POST")
+            .map(|(_, path)| path.clone())
+            .collect()
+    }
+
     fn open_shell(
         cx: &mut gpui_kit::TestAppContext,
         runtime: Arc<dyn Runtime>,
@@ -3235,12 +3324,7 @@ mod tests {
         fn right_column_switches_modes_and_status_counts_are_local(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let fixture = Arc::new(ShellFixture {
-                snapshot: shell_snapshot(),
-                machines: one_host(),
-                machines_status: 200,
-                conversation: tool_conversation(),
-            });
+            let fixture = Arc::new(ShellFixture::new());
             let runtime: Arc<dyn Runtime> = fixture.clone();
             let (handle, root) = open_shell(cx, Arc::clone(&runtime));
             // Only the transcript view carries this conversation; attaching it
@@ -3337,10 +3421,9 @@ mod tests {
     crate::orion_test!(
         fn a_failed_machines_read_says_hosts_are_unavailable(cx: &mut gpui_kit::TestAppContext) {
             let fixture = Arc::new(ShellFixture {
-                snapshot: shell_snapshot(),
                 machines: json!({ "machines": [] }),
                 machines_status: 500,
-                conversation: tool_conversation(),
+                ..ShellFixture::new()
             });
             let runtime: Arc<dyn Runtime> = fixture.clone();
             let (handle, _root) = open_shell(cx, runtime);
@@ -3373,12 +3456,7 @@ mod tests {
 
     crate::orion_test!(
         fn a_lens_switch_keeps_the_readers_draft(cx: &mut gpui_kit::TestAppContext) {
-            let fixture = Arc::new(ShellFixture {
-                snapshot: shell_snapshot(),
-                machines: one_host(),
-                machines_status: 200,
-                conversation: tool_conversation(),
-            });
+            let fixture = Arc::new(ShellFixture::new());
             let runtime: Arc<dyn Runtime> = fixture.clone();
             let (handle, root) = open_shell(cx, Arc::clone(&runtime));
             cx.update_window(handle, |_, _, app| {
@@ -3432,6 +3510,408 @@ mod tests {
                 }),
                 "keep this draft",
                 "a lens switch keeps the draft"
+            );
+        }
+    );
+
+    fn click_mode_button(cx: &mut gpui_kit::TestAppContext, handle: gpui_kit::AnyWindowHandle) {
+        let _ = cx.update_window(handle, |_, window, cx| {
+            window.click("right-column-mode-button", cx)
+        });
+        cx.run_until_parked();
+        let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+    }
+
+    crate::orion_test!(
+        fn source_control_mode_third_mode_renders_panel_and_control(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let fixture = Arc::new(ShellFixture {
+                git_status: git_status_payload(json!([
+                    git_entry("src/a.rs", "unstaged", "M"),
+                    git_entry("src/b.rs", "staged", "A"),
+                ])),
+                ..ShellFixture::new()
+            });
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::Review,
+                "the default mode is still Review"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find("review-column")
+                    .is_some())
+                    .expect("the window"),
+                "the right column is mounted in the default Review mode"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Review")
+                    .is_some())
+                    .expect("the window"),
+                "Review mode still names Review on the mode control"
+            );
+
+            click_mode_button(cx, handle);
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::Transcript,
+                "the first click reaches Transcript"
+            );
+            click_mode_button(cx, handle);
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::SourceControl,
+                "the second click reaches the third mode"
+            );
+
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find("review-column")
+                    .is_some())
+                    .expect("the window"),
+                "the right column stays mounted in Source Control mode"
+            );
+            let control_height = cx
+                .update_window(handle, |_, window, _| {
+                    f32::from(
+                        window
+                            .try_find("right-column-mode-control")
+                            .unwrap_or_else(|| panic!("the mode control is rendered"))
+                            .bounds()
+                            .size
+                            .height,
+                    )
+                })
+                .expect("the window");
+            assert_eq!(control_height, TOUCH_TARGET_PX, "the mode control is 44px");
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Source Control")
+                    .is_some())
+                    .expect("the window"),
+                "the control names the third mode"
+            );
+            for selector in [
+                "source-control-create-pr-blocked",
+                "source-control-stage-all",
+            ] {
+                assert!(
+                    cx.update_window(handle, |_, window, _| window.try_find(selector).is_some())
+                        .expect("the window"),
+                    "the panel renders {selector} at 1280x800"
+                );
+            }
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Create PR")
+                    .is_some())
+                    .expect("the window"),
+                "the panel's Create PR affordance is reachable"
+            );
+            assert_eq!(
+                posts(&fixture),
+                Vec::<String>::new(),
+                "reaching and rendering the panel issues no POST"
+            );
+            println!(
+                "QA source_control_mode: third mode reachable, control height={}, panel selectors present, POSTs={:?}",
+                control_height,
+                posts(&fixture)
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_row_reveals_diff_in_the_review_column(cx: &mut gpui_kit::TestAppContext) {
+            let fixture = Arc::new(ShellFixture {
+                git_status: git_status_payload(json!([git_entry("src/a.rs", "unstaged", "M")])),
+                ..ShellFixture::new()
+            });
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            click_mode_button(cx, handle);
+            click_mode_button(cx, handle);
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::SourceControl,
+                "the panel is the visible column before the click"
+            );
+
+            cx.update_window(handle, |_, window, cx| {
+                window.click("source-control-row:src/a.rs", cx)
+            })
+            .expect("the window");
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::Review,
+                "a row click reveals the diff by switching to Review"
+            );
+            assert_eq!(
+                cx.update(|app| root
+                    .read(app)
+                    .changes_view
+                    .read(app)
+                    .selected_path()
+                    .map(str::to_string)),
+                Some("src/a.rs".to_string()),
+                "the revealed diff holds the clicked path"
+            );
+            assert_eq!(
+                posts(&fixture),
+                Vec::<String>::new(),
+                "revealing a diff issues no git POST"
+            );
+            println!("QA row reveal (app): mode=Review, selected=src/a.rs, POSTs=0");
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_mode_round_trip_preserves_draft_and_selection(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let fixture = Arc::new(ShellFixture {
+                git_status: git_status_payload(json!([
+                    git_entry("src/a.rs", "unstaged", "M"),
+                    git_entry("src/b.rs", "staged", "A"),
+                ])),
+                ..ShellFixture::new()
+            });
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.update_window(handle, |_, _, app| {
+                root.update(app, |app, cx| {
+                    let list = crate::files_entities::RepoDiffFileList::parse(&json!({
+                        "repository": {
+                            "root": "/repo", "branch": "main", "head": "abc123",
+                            "detached": false, "unborn": false,
+                        },
+                        "scope": "workspace",
+                        "files": [
+                            {"path": "src/a.rs", "old_path": null, "status": "modified",
+                             "additions": 3, "deletions": 1, "binary": null},
+                            {"path": "src/b.rs", "old_path": null, "status": "added",
+                             "additions": 5, "deletions": 0, "binary": null},
+                        ],
+                        "total": 2, "truncated": false,
+                    }))
+                    .expect("parse file list");
+                    app.changes_view.update(cx, |view, cx| {
+                        view.apply_list(list);
+                        view.select_file_now(1, cx);
+                    });
+                });
+            })
+            .expect("the window");
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            let (changes_id, review_id, panel_id) = cx.update(|app| {
+                let app = root.read(app);
+                (
+                    app.changes_view.entity_id(),
+                    app.review_pane.entity_id(),
+                    app.source_control.entity_id(),
+                )
+            });
+
+            click_mode_button(cx, handle);
+            click_mode_button(cx, handle);
+            cx.update_window(handle, |_, window, cx| {
+                root.update(cx, |app, cx| {
+                    app.source_control.update(cx, |panel, cx| {
+                        panel.focus_message(window, cx);
+                    });
+                });
+            })
+            .expect("the window");
+            cx.simulate_input(handle, "keep this draft");
+            assert_eq!(
+                cx.update(|app| root.read(app).source_control.read(app).message(app)),
+                "keep this draft",
+                "the reader's words are in the Source Control draft"
+            );
+
+            click_mode_button(cx, handle);
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::Review,
+                "one click returns to Review"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find("review-column")
+                    .is_some())
+                    .expect("the window"),
+                "Review is functional after the round trip"
+            );
+            click_mode_button(cx, handle);
+            click_mode_button(cx, handle);
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::SourceControl,
+                "the third mode is reachable again"
+            );
+
+            assert_eq!(
+                cx.update(|app| root.read(app).source_control.read(app).message(app)),
+                "keep this draft",
+                "the draft survives a mode round trip"
+            );
+            let (changes_after, review_after, panel_after) = cx.update(|app| {
+                let app = root.read(app);
+                (
+                    app.changes_view.entity_id(),
+                    app.review_pane.entity_id(),
+                    app.source_control.entity_id(),
+                )
+            });
+            assert_eq!(
+                changes_id, changes_after,
+                "the shared Changes view is not rebuilt"
+            );
+            assert_eq!(review_id, review_after, "the Review pane is not rebuilt");
+            assert_eq!(
+                panel_id, panel_after,
+                "the Source Control panel is not rebuilt"
+            );
+            assert_eq!(
+                cx.update(|app| root
+                    .read(app)
+                    .changes_view
+                    .read(app)
+                    .file_list()
+                    .map_or(0, |list| list.files.len())),
+                2,
+                "the selected row's file list survives the round trip"
+            );
+            assert_eq!(
+                posts(&fixture),
+                Vec::<String>::new(),
+                "mode switches and typing never dispatch a git POST"
+            );
+            println!(
+                "QA source_control_mode: draft={:?}, changes_entity={:?}, panel_entity={:?}, files=2, POSTs={:?}",
+                cx.update(|app| root.read(app).source_control.read(app).message(app)),
+                changes_after,
+                panel_after,
+                posts(&fixture)
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_mode_no_repository_and_unborn_render_explicit_copy(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let no_repo = Arc::new(ShellFixture {
+                git_status: json!({
+                    "repository": {"root": "", "branch": null, "head": null,
+                                   "detached": false, "unborn": false},
+                    "entries": [], "upstream": null, "ahead": null, "behind": null,
+                    "total": 0, "truncated": false, "unavailable": "No repository",
+                    "limits": {"max_files": 2000, "max_list_bytes": 1048576,
+                               "max_patch_bytes": 262144},
+                }),
+                ..ShellFixture::new()
+            });
+            let runtime: Arc<dyn Runtime> = no_repo.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            click_mode_button(cx, handle);
+            click_mode_button(cx, handle);
+
+            let (ready, blocked) = cx
+                .update_window(handle, |_, window, _| {
+                    (
+                        window.try_find("source-control-create-pr").is_some(),
+                        window
+                            .try_find("source-control-create-pr-blocked")
+                            .is_some(),
+                    )
+                })
+                .expect("the window");
+            assert!(
+                blocked,
+                "a missing repository blocks Create PR (ready={ready}, blocked={blocked})"
+            );
+            assert_eq!(
+                cx.update(|app| root
+                    .read(app)
+                    .source_control
+                    .read(app)
+                    .status()
+                    .and_then(|status| status.unavailable_copy())
+                    .map(str::to_string)),
+                Some("No repository".to_string()),
+                "the parsed state names the missing repository"
+            );
+            assert_eq!(
+                posts(&no_repo),
+                Vec::<String>::new(),
+                "a missing repository sends no POST"
+            );
+            println!(
+                "QA source_control_mode: no-repo copy=No repository, POSTs={:?}",
+                posts(&no_repo)
+            );
+
+            let unborn = Arc::new(ShellFixture {
+                git_status: json!({
+                    "repository": {"root": "/repo", "branch": null, "head": null,
+                                   "detached": true, "unborn": true},
+                    "entries": [], "upstream": null, "ahead": null, "behind": null,
+                    "total": 0, "truncated": false, "unavailable": null,
+                    "limits": {"max_files": 2000, "max_list_bytes": 1048576,
+                               "max_patch_bytes": 262144},
+                }),
+                ..ShellFixture::new()
+            });
+            let runtime: Arc<dyn Runtime> = unborn.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            click_mode_button(cx, handle);
+            click_mode_button(cx, handle);
+
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find("source-control-create-pr-blocked")
+                    .is_some())
+                    .expect("the window"),
+                "an unborn HEAD blocks Create PR without a crash"
+            );
+            assert_eq!(
+                cx.update(|app| root
+                    .read(app)
+                    .source_control
+                    .read(app)
+                    .status()
+                    .and_then(|status| status.unavailable_copy())
+                    .map(str::to_string)),
+                Some("No upstream configured".to_string()),
+                "an unborn HEAD names the missing upstream instead of guessing an action"
+            );
+            assert_eq!(
+                posts(&unborn),
+                Vec::<String>::new(),
+                "an unborn HEAD sends no POST"
+            );
+            println!(
+                "QA source_control_mode: unborn copy=No upstream configured, POSTs={:?}",
+                posts(&unborn)
             );
         }
     );
