@@ -74,7 +74,10 @@ fn git_text(cwd: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// `## main...origin/main [ahead 1, behind 2]` -> upstream and the two counts.
-/// A detached or unborn header has no `...`, so every field stays null.
+/// A synced branch prints no bracket (`## main...origin/main`), so a tracked
+/// branch without counts is zero ahead and zero behind, not unknown. A detached
+/// or unborn header has no `...`, and a `[gone]` upstream has no counts, so
+/// their counts stay null rather than guessing zero.
 fn parse_branch(header: &str) -> (Option<String>, Option<u32>, Option<u32>) {
     let tracking = header.split_once("...").map(|(_, rest)| rest);
     let upstream = tracking.map(|rest| {
@@ -85,14 +88,21 @@ fn parse_branch(header: &str) -> (Option<String>, Option<u32>, Option<u32>) {
     });
     let mut ahead = None;
     let mut behind = None;
-    if let Some((_, counts)) = header.split_once(" [") {
-        for part in counts.trim_end_matches(']').split(", ") {
-            if let Some(value) = part.strip_prefix("ahead ") {
-                ahead = value.parse().ok();
-            } else if let Some(value) = part.strip_prefix("behind ") {
-                behind = value.parse().ok();
+    match header.split_once(" [") {
+        Some((_, counts)) => {
+            for part in counts.trim_end_matches(']').split(", ") {
+                if let Some(value) = part.strip_prefix("ahead ") {
+                    ahead = value.parse().ok();
+                } else if let Some(value) = part.strip_prefix("behind ") {
+                    behind = value.parse().ok();
+                }
             }
         }
+        None if tracking.is_some() => {
+            ahead = Some(0);
+            behind = Some(0);
+        }
+        None => {}
     }
     (upstream, ahead, behind)
 }
@@ -251,7 +261,7 @@ fn untracked_counts(root: &Path, entry: &Entry) -> Counts {
 
 /// Turn a parse result into the wire shape. A parse error becomes `unavailable`
 /// with no entries, never an empty list that looks like a clean repository.
-fn render(
+fn status_payload(
     repository: Value,
     parsed: Result<Porcelain, String>,
     counts: &HashMap<(String, String), Counts>,
@@ -334,7 +344,7 @@ pub fn status(cwd: &Path) -> Value {
         ],
     ) {
         Ok(bytes) => bytes,
-        Err(reason) => return render(repository, Err(reason), &HashMap::new()),
+        Err(reason) => return status_payload(repository, Err(reason), &HashMap::new()),
     };
     let parsed = parse_porcelain(&bytes);
     let mut counts = HashMap::new();
@@ -352,7 +362,7 @@ pub fn status(cwd: &Path) -> Value {
             }
         }
     }
-    render(repository, parsed, &counts)
+    status_payload(repository, parsed, &counts)
 }
 
 #[cfg(test)]
@@ -513,7 +523,7 @@ mod tests {
     #[test]
     fn conflict_letter_is_preserved() {
         let parsed = parse_porcelain(b"## main\0UU conflict.txt\0\0").expect("parse");
-        let value = render(json!({}), Ok(parsed), &HashMap::new());
+        let value = status_payload(json!({}), Ok(parsed), &HashMap::new());
         let entries = value["entries"].as_array().expect("entries");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["status"], json!("U"));
@@ -526,7 +536,7 @@ mod tests {
     fn corrupt_porcelain_is_unavailable_not_an_empty_ok_list() {
         let parsed = parse_porcelain(b"this is not porcelain\0");
         assert!(parsed.is_err(), "corrupt bytes are rejected");
-        let value = render(json!({ "root": "/r" }), parsed, &HashMap::new());
+        let value = status_payload(json!({ "root": "/r" }), parsed, &HashMap::new());
         println!("QA corrupt-porcelain status: {value}");
         assert!(
             value["unavailable"].is_string(),
@@ -557,7 +567,7 @@ mod tests {
             bytes.extend_from_slice(format!("M  file{index:04}.txt\0").as_bytes());
         }
         let parsed = parse_porcelain(&bytes).expect("parse");
-        let value = render(json!({}), Ok(parsed), &HashMap::new());
+        let value = status_payload(json!({}), Ok(parsed), &HashMap::new());
         println!(
             "QA 2001-entry status: total={} truncated={} entries={}",
             value["total"],
@@ -575,7 +585,7 @@ mod tests {
         bytes.extend(std::iter::repeat_n(b'x', 1_048_577));
         bytes.push(0);
         let parsed = parse_porcelain(&bytes).expect("parse");
-        let value = render(json!({}), Ok(parsed), &HashMap::new());
+        let value = status_payload(json!({}), Ok(parsed), &HashMap::new());
         assert_eq!(value["truncated"], json!(true));
     }
 
@@ -583,17 +593,33 @@ mod tests {
     fn branch_tracking_counts_are_parsed() {
         let parsed =
             parse_porcelain(b"## main...origin/main [ahead 2, behind 3]\0").expect("parse");
-        let value = render(json!({}), Ok(parsed), &HashMap::new());
+        let value = status_payload(json!({}), Ok(parsed), &HashMap::new());
         println!("QA branch-tracking status: {value}");
         assert_eq!(value["upstream"], json!("origin/main"));
         assert_eq!(value["ahead"], json!(2));
         assert_eq!(value["behind"], json!(3));
 
         let plain = parse_porcelain(b"## main\0").expect("parse");
-        let plain = render(json!({}), Ok(plain), &HashMap::new());
+        let plain = status_payload(json!({}), Ok(plain), &HashMap::new());
         assert_eq!(plain["upstream"], Value::Null);
         assert_eq!(plain["ahead"], Value::Null);
         assert_eq!(plain["behind"], Value::Null);
+
+        // A synced branch prints no bracket. That is zero ahead and zero behind,
+        // not an unknown count, so the panel can offer Create PR on a real sync.
+        let synced = parse_porcelain(b"## main...origin/main\0").expect("parse");
+        let synced = status_payload(json!({}), Ok(synced), &HashMap::new());
+        assert_eq!(synced["upstream"], json!("origin/main"));
+        assert_eq!(synced["ahead"], json!(0));
+        assert_eq!(synced["behind"], json!(0));
+        println!("QA synced branch: {synced}");
+
+        // A gone upstream has no counts to report; null stays null.
+        let gone = parse_porcelain(b"## main...origin/main [gone]\0").expect("parse");
+        let gone = status_payload(json!({}), Ok(gone), &HashMap::new());
+        assert_eq!(gone["upstream"], json!("origin/main"));
+        assert_eq!(gone["ahead"], Value::Null);
+        assert_eq!(gone["behind"], Value::Null);
     }
 
     #[test]
