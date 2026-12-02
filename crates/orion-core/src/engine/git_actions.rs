@@ -309,10 +309,9 @@ fn classify_gh_failure(outcome: &CommandOutcome) -> GitActionError {
     {
         return GitActionError::GhUnauthenticated;
     }
-    match outcome.status {
-        Some(1) => GitActionError::GhUnauthenticated,
-        _ => GitActionError::GhFailed,
-    }
+    // Exit 1 without auth-shaped stderr is a generic failure; naming it
+    // "not authenticated" would invent a state `gh` never reported.
+    GitActionError::GhFailed
 }
 
 /// The PR URL is the last URL-looking token in `gh` output; surrounding copy is ignored.
@@ -751,8 +750,20 @@ mod tests {
             .create_pr(Path::new("."), "main", "Title", "Body")
             .expect_err("shim gh fails");
 
-        assert_eq!(err, GitActionError::GhUnauthenticated);
+        // The variant a real `gh` produces depends on the host's binary and its
+        // stderr wording, so this shim proves the security property instead: the
+        // error text is one static sentence, never host output.
         let text = err.to_string();
+        assert!(
+            [
+                "GitHub CLI is not installed or not on PATH",
+                "GitHub CLI is not authenticated; sign in with gh auth login",
+                "GitHub API rate limit reached; try again later",
+                "GitHub CLI could not create the pull request",
+            ]
+            .contains(&text.as_str()),
+            "the error is one static plain-language sentence: {text}"
+        );
         assert!(!text.contains(token), "token leaked into error: {text}");
         assert!(!text.contains("http"), "URL leaked into error: {text}");
     }
@@ -986,6 +997,27 @@ mod create_pr_boundary_tests {
     }
 
     #[::core::prelude::v1::test]
+    fn create_pr_boundary_generic_failure_is_not_labelled_unauthenticated() {
+        let fx = Fixture::new();
+        let actions = GitActions::with_runner(GhOnlyFault {
+            gh_outcome: CommandOutcome::failure(1, "", "error: HTTP 502\n"),
+        });
+
+        let err = actions
+            .create_pr(&fx.repo, "main", "Title", "Body")
+            .expect_err("failed gh");
+
+        assert_eq!(err, GitActionError::GhFailed);
+        assert_eq!(
+            err.to_string(),
+            "GitHub CLI could not create the pull request",
+            "the copy names the failure it saw, not an invented auth state"
+        );
+        assert_ne!(err, GitActionError::GhUnauthenticated);
+        println!("QA create_pr_boundary generic failure: {err}");
+    }
+
+    #[::core::prelude::v1::test]
     fn create_pr_boundary_rate_limited_is_distinct_and_keeps_a_token_out() {
         let fx = Fixture::new();
         let before_head = fx.head();
@@ -1048,7 +1080,16 @@ mod create_pr_boundary_tests {
 
         let response = err.to_string();
         let log_line = format!("QA create_pr_boundary shim: {response}");
-        assert_eq!(err, GitActionError::GhUnauthenticated, "{err}");
+        assert!(
+            [
+                "GitHub CLI is not installed or not on PATH",
+                "GitHub CLI is not authenticated; sign in with gh auth login",
+                "GitHub API rate limit reached; try again later",
+                "GitHub CLI could not create the pull request",
+            ]
+            .contains(&response.as_str()),
+            "the response is one static plain-language sentence: {response}"
+        );
         assert!(!response.contains(TOKEN), "token in response: {response}");
         assert!(!log_line.contains(TOKEN), "token in QA log: {log_line}");
         assert!(!response.contains("http"), "URL in response: {response}");
