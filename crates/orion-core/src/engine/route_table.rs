@@ -2746,11 +2746,10 @@ fn git_error(error: crate::engine::git_actions::GitActionError) -> (u16, Value) 
     let code = match &error {
         E::InvalidPath { .. } => "invalid_path",
         E::EmptyMessage => "invalid_request",
-        E::GhUnavailable
-        | E::GhUnauthenticated
-        | E::GhRateLimited
-        | E::GhFailed
-        | E::PrUrlNotFound => "gh_unavailable",
+        E::GhUnavailable => "gh_unavailable",
+        E::GhUnauthenticated => "gh_unauthenticated",
+        E::GhRateLimited => "gh_rate_limited",
+        E::GhFailed | E::PrUrlNotFound => "gh_failed",
         E::GitUnavailable | E::GitFailed { .. } | E::InvalidRepository => "git_action_failed",
     };
     api_error(400, code, &error.to_string())
@@ -3750,7 +3749,10 @@ mod tests {
             }),
         );
         assert_eq!(status, 400, "failing gh is a status: {body}");
-        assert_eq!(body["error"]["code"], "gh_unavailable", "{body}");
+        assert_eq!(
+            body["error"]["code"], "gh_unauthenticated",
+            "bad credentials names the auth state, not a generic gh failure: {body}"
+        );
         let text = body.to_string();
         assert!(
             !text.contains(token),
@@ -3759,5 +3761,31 @@ mod tests {
         assert_eq!(fx.head(), before_head, "HEAD unchanged");
         assert_eq!(fx.index(), before_index, "index unchanged");
         println!("QA gh failure code: {}", body["error"]["code"]);
+    }
+
+    #[test]
+    fn git_error_codes_name_each_gh_failure_distinctly_and_stay_static() {
+        use crate::engine::git_actions::GitActionError as E;
+        for (error, code) in [
+            (E::GhUnavailable, "gh_unavailable"),
+            (E::GhUnauthenticated, "gh_unauthenticated"),
+            (E::GhRateLimited, "gh_rate_limited"),
+            (E::GhFailed, "gh_failed"),
+            (E::PrUrlNotFound, "gh_failed"),
+        ] {
+            let (status, body) = git_error(error.clone());
+            assert_eq!(status, 400);
+            assert_eq!(
+                body["error"]["code"],
+                json!(code),
+                "{error:?} maps to its own code"
+            );
+            assert_eq!(
+                body["error"]["message"],
+                json!(error.to_string()),
+                "the message is the helper's static sentence"
+            );
+        }
+        println!("QA git_error codes: each gh failure names its own state, static text only");
     }
 }
