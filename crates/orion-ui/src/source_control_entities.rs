@@ -91,10 +91,7 @@ pub fn count_label(entry: &SourceControlEntry) -> String {
     }
     match (entry.added, entry.deleted) {
         (Some(added), Some(deleted)) => format!("+{added} -{deleted}"),
-        _ => match entry.status {
-            RepoDiffStatus::Untracked | RepoDiffStatus::Added => "new file".to_string(),
-            _ => "no counts".to_string(),
-        },
+        _ => "no counts".to_string(),
     }
 }
 
@@ -234,33 +231,20 @@ pub fn primary_action(state: &SourceControlState) -> PrimaryAction {
     }
 }
 
-/// Outcome passed to [`message_survives_failure`].
+/// Outcome passed to [`draft_after_action`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionResult {
     Failed,
     Succeeded,
 }
 
-/// The draft a failed action leaves in the Message box, byte-for-byte.
-pub fn message_survives_failure(draft: &str, result: ActionResult) -> &str {
+/// The Message draft after an action finished: byte-for-byte unchanged when the
+/// action failed, cleared when it succeeded so the next commit starts empty.
+pub fn draft_after_action(draft: &str, result: ActionResult) -> &str {
     match result {
         ActionResult::Failed => draft,
         ActionResult::Succeeded => "",
     }
-}
-
-/// A connection lifecycle moment that must never dispatch a draft.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnectionEvent {
-    Attached,
-    Refreshed,
-    Reconnected,
-}
-
-/// Draft safety: no connection event sends anything. The draft is the user's
-/// own text, held locally until an explicit click.
-pub fn no_auto_dispatch_on_attach(_event: ConnectionEvent, _draft: &str) -> bool {
-    false
 }
 
 #[cfg(test)]
@@ -507,23 +491,45 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn status_letters_reuse_repo_diff_status_marks_and_colors() {
+    fn status_letters_keep_their_git_letters_and_theme_colors() {
         let theme = crate::theme::Theme::dark();
-        for (letter, expected) in [
-            ("A", RepoDiffStatus::Added),
-            ("D", RepoDiffStatus::Deleted),
-            ("M", RepoDiffStatus::Modified),
-            ("R", RepoDiffStatus::Renamed),
-            ("C", RepoDiffStatus::Copied),
-            ("T", RepoDiffStatus::TypeChanged),
-            ("U", RepoDiffStatus::Unmerged),
-            ("?", RepoDiffStatus::Untracked),
+        for (letter, expected_mark) in [
+            ('A', "A"),
+            ('D', "D"),
+            ('M', "M"),
+            ('R', "R"),
+            ('C', "C"),
+            ('T', "T"),
+            ('U', "U"),
+            ('?', "?"),
         ] {
-            let mapped = status_from_letter(letter.chars().next().expect("letter"));
-            assert_eq!(mapped, expected, "letter {letter}");
-            assert_eq!(mapped.mark(), expected.mark());
-            assert_eq!(mapped.mark_color(&theme), expected.mark_color(&theme));
+            let status = status_from_letter(letter);
+            assert_eq!(
+                status.mark(),
+                expected_mark,
+                "the wire letter {letter} keeps its mark"
+            );
         }
+        assert_eq!(
+            RepoDiffStatus::Added.mark_color(&theme),
+            theme.diff_add,
+            "added reads with the shared add color"
+        );
+        assert_eq!(
+            RepoDiffStatus::Deleted.mark_color(&theme),
+            theme.diff_del,
+            "deleted reads with the shared delete color"
+        );
+        assert_eq!(
+            RepoDiffStatus::Unmerged.mark_color(&theme),
+            theme.status_blocked,
+            "unmerged reads with the blocked status color"
+        );
+        assert_eq!(
+            RepoDiffStatus::Modified.mark_color(&theme),
+            theme.warning_amber,
+            "modified reads with the attention color"
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -540,6 +546,12 @@ mod tests {
         let untracked = entry("c", "untracked", "?", json!(7), json!(0));
         let untracked: SourceControlEntry = serde_json::from_value(untracked).expect("entry");
         assert_eq!(count_label(&untracked), "+7 -0");
+
+        // An untracked file with no reported counts never borrows the avoided
+        // status synonym "new file"; it names the missing counts plainly.
+        let uncounted = entry("d", "untracked", "?", Value::Null, Value::Null);
+        let uncounted: SourceControlEntry = serde_json::from_value(uncounted).expect("entry");
+        assert_eq!(count_label(&uncounted), "no counts");
     }
 
     #[::core::prelude::v1::test]
@@ -563,19 +575,18 @@ mod tests {
     #[::core::prelude::v1::test]
     fn message_survives_failed_action_bytes_unchanged() {
         let draft = "fix parsing";
-        assert_eq!(message_survives_failure(draft, ActionResult::Failed), draft);
-        assert_eq!(message_survives_failure(draft, ActionResult::Succeeded), "");
+        assert_eq!(draft_after_action(draft, ActionResult::Failed), draft);
+        assert_eq!(draft_after_action(draft, ActionResult::Succeeded), "");
     }
 
     #[::core::prelude::v1::test]
-    fn attach_never_auto_dispatches_the_draft() {
-        for event in [
-            ConnectionEvent::Attached,
-            ConnectionEvent::Refreshed,
-            ConnectionEvent::Reconnected,
-        ] {
-            assert!(!no_auto_dispatch_on_attach(event, "fix parsing"));
-        }
+    fn primary_action_labels_are_plain_language() {
+        assert_eq!(PrimaryAction::StageAll.label(), "Stage All");
+        assert_eq!(PrimaryAction::Commit.label(), "Commit");
+        assert_eq!(PrimaryAction::Push.label(), "Push");
+        assert_eq!(PrimaryAction::Pull.label(), "Pull");
+        assert_eq!(PrimaryAction::Sync.label(), "Sync");
         assert_eq!(PrimaryAction::CreatePr.label(), "Create PR");
+        assert_eq!(PrimaryAction::None.label(), "");
     }
 }

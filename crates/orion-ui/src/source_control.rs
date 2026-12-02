@@ -97,13 +97,33 @@ fn header_identity_or_none(status: &SourceControlStatus) -> Option<String> {
     }
 }
 const ACTION_ERROR: &str = "That change could not be made.";
+const PR_DRAFT_ERROR: &str = "Add a base branch, a title and a body first.";
+
+/// The explicit Create PR values the reader typed. No field is derived from
+/// the repository, so `gh pr create` only ever receives words the reader wrote.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct PrDraft<'a> {
+    base: &'a str,
+    title: &'a str,
+    body: &'a str,
+}
+
+impl PrDraft<'_> {
+    fn ready(&self) -> bool {
+        !self.base.trim().is_empty()
+            && !self.title.trim().is_empty()
+            && !self.body.trim().is_empty()
+    }
+}
 
 /// The one wire request for a primary action. `None` means there is nothing
-/// the reader asked to send: no POST is fabricated from a missing action.
+/// the reader asked to send: no POST is fabricated from a missing action or an
+/// incomplete PR draft.
 fn action_request(
     action: PrimaryAction,
     pane_id: &str,
     message: &str,
+    pr: PrDraft<'_>,
 ) -> Option<(&'static str, Value)> {
     let base = json!({ "pane_id": pane_id });
     match action {
@@ -115,7 +135,16 @@ fn action_request(
         PrimaryAction::Push => Some(("/api/git/push", base)),
         PrimaryAction::Pull => Some(("/api/git/pull", base)),
         PrimaryAction::Sync => Some(("/api/git/sync", base)),
-        PrimaryAction::CreatePr => Some(("/api/git/create-pr", base)),
+        PrimaryAction::CreatePr if pr.ready() => Some((
+            "/api/git/create-pr",
+            json!({
+                "pane_id": pane_id,
+                "base": pr.base,
+                "title": pr.title,
+                "body": pr.body,
+            }),
+        )),
+        PrimaryAction::CreatePr => None,
         PrimaryAction::None => None,
     }
 }
@@ -144,8 +173,15 @@ pub struct SourceControl {
     /// The user's words. Kept in local input state; only an explicit Commit
     /// click reads them, and no lifecycle event ever sends them.
     message: Entity<InputState>,
+    /// The user's words for Create PR: base branch, title and body. Held in
+    /// local input state like the commit draft, so only an explicit click reads
+    /// them and no lifecycle event ever sends them.
+    base: Entity<InputState>,
+    pr_title: Entity<InputState>,
+    pr_body: Entity<InputState>,
     _message_subscription: Subscription,
     _changes_subscription: Subscription,
+    _pr_subscriptions: Vec<Subscription>,
 }
 
 impl SourceControl {
@@ -160,6 +196,33 @@ impl SourceControl {
             },
         );
         let changes_subscription = cx.observe(&changes, |_panel, _changes, cx| cx.notify());
+        let base = cx.new(|cx| InputState::new(window, cx).placeholder("Base branch"));
+        let pr_title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
+        let pr_body = cx.new(|cx| InputState::new(window, cx).placeholder("PR body"));
+        let base_subscription = cx.subscribe(
+            &base,
+            |_this, _input: Entity<InputState>, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let title_subscription = cx.subscribe(
+            &pr_title,
+            |_this, _input: Entity<InputState>, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let body_subscription = cx.subscribe(
+            &pr_body,
+            |_this, _input: Entity<InputState>, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         Self {
             changes,
             engine: None,
@@ -170,8 +233,12 @@ impl SourceControl {
             loading: false,
             last_body: None,
             message,
+            base,
+            pr_title,
+            pr_body,
             _message_subscription: message_subscription,
             _changes_subscription: changes_subscription,
+            _pr_subscriptions: vec![base_subscription, title_subscription, body_subscription],
         }
     }
 
@@ -301,6 +368,31 @@ impl SourceControl {
         self.message.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    /// The three explicit Create PR values, byte-for-byte as typed.
+    fn pr_values(&self, cx: &App) -> (String, String, String) {
+        (
+            self.base.read(cx).value().to_string(),
+            self.pr_title.read(cx).value().to_string(),
+            self.pr_body.read(cx).value().to_string(),
+        )
+    }
+
+    /// The Create PR request, or `None` while the reader has not typed a base,
+    /// title and body. A blank field never becomes an empty `gh` argument.
+    fn pr_request(&self, cx: &App) -> Option<(&'static str, Value)> {
+        let (base, title, body) = self.pr_values(cx);
+        action_request(
+            PrimaryAction::CreatePr,
+            &self.pane_id,
+            "",
+            PrDraft {
+                base: &base,
+                title: &title,
+                body: &body,
+            },
+        )
+    }
+
     /// The last parsed status, for the mount's preservation and QA.
     pub fn status(&self) -> Option<&SourceControlStatus> {
         self.status.as_ref()
@@ -380,13 +472,43 @@ impl SourceControl {
                         if !matches!(this.primary_action(cx), PrimaryAction::CreatePr) {
                             return;
                         }
-                        let (path, body) =
-                            action_request(PrimaryAction::CreatePr, &this.pane_id, "")
-                                .expect("create-pr has a request");
-                        this.post(path, body, cx);
+                        match this.pr_request(cx) {
+                            Some((path, body)) => this.post(path, body, cx),
+                            None => this.error = Some(PR_DRAFT_ERROR.to_string()),
+                        }
                         cx.notify();
                     })),
             )
+    }
+
+    /// The three explicit Create PR values. They appear only while the
+    /// repository state calls for Create PR, so the panel keeps its normal
+    /// height for every other action.
+    fn render_pr_fields(&self, theme: &Theme) -> impl IntoElement {
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(theme.space_1()))
+                .child(
+                    div()
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_muted())
+                        .child(label),
+                )
+                .child(Input::new(input))
+        };
+        div()
+            .id("source-control-pr-fields")
+            .debug_selector(|| "source-control-pr-fields".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(theme.space_2()))
+            .px(px(theme.space_4()))
+            .pt(px(theme.space_2()))
+            .child(field("Base branch", &self.base))
+            .child(field("PR title", &self.pr_title))
+            .child(field("PR body", &self.pr_body))
     }
 
     fn render_message(&self, theme: &Theme) -> impl IntoElement {
@@ -431,9 +553,13 @@ impl SourceControl {
                     .h(px(TOUCH_TARGET_PX))
                     .min_h(px(TOUCH_TARGET_PX))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let (path, body) =
-                            action_request(PrimaryAction::StageAll, &this.pane_id, "")
-                                .expect("stage-all has a request");
+                        let (path, body) = action_request(
+                            PrimaryAction::StageAll,
+                            &this.pane_id,
+                            "",
+                            PrDraft::default(),
+                        )
+                        .expect("stage-all has a request");
                         this.post(path, body, cx);
                         cx.notify();
                     })),
@@ -450,10 +576,22 @@ impl SourceControl {
                     .min_h(px(TOUCH_TARGET_PX))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let action = this.primary_action(cx);
-                        if let Some((path, body)) =
-                            action_request(action, &this.pane_id, &this.message(cx))
-                        {
-                            this.post(path, body, cx);
+                        let (base, title, body) = this.pr_values(cx);
+                        match action_request(
+                            action,
+                            &this.pane_id,
+                            &this.message(cx),
+                            PrDraft {
+                                base: &base,
+                                title: &title,
+                                body: &body,
+                            },
+                        ) {
+                            Some((path, request)) => this.post(path, request, cx),
+                            None if matches!(action, PrimaryAction::CreatePr) => {
+                                this.error = Some(PR_DRAFT_ERROR.to_string());
+                            }
+                            None => {}
                         }
                         cx.notify();
                     })),
@@ -611,6 +749,7 @@ impl Render for SourceControl {
             .text_color(theme.text_primary())
             .child(self.render_header(identity, &theme))
             .child(self.render_create_pr(&theme, pr_ready, cx))
+            .when(pr_ready, |panel| panel.child(self.render_pr_fields(&theme)))
             .child(self.render_message(&theme))
             .child(self.render_actions(action, &theme, cx))
             .child(
@@ -718,7 +857,8 @@ mod tests {
     use serde_json::json;
     use std::sync::Mutex;
 
-    type FixtureCalls = Arc<Mutex<Vec<(String, String)>>>;
+    type FixtureCall = (String, String, Value);
+    type FixtureCalls = Arc<Mutex<Vec<FixtureCall>>>;
     type Fixture<'a> = (
         &'a mut gpui_kit::VisualTestContext,
         Entity<SourceControlRoot>,
@@ -729,7 +869,7 @@ mod tests {
         status_code: u16,
         status_body: Value,
         post_code: u16,
-        calls: Arc<Mutex<Vec<(String, String)>>>,
+        calls: Arc<Mutex<Vec<FixtureCall>>>,
     }
 
     impl Runtime for FixtureRuntime {
@@ -738,10 +878,11 @@ mod tests {
         }
 
         fn http(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
-            self.calls
-                .lock()
-                .expect("calls lock")
-                .push((method.to_string(), path.to_string()));
+            self.calls.lock().expect("calls lock").push((
+                method.to_string(),
+                path.to_string(),
+                body.clone(),
+            ));
             if method == "GET" && path.starts_with("/api/git/status") {
                 return if self.status_code == 200 {
                     (200, self.status_body.clone())
@@ -750,7 +891,6 @@ mod tests {
                 };
             }
             if method == "POST" && path.starts_with("/api/git/") {
-                let _ = body;
                 return (self.post_code, json!({ "ok": self.post_code == 200 }));
             }
             (200, Value::Null)
@@ -865,14 +1005,51 @@ mod tests {
         (cx, root, calls)
     }
 
-    fn posts(calls: &Arc<Mutex<Vec<(String, String)>>>) -> Vec<String> {
+    fn posts(calls: &Arc<Mutex<Vec<FixtureCall>>>) -> Vec<String> {
         calls
             .lock()
             .expect("calls lock")
             .iter()
-            .filter(|(method, _)| method == "POST")
-            .map(|(_, path)| path.clone())
+            .filter(|(method, _, _)| method == "POST")
+            .map(|(_, path, _)| path.clone())
             .collect()
+    }
+
+    /// Every POST body the panel sent, in order, for observable-contract checks.
+    fn post_bodies(calls: &Arc<Mutex<Vec<FixtureCall>>>) -> Vec<Value> {
+        calls
+            .lock()
+            .expect("calls lock")
+            .iter()
+            .filter(|(method, _, _)| method == "POST")
+            .map(|(_, _, body)| body.clone())
+            .collect()
+    }
+
+    /// Type the three explicit PR values into the panel's own inputs.
+    fn fill_pr(
+        cx: &mut gpui_kit::VisualTestContext,
+        root: &Entity<SourceControlRoot>,
+        base: &str,
+        title: &str,
+        body: &str,
+    ) {
+        cx.update(|window, app| {
+            let panel = root.read(app).view.clone();
+            panel.update(app, |panel, cx| {
+                panel
+                    .base
+                    .update(cx, |input, cx| input.set_value(base, window, cx));
+                panel
+                    .pr_title
+                    .update(cx, |input, cx| input.set_value(title, window, cx));
+                panel
+                    .pr_body
+                    .update(cx, |input, cx| input.set_value(body, window, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, app| window.render_frame(app));
     }
 
     crate::orion_test!(
@@ -1050,7 +1227,7 @@ mod tests {
         fn source_control_create_pr_is_ready_only_on_a_clean_synced_branch(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let (cx, _root, calls) = fixture(cx, 200, json!([]), 200);
+            let (cx, root, calls) = fixture(cx, 200, json!([]), 200);
             assert!(
                 cx.debug_bounds("source-control-create-pr").is_some(),
                 "a clean synced branch offers Create PR"
@@ -1060,6 +1237,11 @@ mod tests {
                     .is_none(),
                 "the ready control is not marked blocked"
             );
+            assert!(
+                cx.debug_bounds("source-control-pr-fields").is_some(),
+                "the explicit PR fields show while Create PR is the action"
+            );
+            fill_pr(cx, &root, "main", "Add the panel", "It ships.");
             let bounds = cx
                 .debug_bounds("source-control-create-pr")
                 .expect("the Create PR control");
@@ -1071,6 +1253,47 @@ mod tests {
                 vec!["/api/git/create-pr".to_string()],
                 "one click on a ready control sends exactly one create-pr POST"
             );
+            assert_eq!(
+                post_bodies(&calls),
+                vec![json!({
+                    "pane_id": "p1",
+                    "base": "main",
+                    "title": "Add the panel",
+                    "body": "It ships.",
+                })],
+                "the wire body carries the three explicit values and nothing invented"
+            );
+            println!("QA create_pr ready: one POST with explicit base/title/body");
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_create_pr_without_its_fields_sends_nothing(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            // Clean and synced, so the control is ready by repository state, but
+            // the reader has typed nothing: no blank `gh` argument is invented.
+            let (cx, root, calls) = fixture(cx, 200, json!([]), 200);
+            let bounds = cx
+                .debug_bounds("source-control-create-pr")
+                .expect("the Create PR control");
+            cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, app| window.render_frame(app));
+            assert_eq!(
+                posts(&calls).len(),
+                0,
+                "an incomplete PR draft sends no request"
+            );
+            cx.update(|_window, app| {
+                let panel = root.read(app).view.clone();
+                assert_eq!(
+                    panel.read(app).error(),
+                    Some("Add a base branch, a title and a body first."),
+                    "the reader is told which fields are missing"
+                );
+            });
+            println!("QA create_pr blank draft: 0 POSTs, plain field copy");
         }
     );
 
@@ -1100,6 +1323,85 @@ mod tests {
                 0,
                 "a blocked control sends no create-pr POST"
             );
+        }
+    );
+
+    crate::orion_test!(
+        fn source_control_create_pr_is_blocked_in_every_unready_state(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            for (name, body) in [
+                (
+                    "unborn",
+                    json!({
+                        "repository": {"root": "/repo", "branch": null, "head": null,
+                                       "detached": true, "unborn": true},
+                        "entries": [], "upstream": null, "ahead": null, "behind": null,
+                        "total": 0, "truncated": false, "unavailable": null,
+                        "limits": {"max_files": 2000, "max_list_bytes": 1048576,
+                                   "max_patch_bytes": 262144},
+                    }),
+                ),
+                (
+                    "unavailable",
+                    json!({
+                        "repository": {"root": "", "branch": null, "head": null,
+                                       "detached": false, "unborn": false},
+                        "entries": [], "upstream": null, "ahead": null, "behind": null,
+                        "total": 0, "truncated": false, "unavailable": "No repository",
+                        "limits": {"max_files": 2000, "max_list_bytes": 1048576,
+                                   "max_patch_bytes": 262144},
+                    }),
+                ),
+                (
+                    "missing-upstream",
+                    json!({
+                        "repository": {"root": "/repo", "branch": "main", "head": "abc1234",
+                                       "detached": false, "unborn": false},
+                        "entries": [], "upstream": null, "ahead": null, "behind": null,
+                        "total": 0, "truncated": false, "unavailable": null,
+                        "limits": {"max_files": 2000, "max_list_bytes": 1048576,
+                                   "max_patch_bytes": 262144},
+                    }),
+                ),
+                (
+                    "diverged",
+                    json!({
+                        "repository": {"root": "/repo", "branch": "main", "head": "abc1234",
+                                       "detached": false, "unborn": false},
+                        "entries": [], "upstream": "origin/main", "ahead": 1, "behind": 1,
+                        "total": 0, "truncated": false, "unavailable": null,
+                        "limits": {"max_files": 2000, "max_list_bytes": 1048576,
+                                   "max_patch_bytes": 262144},
+                    }),
+                ),
+            ] {
+                let (cx, _root, calls) = fixture_with_status(cx, 200, body, 200);
+                assert!(
+                    cx.debug_bounds("source-control-create-pr-blocked")
+                        .is_some(),
+                    "{name}: Create PR is blocked"
+                );
+                assert!(
+                    cx.debug_bounds("source-control-create-pr").is_none(),
+                    "{name}: no ready control is fabricated"
+                );
+                assert!(
+                    cx.debug_bounds("source-control-pr-fields").is_none(),
+                    "{name}: no PR fields for a blocked state"
+                );
+                if let Some(bounds) = cx.debug_bounds("source-control-create-pr-blocked") {
+                    cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+                    cx.run_until_parked();
+                    cx.update(|window, app| window.render_frame(app));
+                }
+                assert_eq!(
+                    posts(&calls).len(),
+                    0,
+                    "{name}: a blocked control sends nothing"
+                );
+                println!("QA create_pr blocked: {name}");
+            }
         }
     );
 
@@ -1168,7 +1470,7 @@ mod tests {
                     .lock()
                     .expect("calls lock")
                     .iter()
-                    .any(|(m, p)| m == "GET" && p.starts_with("/api/git/status")),
+                    .any(|(m, p, _)| m == "GET" && p.starts_with("/api/git/status")),
                 "the lifecycle still asks for status"
             );
         }
@@ -1435,7 +1737,7 @@ mod tests {
                 .lock()
                 .expect("calls lock")
                 .iter()
-                .filter(|(method, _)| method == "GET")
+                .filter(|(method, _, _)| method == "GET")
                 .count();
             cx.simulate_click(retry.center(), gpui_kit::Modifiers::none());
             cx.run_until_parked();
@@ -1444,7 +1746,7 @@ mod tests {
                 .lock()
                 .expect("calls lock")
                 .iter()
-                .filter(|(method, _)| method == "GET")
+                .filter(|(method, _, _)| method == "GET")
                 .count();
             assert_eq!(
                 gets_after,
@@ -1523,13 +1825,9 @@ mod tests {
         assert_eq!(count_label(parsed_entry), "no counts");
         let failed = ActionResult::Failed;
         assert_eq!(
-            crate::source_control_entities::message_survives_failure("keep  ", failed),
+            crate::source_control_entities::draft_after_action("keep  ", failed),
             "keep  "
         );
-        assert!(!crate::source_control_entities::no_auto_dispatch_on_attach(
-            crate::source_control_entities::ConnectionEvent::Attached,
-            "keep  ",
-        ));
         println!(
             "QA malformed input: error + Unknown mark {} with no panic",
             parsed_entry.status.mark()
@@ -1539,11 +1837,11 @@ mod tests {
     #[::core::prelude::v1::test]
     fn action_request_maps_every_primary_action() {
         assert_eq!(
-            action_request(PrimaryAction::StageAll, "p1", "").map(|(p, _)| p),
+            action_request(PrimaryAction::StageAll, "p1", "", PrDraft::default()).map(|(p, _)| p),
             Some("/api/git/stage-all")
         );
         assert_eq!(
-            action_request(PrimaryAction::Commit, "p1", "msg")
+            action_request(PrimaryAction::Commit, "p1", "msg", PrDraft::default())
                 .map(|(p, body)| (p, body["message"].clone())),
             Some(("/api/git/commit", json!("msg")))
         );
@@ -1551,11 +1849,34 @@ mod tests {
             (PrimaryAction::Push, "/api/git/push"),
             (PrimaryAction::Pull, "/api/git/pull"),
             (PrimaryAction::Sync, "/api/git/sync"),
-            (PrimaryAction::CreatePr, "/api/git/create-pr"),
         ] {
-            assert_eq!(action_request(action, "p1", "").map(|(p, _)| p), Some(path));
+            assert_eq!(
+                action_request(action, "p1", "", PrDraft::default()).map(|(p, _)| p),
+                Some(path)
+            );
         }
-        assert!(action_request(PrimaryAction::None, "p1", "").is_none());
-        println!("QA action mapping: seven states, None sends nothing");
+
+        // Create PR is the one action with explicit fields. An incomplete
+        // draft sends nothing; a complete one sends exactly those words.
+        let draft = PrDraft {
+            base: "main",
+            title: "Add the panel",
+            body: "It ships.",
+        };
+        assert!(action_request(PrimaryAction::CreatePr, "p1", "", PrDraft::default()).is_none());
+        assert_eq!(
+            action_request(PrimaryAction::CreatePr, "p1", "", draft),
+            Some((
+                "/api/git/create-pr",
+                json!({
+                    "pane_id": "p1",
+                    "base": "main",
+                    "title": "Add the panel",
+                    "body": "It ships.",
+                })
+            ))
+        );
+        assert!(action_request(PrimaryAction::None, "p1", "", PrDraft::default()).is_none());
+        println!("QA action mapping: seven states, None and a blank PR draft send nothing");
     }
 }
