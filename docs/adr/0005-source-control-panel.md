@@ -32,15 +32,17 @@ The panel itself is shipped in `source_control.rs`. It observes the shared `Chan
 | `Pull` | Clean tree, upstream present, behind greater than zero, ahead zero | `primary_action_clean_behind_selects_pull` |
 | `Sync` | Clean tree, upstream present, both ahead and behind greater than zero | `primary_action_clean_ahead_and_behind_selects_sync` |
 | `CreatePr` | Clean tree, upstream present, ahead and behind both zero | `primary_action_clean_synced_selects_create_pr` |
-| `None` | No repository, unavailable status, missing upstream, or unreported tracking counts | `primary_action_missing_upstream_selects_none_with_unavailable_copy` |
+| `None` | No repository, unavailable status, missing upstream, or a `[gone]` upstream with no counts | `primary_action_missing_upstream_selects_none_with_unavailable_copy` |
+
+A tracked branch that is exactly in sync prints no `[ahead N, behind N]` bracket, so `parse_branch` in `engine/source_control.rs` reads that bare tracking header as zero ahead and zero behind. Those zeros are what make `CreatePr` reachable on a genuinely synced branch; a `[gone]` upstream prints no counts either and stays null rather than guessing.
 
 `no_repository_is_unavailable_without_a_guessed_pr` covers the no-repository case as a second `None` fixture. An unavailable status never produces a guessed `CreatePr`. An unknown JSON field still parses under the same protocol version, and an unknown status letter maps to `RepoDiffStatus::Unknown` rather than a fabricated value.
 
-`action_request` in `source_control.rs` maps each state to one route. `None` maps to no request at all, so no POST is fabricated from a missing action. The panel's `post` seam is called only from click handlers.
+`action_request` in `source_control.rs` maps each state to one route. `None` maps to no request at all, so no POST is fabricated from a missing action. `CreatePr` is the one state with explicit values: the panel shows Base branch, PR title and PR body inputs, and a draft missing any one of them sends nothing and says so in plain language, so `gh pr create` never receives an empty argument. The panel's `post` seam is called only from click handlers.
 
 ## Additive `/api/git/*` contract
 
-`RouteTable::http` in `route_table.rs` owns these arms. `GET /api/git/status` takes the existing `pane_id` or `directory` query and returns the typed status payload from `engine::source_control::status`. The POST arms are `/api/git/stage`, `/api/git/unstage`, `/api/git/stage-all`, `/api/git/commit`, `/api/git/push`, `/api/git/pull`, `/api/git/sync` and `/api/git/create-pr`. `git_cwd` resolves the working directory from `pane_id`, `workspace_id` or `directory`. Each action returns `{ ok, action, ..., status }` with the same status payload, so a client reads one shape after every mutation. Failures come back through `api_error` and `git_error` with plain-language codes.
+`RouteTable::http` in `route_table.rs` owns these arms. `GET /api/git/status` takes the existing `pane_id` or `directory` query and returns the typed status payload from `engine::source_control::status`. The POST arms are `/api/git/stage`, `/api/git/unstage`, `/api/git/stage-all`, `/api/git/commit`, `/api/git/push`, `/api/git/pull`, `/api/git/sync` and `/api/git/create-pr`. `git_cwd` resolves the working directory from `pane_id`, `workspace_id` or `directory`. Each action returns `{ ok, action, ..., status }` with the same status payload, so a client reads one shape after every mutation. Failures come back through `api_error` and `git_error` with plain-language codes: `gh_unavailable`, `gh_unauthenticated`, `gh_rate_limited` and `gh_failed` each name one `gh` outcome, so the client never has to read a message to tell them apart.
 
 The `http` arm of `frame_dispatch.rs` gates runtime-wire connections. When the method is mutating and the path starts with `/api/git/`, it calls `connections.require_interact(connection)` before the handler runs. `ConnectionRegistry::require_interact` returns `read_only` for `Role::Observe` and succeeds for `Role::Interact` or no connection. The test `git_routes_observe_refusal_never_calls_the_http_handler` proves the refusal reaches no handler and that a read-only GET still does.
 
@@ -50,11 +52,11 @@ No `session-changed` broadcast: `engine.rs` keeps a `mutating` allowlist for str
 
 No secret: `GitActionError` in `git_actions.rs` carries only static plain-language messages. A failing `gh` may print a token to stderr, and `classify_gh_failure` reads that stderr only to pick a variant. No stderr, token or URL reaches an error string, a log or a wire frame. `engine/auth.rs` compares tokens in constant time.
 
-No auto-dispatch: `no_auto_dispatch_on_attach` in `source_control_entities.rs` returns false for attach, refresh and reconnect. `SourceControl::attach`, `refresh`, `reconnect` and `retry` issue GET only. The Message draft lives in local `InputState`, and `message_survives_failure` keeps it byte-for-byte after a failed action. This follows AGENTS.md 2.4 Draft Safety.
+No auto-dispatch: `SourceControl::attach`, `refresh`, `reconnect` and `retry` issue GET only, and the `post` seam is reachable from click handlers alone, so no connection lifecycle event can send anything. The Message draft and the three PR values live in local `InputState`, and `draft_after_action` keeps the draft byte-for-byte after a failed action. This follows AGENTS.md 2.4 Draft Safety.
 
 No protocol bump: the git data is additive JSON on the existing `http` verb. `PROTOCOL_VERSION` is unchanged, no runtime verb is added, and the diff and worktree response shapes are untouched. Serde ignores unknown fields through `#[serde(default)]` and `#[serde(other)]`, so an older client still parses a newer payload. This follows AGENTS.md 2.3 One Wire, Two Answers.
 
-No commit: this work leaves every change in the worktree. The plan runs no `git add`, `git commit` or `git push` on the Orion repository. The git actions the panel exposes are user-initiated operations on the operator's own repository, not actions taken by this plan.
+No commit on Orion's own repository: the panel performs git operations only on the repository the operator points it at, from an explicit click, and every `git` and `gh` call runs in that working tree. Orion's own source stays out of it.
 
 ## Why the CLI, not a git library
 
