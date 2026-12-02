@@ -751,20 +751,27 @@ fn git_routes_observe_connection_is_refused_before_any_git_process() {
         .expect("role frame")
         .expect("role ack");
 
+    // The body names a directory that does not exist. A request that got past
+    // the role guard would fail while resolving the working tree; `read_only`
+    // proves the refusal happens before any cwd lookup and before any git
+    // process could be spawned for it.
+    let missing = fx.base.join("orion-no-such-directory");
+    assert!(!missing.exists(), "the refusal fixture directory is absent");
+
     let result = engine.dispatch_from(
         Some(&conn),
         &json!({
             "type": "http",
             "method": "POST",
             "path": "/api/git/commit",
-            "body": { "directory": fx.directory(), "message": "must not run" },
+            "body": { "directory": missing, "message": "must not run" },
         }),
     );
     let err = result.expect_err("observe role refuses git mutation");
     assert_eq!(err, "read_only", "refusal names the role: {err}");
     assert_eq!(fx.head(), before_head, "no commit was created");
     assert_eq!(fx.index(), before_index, "no stage happened");
-    println!("QA observe refusal: error={err}, HEAD/index unchanged");
+    println!("QA observe refusal: error={err}, absent cwd, HEAD/index unchanged");
 }
 
 #[test]
@@ -1114,7 +1121,11 @@ fn create_pr_boundary_route_shim_failure_never_leaks_a_token_or_mutates() {
     let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(status, 400, "failing gh is a status: {body}");
-    assert_eq!(body["error"]["code"], json!("gh_unavailable"), "{body}");
+    assert_eq!(
+        body["error"]["code"],
+        json!("gh_unauthenticated"),
+        "the shim's credentials wording names the auth state: {body}"
+    );
     let wire = body.to_string();
     assert!(!wire.contains(token), "token leaked onto the wire: {wire}");
     assert!(!wire.contains("http"), "URL leaked onto the wire: {wire}");
