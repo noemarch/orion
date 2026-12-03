@@ -665,7 +665,7 @@ impl WorkspaceSidebar {
                     TreeRow::Header { .. } => {}
                     TreeRow::Pane { agent, .. } => {
                         let pane_id = agent.pane_id.clone();
-                        self.focus_pane(&pane_id);
+                        self.focus_pane_async(&pane_id, cx);
                         cx.emit(SidebarEvent::PaneFocused(pane_id));
                         cx.notify();
                     }
@@ -1089,7 +1089,7 @@ impl WorkspaceSidebar {
                     .on_click(cx.listener({
                         let pane_id = pane_id.clone();
                         move |this, _, _, cx| {
-                            this.focus_pane(&pane_id);
+                            this.focus_pane_async(&pane_id, cx);
                             cx.emit(SidebarEvent::PaneFocused(pane_id.clone()));
                             cx.notify();
                         }
@@ -1357,14 +1357,46 @@ impl WorkspaceSidebar {
             .unwrap_or_default()
     }
 
-    /// Focus a pane through the wire seam (`POST /api/pane/focus`) and tell the
-    /// app so it re-attaches its lens views before the next poll.
-    pub fn focus_pane(&mut self, pane_id: &str) {
-        if let Some(engine) = self.engine.clone() {
-            let body = json!({ "pane_id": pane_id });
+    /// Focus a pane off the UI thread: `POST /api/pane/focus`, then the
+    /// `/api/session` fetch whose answer re-attaches the app's lens views.
+    pub fn focus_pane_async(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let body = json!({ "pane_id": pane_id });
+        let (tx, rx) = flume::bounded::<(u16, Value)>(1);
+        std::thread::spawn(move || {
             let _ = engine.http("POST", "/api/pane/focus", &body);
-        }
-        self.refresh();
+            let (status, session) = engine.http("GET", "/api/session", &Value::Null);
+            let _ = tx.send((status, session));
+        });
+        Self::apply_when_ready(cx, rx);
+    }
+
+    /// Fetch `/api/session` on a dedicated thread so blocking wire I/O never
+    /// runs on the UI thread. The caller awaits the returned channel.
+    fn fetch_session(engine: Arc<dyn Runtime>) -> flume::Receiver<(u16, Value)> {
+        let (tx, rx) = flume::bounded(1);
+        std::thread::spawn(move || {
+            let (status, body) = engine.http("GET", "/api/session", &Value::Null);
+            let _ = tx.send((status, body));
+        });
+        rx
+    }
+
+    /// Apply one off-thread fetch on the UI thread, notifying only on change.
+    fn apply_when_ready(cx: &mut Context<Self>, rx: flume::Receiver<(u16, Value)>) {
+        cx.spawn(async move |this, cx| {
+            let Ok((status, body)) = rx.recv_async().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.apply_session(status, body) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Returns whether the session actually changed, so the poll can notify
@@ -1397,35 +1429,30 @@ impl WorkspaceSidebar {
         true
     }
 
-    /// Refresh off the UI thread. `refresh` is a blocking round-trip on the
-    /// daemon path, so UI callbacks use this variant and never wait on it.
+    /// Refresh off the UI thread. The synchronous `refresh` is still used at
+    /// startup and by attach; callbacks on a hot path use this one instead.
     pub fn refresh_async(&mut self, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        let (tx, rx) = flume::bounded::<(u16, Value)>(1);
-        std::thread::spawn(move || {
-            let (status, body) = engine.http("GET", "/api/session", &Value::Null);
-            let _ = tx.send((status, body));
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok((status, body)) = rx.recv_async().await else {
-                return;
-            };
-            let _ = this.update(cx, |view, cx| {
-                if view.apply_session(status, body) {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        Self::apply_when_ready(cx, Self::fetch_session(engine));
     }
 
     fn start_poll(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |view, cx| loop {
             cx.background_executor().timer(Duration::from_secs(5)).await;
+            let Some(engine) = view
+                .update(cx, |view, _| view.engine.clone())
+                .ok()
+                .flatten()
+            else {
+                break;
+            };
+            let Ok((status, body)) = Self::fetch_session(engine).recv_async().await else {
+                break;
+            };
             let _ = view.update(cx, |view, cx| {
-                if view.refresh() {
+                if view.apply_session(status, body) {
                     cx.notify();
                 }
             });
@@ -2273,7 +2300,7 @@ mod tests {
         fn clicking_a_pane_activates_it_and_moves_the_tree_selection(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let (_root, cx, fixture) = open_tree_fixture(cx);
+            let (root, cx, fixture) = open_tree_fixture(cx);
             cx.update(|window, cx| window.render_frame(cx));
 
             assert_eq!(
@@ -2288,6 +2315,7 @@ mod tests {
             );
 
             cx.update(|window, cx| window.click("sidebar-pane-p3", cx));
+            settle_focus(&root, cx);
 
             let focus_calls: Vec<_> = fixture
                 .calls()
@@ -2415,6 +2443,26 @@ mod tests {
         let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
         cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
         (root, cx, fixture)
+    }
+
+    /// Focus now runs its `POST` and follow-up `GET` off the UI thread. Wait
+    /// until the sidebar applies the new session, then re-render so the caller
+    /// reads the updated tree.
+    fn settle_focus(root: &Entity<WorkspaceSidebar>, cx: &mut gpui_kit::VisualTestContext) {
+        let before = cx.update(|_, app| root.read(app).last_body.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if cx.update(|_, app| root.read(app).last_body.clone()) != before {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the sidebar never applied the focus round trip"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        cx.update(|window, cx| window.render_frame(cx));
     }
 
     crate::orion_test!(
@@ -3038,6 +3086,7 @@ mod tests {
                 "Up from no cursor parks the cursor on the last visible pane"
             );
             cx.update(|window, cx| window.press("enter", cx));
+            settle_focus(&root, cx);
 
             assert_eq!(
                 focus_calls(&fixture),
@@ -3196,6 +3245,8 @@ mod tests {
             );
 
             cx.update(|window, cx| window.press("enter", cx));
+            settle_focus(&root, cx);
+
             assert_eq!(
                 focus_calls(&fixture),
                 vec![(

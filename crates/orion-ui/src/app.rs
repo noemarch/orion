@@ -1141,7 +1141,7 @@ impl OrionApp {
                 } else {
                     this.notice = Some(crate::new_workspace::error_message(
                         &answer,
-                        "That action could not be completed.",
+                        "The tab could not be closed.",
                     ));
                 }
                 this.workspace_sidebar
@@ -1330,7 +1330,7 @@ impl OrionApp {
         let theme = Theme::current();
         // The header is always mounted, so this is the one restore affordance
         // that survives a collapsed sidebar even when no tab is rendered.
-        let sidebar_toggle = if self.sidebar_open {
+        let sidebar_toggle_label = if self.sidebar_open {
             "Hide sidebar"
         } else {
             "Show sidebar"
@@ -1346,8 +1346,8 @@ impl OrionApp {
                     .ghost()
                     .xsmall()
                     .icon(IconName::PanelLeft)
-                    .tooltip(sidebar_toggle)
-                    .accessibility_label(sidebar_toggle)
+                    .tooltip(sidebar_toggle_label)
+                    .accessibility_label(sidebar_toggle_label)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
             .content(
@@ -1697,7 +1697,7 @@ impl OrionApp {
                 if let Some(pane_id) = pane_id {
                     kit_tab.on_click(cx.listener(move |this, _, _, cx| {
                         let sidebar = this.workspace_sidebar.clone();
-                        sidebar.update(cx, |view, _cx| view.focus_pane(&pane_id));
+                        sidebar.update(cx, |view, cx| view.focus_pane_async(&pane_id, cx));
                         cx.notify();
                     }))
                 } else {
@@ -1717,12 +1717,9 @@ impl OrionApp {
                             .icon(Icon::new(IconName::Plus).size(px(MARK_SIZE_PX)))
                             .tooltip("New terminal")
                             .accessibility_label("New terminal")
-                            .on_click({
-                                let app = app.clone();
-                                cx.listener(move |_, _, window, cx| {
-                                    app.update(cx, |this, cx| this.open_new_terminal(window, cx));
-                                })
-                            }),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_terminal(window, cx);
+                            })),
                     )
                     .child(
                         Button::new("tab-more")
