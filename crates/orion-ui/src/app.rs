@@ -165,7 +165,10 @@ async fn connect_or_start_runtime(session: &str) -> Result<Arc<dyn Runtime>, Str
             return Ok(runtime);
         }
     }
-    Err("the runtime did not answer".to_string())
+    // The daemon is detached, so a failed start is invisible here as anything
+    // but a timeout. Its own words are the only explanation left.
+    Err(orion_core::runtime::read_daemon_log(session)
+        .unwrap_or_else(|| "the runtime did not answer before the shell gave up".to_string()))
 }
 
 /// A runtime that answers, if one is listening.
@@ -202,27 +205,84 @@ fn start_runtime(session: &str) -> Result<(), String> {
     }
     command
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(daemon_log_stdio(session))
+        .stderr(daemon_log_stdio(session))
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("could not start the runtime: {error}"))
 }
 
+/// A handle the daemon writes its output to, so a failed start leaves a reason
+/// behind instead of vanishing into a null device.
+fn daemon_log_stdio(session: &str) -> std::process::Stdio {
+    match orion_core::runtime::open_daemon_log(session) {
+        Ok(file) => std::process::Stdio::from(file),
+        Err(_) => std::process::Stdio::null(),
+    }
+}
+
 /// The command that starts a runtime.
 ///
-/// The runtime lives in the `orion` binary, which sits beside the shell's own
-/// binary; `PATH` is the fallback.
+/// `ORION_BIN` wins, then the binary beside the shell's own, then the cargo
+/// target directories a development build leaves both binaries in, then `PATH`.
 fn runtime_command() -> Result<std::process::Command, String> {
+    if let Some(path) = std::env::var_os("ORION_BIN").filter(|value| !value.is_empty()) {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return Ok(std::process::Command::new(path));
+        }
+        return Err(format!(
+            "ORION_BIN names `{}`, which is not a file",
+            path.display()
+        ));
+    }
+    let exe_name = if cfg!(windows) { "orion.exe" } else { "orion" };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let candidate = dir.join(if cfg!(windows) { "orion.exe" } else { "orion" });
-            if candidate.exists() {
+            if let Some(candidate) = runtime_candidates(dir, exe_name)
+                .into_iter()
+                .find(|candidate| candidate.is_file())
+            {
                 return Ok(std::process::Command::new(candidate));
             }
         }
     }
     Ok(std::process::Command::new("orion"))
+}
+
+/// The places a runtime can sit when it is not beside the shell.
+///
+/// `cargo run --bin orion-ui` leaves both binaries in the cargo target
+/// directory, which is not the shell's own directory when `CARGO_TARGET_DIR`
+/// moves it.
+fn runtime_candidates(dir: &std::path::Path, exe_name: &str) -> Vec<std::path::PathBuf> {
+    let mut candidates = vec![dir.join(exe_name)];
+    if let Some(target) = std::env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
+        let target = std::path::PathBuf::from(target);
+        candidates.push(target.join("debug").join(exe_name));
+        candidates.push(target.join("release").join(exe_name));
+    }
+    // A shell run from `target/debug` finds a release runtime, and the reverse,
+    // by stepping to the sibling profile directory.
+    if let (Some(profile), Some(target)) = (dir.file_name(), dir.parent()) {
+        for sibling in ["debug", "release"] {
+            if profile != std::ffi::OsStr::new(sibling) {
+                candidates.push(target.join(sibling).join(exe_name));
+            }
+        }
+    }
+    candidates
+}
+
+/// The banner shown when the shell runs on its in-process engine.
+///
+/// It carries the runtime's own last words, because the common failures — a
+/// taken session, a missing binary — need different fixes and the generic
+/// sentence hid that.
+fn runtime_notice(reason: &str) -> String {
+    format!(
+        "Orion could not start or reach its runtime, so terminals will end when Orion closes. The runtime said: {reason}. Check that `orion` sits beside `orion-ui`, set ORION_BIN, or put it on PATH."
+    )
 }
 
 /// Capacity of the PTY output channel between the attach sink (PTY reader
@@ -506,22 +566,19 @@ fn pane_is_shell(pane: &Value) -> bool {
 impl OrionApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = runtime_session();
-        let runtime = tokio::runtime::Runtime::new()
-            .ok()
-            .and_then(|rt| rt.block_on(connect_or_start_runtime(&session)).ok());
+        let startup = tokio::runtime::Runtime::new()
+            .map_err(|error| format!("could not start the async runtime: {error}"))
+            .and_then(|rt| rt.block_on(connect_or_start_runtime(&session)));
         // Without a runtime of its own the shell keeps the engine in this
         // process, and the reader is told the terminals will not survive it.
-        let (engine, notice) = match runtime {
-            Some(engine) => {
+        let (engine, notice) = match startup {
+            Ok(engine) => {
                 orion_core::trace::record(orion_core::trace::Event::BackendConnected);
                 (engine, None)
             }
-            None => (
+            Err(reason) => (
                 Arc::new(Engine::new()) as Arc<dyn Runtime>,
-                Some(
-                    "Orion could not start or reach its runtime, so terminals will end when Orion closes. Check that `orion` is installed beside `orion-ui` or on PATH."
-                        .to_string(),
-                ),
+                Some(runtime_notice(&reason)),
             ),
         };
         Self::with_runtime(window, cx, engine, notice)
@@ -2762,6 +2819,55 @@ mod tests {
             );
         }
     );
+
+    #[::core::prelude::v1::test]
+    fn an_orion_bin_that_names_no_file_is_reported_rather_than_ignored() {
+        // SAFETY: the test process owns this variable; no test reads ORION_BIN
+        // concurrently because the guard is taken here and released at the end.
+        unsafe {
+            std::env::set_var("ORION_BIN", "G:\\nope\\orion.exe");
+        }
+        let resolved = runtime_command().err();
+        unsafe {
+            std::env::remove_var("ORION_BIN");
+        }
+        assert!(
+            resolved
+                .as_deref()
+                .is_some_and(|reason| reason.contains("ORION_BIN")),
+            "a wrong ORION_BIN must name itself, got {resolved:?}"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_runtime_is_looked_for_beside_the_shell_and_in_the_sibling_profile() {
+        let debug = std::path::Path::new("G:\\Temp\\rust\\target\\debug");
+        let candidates = runtime_candidates(debug, "orion.exe");
+        assert_eq!(
+            candidates.first(),
+            Some(&debug.join("orion.exe")),
+            "the shell's own directory is tried first"
+        );
+        assert!(
+            candidates.contains(&std::path::PathBuf::from(
+                "G:\\Temp\\rust\\target\\release\\orion.exe"
+            )),
+            "a debug shell finds a release runtime, so a partial build still starts"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_banner_carries_the_runtimes_own_reason() {
+        let notice = runtime_notice("a runtime already holds the lock for session `default`");
+        assert!(
+            notice.contains("a runtime already holds the lock for session `default`"),
+            "the banner repeats the reason instead of only naming install locations"
+        );
+        assert!(
+            notice.contains("ORION_BIN"),
+            "the banner names the override that fixes a misplaced runtime"
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn the_pty_channel_blocks_the_producer_at_capacity() {

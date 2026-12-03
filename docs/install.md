@@ -61,12 +61,17 @@ unzip orion-v0.1.0-ubuntu-latest.zip -d ~/Applications/orion
 ## Build from source
 
 ```bash
-cargo build --release -p orion-ui
+cargo build --release --workspace
 ```
 
-The app is `target/release/orion-ui.exe` on Windows and `target/release/orion-ui`
-elsewhere. Use `cargo build --release --workspace` to build the shell, the
-runtime, and `orion-rt` together.
+The workspace build is required: the shell starts the `orion` runtime, and
+building `-p orion-ui` alone leaves it without one to start. The binaries are
+`target/release/orion-ui.exe`, `orion.exe` and `orion-rt.exe` on Windows
+(`target/release/orion-ui` and friends elsewhere); keep the three together.
+
+When `CARGO_TARGET_DIR` moves the target directory, the shell still looks in
+`<CARGO_TARGET_DIR>/debug` and `<CARGO_TARGET_DIR>/release`. Set `ORION_BIN` to
+point at a runtime anywhere else.
 
 For the headless server:
 
