@@ -1378,6 +1378,11 @@ impl WorkspaceSidebar {
             return self.runtime_online;
         };
         let (status, body) = engine.http("GET", "/api/session", &Value::Null);
+        self.apply_session(status, body)
+    }
+
+    /// Apply one `/api/session` answer and report whether the snapshot moved.
+    fn apply_session(&mut self, status: u16, body: Value) -> bool {
         if status != 200 {
             self.runtime_online = false;
             return true;
@@ -1390,6 +1395,30 @@ impl WorkspaceSidebar {
         self.last_body = Some(encoded);
         self.snapshot = body.get("snapshot").cloned();
         true
+    }
+
+    /// Refresh off the UI thread. `refresh` is a blocking round-trip on the
+    /// daemon path, so UI callbacks use this variant and never wait on it.
+    pub fn refresh_async(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let (tx, rx) = flume::bounded::<(u16, Value)>(1);
+        std::thread::spawn(move || {
+            let (status, body) = engine.http("GET", "/api/session", &Value::Null);
+            let _ = tx.send((status, body));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((status, body)) = rx.recv_async().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.apply_session(status, body) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_poll(&self, cx: &mut Context<Self>) {

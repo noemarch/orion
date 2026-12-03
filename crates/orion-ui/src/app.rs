@@ -1116,6 +1116,42 @@ impl OrionApp {
         }
     }
 
+    /// Close one tab without ever blocking the UI thread.
+    ///
+    /// `POST /api/tab/close` is a synchronous round-trip on the daemon path
+    /// (30s timeout) and dropping an in-process pane can wait on process
+    /// termination and the session save. A dedicated thread owns the call and
+    /// a one-slot channel hands the answer back; the sidebar then refreshes
+    /// asynchronously for the same reason.
+    fn close_tab_off_thread(&self, tab_id: String, cx: &mut Context<Self>) {
+        let engine = Arc::clone(&self.engine);
+        let (tx, rx) = flume::bounded::<(u16, Value)>(1);
+        std::thread::spawn(move || {
+            let body = json!({ "tab_id": tab_id });
+            let (status, answer) = engine.http("POST", "/api/tab/close", &body);
+            let _ = tx.send((status, answer));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((status, answer)) = rx.recv_async().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if status == 200 {
+                    this.notice = None;
+                } else {
+                    this.notice = Some(crate::new_workspace::error_message(
+                        &answer,
+                        "That action could not be completed.",
+                    ));
+                }
+                this.workspace_sidebar
+                    .update(cx, |view, cx| view.refresh_async(cx));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Runs one lifecycle command through the Route Table. A failure becomes
     /// the shell's one-line notice instead of a silent no-op.
     fn call_route(&mut self, path: &str, body: &Value) -> Option<Value> {
@@ -1290,14 +1326,30 @@ impl OrionApp {
             )
     }
 
-    fn render_header(&self, window: &Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
+        // The header is always mounted, so this is the one restore affordance
+        // that survives a collapsed sidebar even when no tab is rendered.
+        let sidebar_toggle = if self.sidebar_open {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        };
         Toolbar::new("app-header")
             .h(px(32.0))
             .w_full()
             .px(px(theme.space_3()))
             .gap(px(theme.space_3()))
             .bg(theme.window_bg())
+            .content(
+                Button::new("header-sidebar-toggle")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::PanelLeft)
+                    .tooltip(sidebar_toggle)
+                    .accessibility_label(sidebar_toggle)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+            )
             .content(
                 div()
                     .id("header-drag-title")
@@ -1457,10 +1509,7 @@ impl OrionApp {
     }
 
     fn close_tab_by_id(&mut self, tab_id: String, cx: &mut Context<Self>) {
-        self.call_route("/api/tab/close", &json!({ "tab_id": tab_id }));
-        self.workspace_sidebar
-            .update(cx, |view, _cx| view.refresh());
-        cx.notify();
+        self.close_tab_off_thread(tab_id, cx);
     }
 
     fn create_tab(
@@ -1559,12 +1608,9 @@ impl OrionApp {
                     .or_else(|| tab.pane_ids.first().cloned());
                 let tab_id = tab.id.clone();
                 let split_pane_id = pane_id.clone();
-                let close_app = app.clone();
                 let close_id = tab_id.clone();
-                let context_app = app.clone();
                 let context_id = tab_id.clone();
                 let context_label = tab.label.clone();
-                let split_app = app.clone();
                 let group = format!("tab-row-{tab_id}");
                 let close_group = group.clone();
                 let editing = self
@@ -1601,18 +1647,15 @@ impl OrionApp {
                                     .invisible()
                                     .group_hover(close_group.clone(), |style| style.visible())
                                     .on_click({
-                                        let app = context_app.clone();
                                         let id = context_id.clone();
                                         let label = context_label.clone();
-                                        cx.listener(move |_, _, window, cx| {
-                                            app.update(cx, |this, cx| {
-                                                this.rename_tab_by_id(
-                                                    id.clone(),
-                                                    label.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.rename_tab_by_id(
+                                                id.clone(),
+                                                label.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         })
                                     }),
                             )
@@ -1626,12 +1669,9 @@ impl OrionApp {
                                     .invisible()
                                     .group_hover(close_group.clone(), |style| style.visible())
                                     .on_click({
-                                        let app = split_app.clone();
                                         let pane_id = split_pane_id.clone();
-                                        cx.listener(move |_, _, _, cx| {
-                                            app.update(cx, |this, cx| {
-                                                this.split_pane_by_id(pane_id.clone(), cx)
-                                            });
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.split_pane_by_id(pane_id.clone(), cx);
                                         })
                                     }),
                             )
@@ -1649,10 +1689,8 @@ impl OrionApp {
                                                 style.visible()
                                             })
                                     })
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        close_app.update(cx, |this, cx| {
-                                            this.close_tab_by_id(close_id.clone(), cx)
-                                        });
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.close_tab_by_id(close_id.clone(), cx);
                                     })),
                             ),
                     );
@@ -3217,6 +3255,59 @@ mod tests {
         fn restore(&self) {}
     }
 
+    /// A fixture that reports which thread dispatched a tab close, so a test
+    /// can prove the route never runs on the UI thread.
+    struct CloseThreadFixture {
+        inner: Arc<ShellFixture>,
+        close_threads: flume::Sender<std::thread::ThreadId>,
+    }
+
+    impl Runtime for CloseThreadFixture {
+        fn identity(&self) -> Value {
+            self.inner.identity()
+        }
+
+        fn http(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+            let answer = self.inner.http(method, path, body);
+            if method == "POST" && path == "/api/tab/close" {
+                let _ = self.close_threads.send(std::thread::current().id());
+            }
+            answer
+        }
+
+        fn pane_by_id(&self, pane_id: &str) -> Option<Arc<dyn PaneHandle>> {
+            self.inner.pane_by_id(pane_id)
+        }
+
+        fn connect(&self, sink: FrameSink) -> String {
+            self.inner.connect(sink)
+        }
+
+        fn send_to(&self, connection: &str, frame: Value) {
+            self.inner.send_to(connection, frame);
+        }
+
+        fn disconnect(&self, connection: &str) {
+            self.inner.disconnect(connection);
+        }
+
+        fn dispatch_from(
+            &self,
+            connection: Option<&str>,
+            request: &Value,
+        ) -> std::result::Result<Option<Value>, String> {
+            self.inner.dispatch_from(connection, request)
+        }
+
+        fn snapshot_value(&self) -> Value {
+            self.inner.snapshot_value()
+        }
+
+        fn restore(&self) {
+            self.inner.restore();
+        }
+    }
+
     fn shell_snapshot() -> Value {
         json!({
             "workspaces": [{
@@ -3912,6 +4003,108 @@ mod tests {
             println!(
                 "QA source_control_mode: unborn copy=No upstream configured, POSTs={:?}",
                 posts(&unborn)
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn header_toggle_opens_a_collapsed_sidebar(cx: &mut gpui_kit::TestAppContext) {
+            let fixture = Arc::new(ShellFixture::new());
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, _root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find("sidebar-header-collapse")
+                    .is_some())
+                    .expect("the window"),
+                "the sidebar is mounted at startup"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Hide sidebar")
+                    .is_some())
+                    .expect("the window"),
+                "the header names the action that collapses the sidebar"
+            );
+
+            let _ = cx.update_window(handle, |_, window, cx| {
+                window.click("header-sidebar-toggle", cx)
+            });
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find("sidebar-header-collapse")
+                    .is_none())
+                    .expect("the window"),
+                "a collapsed sidebar is not mounted"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Show sidebar")
+                    .is_some())
+                    .expect("the window"),
+                "the header keeps a visible way to restore the sidebar"
+            );
+
+            let _ = cx.update_window(handle, |_, window, cx| {
+                window.click("header-sidebar-toggle", cx)
+            });
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find("sidebar-header-collapse")
+                    .is_some())
+                    .expect("the window"),
+                "the header toggle restores the sidebar"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Hide sidebar")
+                    .is_some())
+                    .expect("the window"),
+                "the restored sidebar can be collapsed again"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn closing_a_tab_dispatches_off_the_ui_thread(cx: &mut gpui_kit::TestAppContext) {
+            let fixture = Arc::new(ShellFixture::new());
+            let (close_threads, close_thread_rx) = flume::unbounded();
+            let runtime: Arc<dyn Runtime> = Arc::new(CloseThreadFixture {
+                inner: Arc::clone(&fixture),
+                close_threads,
+            });
+            let (handle, _root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            let ui_thread = std::thread::current().id();
+
+            let _ = cx.update_window(handle, |_, window, cx| window.click("tab-close-tab-1", cx));
+            let close_thread = close_thread_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the close route runs");
+            // Let the completion write back and refresh the sidebar; a
+            // re-entrant lease here would panic the way the old path did.
+            cx.run_until_parked();
+            assert_ne!(
+                close_thread, ui_thread,
+                "POST /api/tab/close must not run on the UI thread"
+            );
+            assert_eq!(
+                posts(&fixture)
+                    .into_iter()
+                    .filter(|path| path == "/api/tab/close")
+                    .count(),
+                1,
+                "the close is still dispatched exactly once"
             );
         }
     );
