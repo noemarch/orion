@@ -10,8 +10,14 @@ Product telemetry is excluded permanently and appears here only as a constraint.
 
 Step 0 (runtime discovery, crash-safe session lock, and the startup banner) is done on branch
 `feat/runtime-discovery` — see `crates/orion-core/src/runtime/lock.rs`, `runtime/transport.rs`,
-and `runtime_notice` in `crates/orion-ui/src/app.rs:277-286`. Everything in the map below is not
-started: no target has a branch, a partial implementation, or a "done" state.
+and `runtime_notice` in `crates/orion-ui/src/app.rs:277-286`.
+
+Milestone 1 (providers) is merged into `main` at `f1fc8f1` and its gate passed — see
+`crates/orion-core/src/providers.rs`, the `GET`/`POST /api/pane/model` routes in
+`crates/orion-core/src/engine/route_table.rs:157-158,2188-2273`, the picker in
+`crates/orion-ui/src/composer.rs:680-724` and `crates/orion-ui/src/chat.rs:321-356,627-681`, and
+`docs/visual/2026-12-03-providers-evidence.md`. Everything else in the map below is not started:
+no other target has a branch, a partial implementation, or a "done" state.
 
 ## Map
 
