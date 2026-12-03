@@ -147,6 +147,16 @@ Copyright (c) 2026 T3 Tools Inc.
   `apps/web/src/components/chat/MessagesTimeline.logic.ts`,
   `apps/web/src/components/chat/MessagesTimeline.tsx`
 
+### t3code documentation snapshot
+
+Orion also vendors a read-only snapshot of t3code's own documentation (`docs/user/`,
+`docs/internals/`, `docs/operations/`) under `docs/reference/t3code/`, as a feature-parity
+reference. Source: [t3code](https://github.com/pingdotgg/t3code), pinned at commit
+[`fc65ae038080ae989b74f6c2a0b5b66f3d18e049`](https://github.com/pingdotgg/t3code/tree/fc65ae038080ae989b74f6c2a0b5b66f3d18e049/docs),
+snapshot date 2026-12-03, under the MIT License printed above. The snapshot is documentation
+only: Orion re-implements the described behaviours natively, it does not link or embed t3code
+source, and no t3code code is included in Orion's build.
+
 ## TanStack Highlight
 
 Code highlighting in the client and its worker uses
