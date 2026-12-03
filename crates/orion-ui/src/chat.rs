@@ -26,7 +26,7 @@ use crate::chat_entities::{
     ConversationResponse,
 };
 use crate::chat_model::{at_bottom, format_timestamp, ChatModel};
-use crate::composer::Composer;
+use crate::composer::{Composer, ComposerEvent, ModelOption};
 use crate::markdown::{
     block_style, list_item_parts, opens_in_browser, parse_markdown, spans, BlockKind, MarkdownLine,
     TextSpan,
@@ -201,6 +201,9 @@ pub struct ChatView {
     prompt_card: Option<Entity<PromptCard>>,
     /// The subscriptions that keep the card's answers in step with this view.
     prompt_subscriptions: Vec<Subscription>,
+    /// The subscription that carries the composer's model choice back here.
+    /// Held so the picker's clicks keep reaching this view.
+    _model_subscription: Subscription,
     /// The menu the reader answered, and when: the agent's screen may still
     /// show it for a moment, and the card must not come back.
     answered_prompt: Option<(String, Instant)>,
@@ -232,6 +235,9 @@ pub struct ChatView {
     /// Only the newest fetch may apply its answer; older in-flight reads are
     /// dropped so a slow socket cannot overwrite a fresher transcript.
     refresh_generation: u64,
+    /// The same guard for the provider's model list, which is fetched
+    /// alongside the transcript.
+    model_refresh_generation: u64,
 }
 
 /// The message a failed read shows: one sentence, and the Retry beside it
@@ -276,6 +282,8 @@ struct RefreshFetch {
     terminals: Option<Value>,
     status: u16,
     body: Value,
+    model_status: u16,
+    model_body: Value,
 }
 
 /// The pane's own snapshot fields the chat draws from: the agent's name for
@@ -310,10 +318,51 @@ fn fetch_pane_facts(engine: &Arc<dyn Runtime>, pane_id: &str) -> (Option<String>
     (name, started_at)
 }
 
+/// The provider's models, the pane's current choice, and how a choice reaches
+/// the pane, from one `GET /api/pane/model` answer. A provider with no known
+/// models answers with an empty list and `switch: "none"`.
+fn parse_model_answer(body: &Value) -> (Vec<ModelOption>, Option<String>, String) {
+    let options = body
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    let id = model.get("id").and_then(Value::as_str)?;
+                    let label = model.get("label").and_then(Value::as_str).unwrap_or(id);
+                    Some(ModelOption {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        default: model
+                            .get("default")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let current = body
+        .get("current")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let switch = body
+        .get("switch")
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .to_string();
+    (options, current, switch)
+}
+
 impl ChatView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let scroll_handle = ScrollHandle::new();
         let composer = cx.new(Composer::new);
+        let _model_subscription = cx.subscribe(&composer, |this, _, event, cx| {
+            let ComposerEvent::ModelSelected(model) = event;
+            this.select_model(model.clone(), cx);
+        });
         let view = Self {
             engine: None,
             seam: None,
@@ -326,6 +375,7 @@ impl ChatView {
             composer,
             prompt_card: None,
             prompt_subscriptions: Vec::new(),
+            _model_subscription,
             answered_prompt: None,
             terminals: None,
             last_terminals: None,
@@ -338,6 +388,7 @@ impl ChatView {
             row_seq: Cell::new(0),
             markdown_cache: RefCell::new(MarkdownCache::default()),
             refresh_generation: 0,
+            model_refresh_generation: 0,
         };
         view.start_poll(cx);
         view
@@ -477,7 +528,9 @@ impl ChatView {
         let need_pane_facts = self.agent_name.is_none() || self.started_at.is_none();
         self.reads += 1;
         self.refresh_generation += 1;
+        self.model_refresh_generation += 1;
         let generation = self.refresh_generation;
+        let model_generation = self.model_refresh_generation;
         cx.spawn(async move |view, cx| {
             let fetched = cx
                 .background_executor()
@@ -495,26 +548,49 @@ impl ChatView {
                         .flatten();
                     let path = format!("/api/pane/conversation?pane_id={pane_id}");
                     let (status, body) = engine.http("GET", &path, &Value::Null);
+                    // The picker's models come from the pane's provider, so
+                    // they change with the pane, not with the transcript: one
+                    // more question on the same round-trip.
+                    let model_path = format!("/api/pane/model?pane_id={pane_id}");
+                    let (model_status, model_body) = engine.http("GET", &model_path, &Value::Null);
                     RefreshFetch {
                         agent_name,
                         started_at,
                         terminals,
                         status,
                         body,
+                        model_status,
+                        model_body,
                     }
                 })
                 .await;
-            let _ = view.update(cx, |view, cx| view.apply_refresh(fetched, generation, cx));
+            let _ = view.update(cx, |view, cx| {
+                view.apply_refresh(fetched, generation, model_generation, cx)
+            });
         })
         .detach();
     }
 
     /// Apply one background fetch on the frame thread. A stale fetch is
     /// dropped so a slow socket cannot overwrite a fresher transcript.
-    fn apply_refresh(&mut self, fetched: RefreshFetch, generation: u64, cx: &mut Context<Self>) {
+    fn apply_refresh(
+        &mut self,
+        fetched: RefreshFetch,
+        generation: u64,
+        model_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         if generation != self.refresh_generation {
             return;
         }
+        // The model list has its own guard: a slower provider query must not
+        // overwrite a fresher one.
+        self.apply_model_options(
+            fetched.model_status,
+            fetched.model_body,
+            model_generation,
+            cx,
+        );
         if self.agent_name.is_none() {
             self.agent_name = fetched.agent_name;
         }
@@ -546,6 +622,62 @@ impl ChatView {
         let working = self.agent_is_working();
         self.composer
             .update(cx, |composer, _cx| composer.set_running(working));
+    }
+
+    /// Apply one `GET /api/pane/model` answer on the frame thread. A stale
+    /// answer is dropped, and a failed one leaves the picker as it was: a
+    /// provider list is not worth a failure message over the transcript.
+    fn apply_model_options(
+        &mut self,
+        status: u16,
+        body: Value,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.model_refresh_generation {
+            return;
+        }
+        if status != 200 {
+            return;
+        }
+        let (options, current, switch) = parse_model_answer(&body);
+        self.composer.update(cx, |composer, cx| {
+            composer.set_model_options(options);
+            composer.set_model_label(current.unwrap_or_default());
+            composer.set_model_switch(switch);
+            cx.notify();
+        });
+    }
+
+    /// The reader picked a model: ask the pane to switch, and move the picker
+    /// only once the pane accepted the choice. A refusal leaves the picker on
+    /// the model it had.
+    fn select_model(&mut self, model: String, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let pane_id = self.pane_id.clone();
+        cx.spawn(async move |view, cx| {
+            let body = json!({ "pane_id": pane_id, "model": model.clone() });
+            let (status, _body) = cx
+                .background_executor()
+                .spawn(async move { engine.http("POST", "/api/pane/model", &body) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                if status == 200 {
+                    view.composer.update(cx, |composer, cx| {
+                        composer.set_model_label(model.clone());
+                        cx.notify();
+                    });
+                } else {
+                    // The pane refused with a status the reader cannot act on:
+                    // say so where a developer will see it, and leave the
+                    // picker alone.
+                    eprintln!("orion: model switch refused with status {status}");
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_poll(&self, cx: &mut Context<Self>) {
@@ -3231,6 +3363,7 @@ let x = 1;
             let runtime: Arc<dyn Runtime> = Arc::new(FakeRuntime {
                 terminals: json!({ "terminals": [] }),
                 conversation_status: 500,
+                model: Value::Null,
             });
             let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
                 view: cx.new(ChatView::new),
@@ -3276,6 +3409,7 @@ let x = 1;
     struct FakeRuntime {
         terminals: Value,
         conversation_status: u16,
+        model: Value,
     }
 
     impl Runtime for FakeRuntime {
@@ -3289,6 +3423,9 @@ let x = 1;
                     return (self.conversation_status, Value::Null);
                 }
                 return (200, json!({ "source": "claude-transcript", "turns": [] }));
+            }
+            if path.starts_with("/api/pane/model") {
+                return (200, self.model.clone());
             }
             (200, Value::Null)
         }
@@ -3340,6 +3477,7 @@ let x = 1;
                     ],
                 }),
                 conversation_status: 200,
+                model: Value::Null,
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3402,6 +3540,7 @@ let x = 1;
                     ],
                 }),
                 conversation_status: 200,
+                model: Value::Null,
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3421,6 +3560,96 @@ let x = 1;
                 cx.debug_bounds("chat-terminal-badge").is_none(),
                 "a terminal that has not reported wears no badge"
             );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_composer_picker_learns_the_pane_models(cx: &mut gpui_kit::TestAppContext) {
+            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
+                view: cx.new(ChatView::new),
+            });
+            let runtime: Arc<dyn Runtime> = Arc::new(FakeRuntime {
+                terminals: json!({ "terminals": [] }),
+                conversation_status: 200,
+                model: json!({
+                    "pane_id": "p1",
+                    "provider": "claude",
+                    "current": "sonnet",
+                    "switch": "in_place",
+                    "models": [
+                        { "id": "sonnet", "label": "Sonnet", "default": true },
+                        { "id": "opus", "label": "Opus", "default": false },
+                    ],
+                }),
+            });
+            cx.update(|_window, app| {
+                let chat = root.read(app).view.clone();
+                chat.update(app, |view, cx| {
+                    let seam: Arc<dyn PaneSeam> = Arc::new(RecordingPane::new());
+                    view.attach(Some(Arc::clone(&runtime)), seam, "p1".to_string(), cx);
+                });
+            });
+            // The model list is fetched off the frame thread; let it land.
+            cx.run_until_parked();
+
+            cx.read(|app| {
+                let composer = root.read(app).view.read(app).composer();
+                let model = composer.read(app).model();
+                assert_eq!(
+                    model
+                        .model_options()
+                        .iter()
+                        .map(|option| option.id.as_str())
+                        .collect::<Vec<_>>(),
+                    vec!["sonnet", "opus"],
+                    "the picker lists the provider's models"
+                );
+                assert_eq!(
+                    model.model_label(),
+                    "sonnet",
+                    "the pane's current choice is selected"
+                );
+                assert_eq!(
+                    model.model_switch(),
+                    "in_place",
+                    "the switch mode comes with the list"
+                );
+            });
+        }
+    );
+
+    crate::orion_test!(
+        fn a_stale_model_answer_does_not_change_the_picker(cx: &mut gpui_kit::TestAppContext) {
+            let view = cx.update(|app| app.new(ChatView::new));
+            cx.update(|app| {
+                view.update(app, |view, cx| {
+                    // A newer model query has already gone out; the answer to
+                    // the older one must not overwrite it.
+                    view.model_refresh_generation = 2;
+                    view.apply_model_options(
+                        200,
+                        json!({
+                            "current": "opus",
+                            "switch": "in_place",
+                            "models": [
+                                { "id": "opus", "label": "Opus", "default": false },
+                            ],
+                        }),
+                        1,
+                        cx,
+                    );
+                });
+            });
+
+            let options = cx.read(|app| {
+                view.read(app)
+                    .composer()
+                    .read(app)
+                    .model()
+                    .model_options()
+                    .len()
+            });
+            assert_eq!(options, 0, "a stale answer never reaches the picker");
         }
     );
 }

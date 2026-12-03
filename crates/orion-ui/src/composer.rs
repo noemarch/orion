@@ -12,6 +12,7 @@ use crate::pane_seam::{PaneSeam, AGENT_GONE};
 use crate::theme::{Theme, TOUCH_TARGET_PX};
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, Sizable, ThemeStyled};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -67,6 +68,17 @@ pub enum ComposerKey {
     Ignored,
 }
 
+/// One model the pane's provider offers, as the composer's picker lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOption {
+    /// The id the pane is asked to switch to.
+    pub id: String,
+    /// The name the reader sees; the id is an internal wire name.
+    pub label: String,
+    /// Whether this is the provider's default model.
+    pub default: bool,
+}
+
 /// The composer's state: the draft, the send on its way, the failure that
 /// keeps the words for a retry, and the local-only affordance state.
 #[derive(Debug, Clone)]
@@ -86,6 +98,10 @@ pub struct ComposerModel {
     access_mode_label: String,
     /// Plain-language label for the selected model. Local UI state only.
     model_label: String,
+    /// The models the pane's provider names, empty when it names none.
+    model_options: Vec<ModelOption>,
+    /// How a choice reaches the pane: `in_place`, `relaunch` or `none`.
+    model_switch: String,
 }
 
 impl Default for ComposerModel {
@@ -105,6 +121,8 @@ impl ComposerModel {
             slash_command: None,
             access_mode_label: String::new(),
             model_label: String::new(),
+            model_options: Vec::new(),
+            model_switch: "none".to_string(),
         }
     }
 
@@ -200,6 +218,51 @@ impl ComposerModel {
     /// untouched.
     pub fn set_model_label(&mut self, label: String) {
         self.model_label = label;
+    }
+
+    /// The models the pane's provider names, in the provider's order.
+    pub fn model_options(&self) -> &[ModelOption] {
+        &self.model_options
+    }
+
+    /// Set the models the picker lists. Local UI state only: the draft is
+    /// untouched.
+    pub fn set_model_options(&mut self, options: Vec<ModelOption>) {
+        self.model_options = options;
+    }
+
+    /// How a model choice reaches the pane: `in_place`, `relaunch` or `none`.
+    pub fn model_switch(&self) -> &str {
+        &self.model_switch
+    }
+
+    /// Set how a model choice reaches the pane. Local UI state only.
+    pub fn set_model_switch(&mut self, switch: String) {
+        self.model_switch = switch;
+    }
+
+    /// The text the model affordance shows: the selected model's name, the
+    /// provider's default when nothing is chosen yet, or the id verbatim when
+    /// the provider does not name it. A provider with neither a choice nor a
+    /// list says the model is unavailable.
+    pub fn model_button_label(&self) -> String {
+        if let Some(option) = self
+            .model_options
+            .iter()
+            .find(|option| option.id == self.model_label)
+        {
+            return option.label.clone();
+        }
+        if !self.model_label.is_empty() {
+            return self.model_label.clone();
+        }
+        if let Some(option) = self.model_options.iter().find(|option| option.default) {
+            return format!("{} (default)", option.label);
+        }
+        if let Some(option) = self.model_options.first() {
+            return option.label.clone();
+        }
+        "Model unavailable".to_string()
     }
 
     /// The reader typed: one key is applied to the draft.
@@ -384,6 +447,16 @@ pub struct Composer {
     running: bool,
 }
 
+/// What the composer asks its owner to do: the pane's model picker can only
+/// name a choice, because the chat owns the runtime and the pane id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerEvent {
+    /// The reader picked this model id in the picker.
+    ModelSelected(String),
+}
+
+impl gpui_kit::EventEmitter<ComposerEvent> for Composer {}
+
 impl Composer {
     /// A composer with no agent behind it yet.
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -428,6 +501,21 @@ impl Composer {
     /// The state behind the box.
     pub fn model(&self) -> &ComposerModel {
         &self.model
+    }
+
+    /// Set the models the picker lists. Local UI state only.
+    pub fn set_model_options(&mut self, options: Vec<ModelOption>) {
+        self.model.set_model_options(options);
+    }
+
+    /// Set the selected model, by the provider's id. Local UI state only.
+    pub fn set_model_label(&mut self, label: String) {
+        self.model.set_model_label(label);
+    }
+
+    /// Set how a model choice reaches the pane. Local UI state only.
+    pub fn set_model_switch(&mut self, switch: String) {
+        self.model.set_model_switch(switch);
     }
 
     /// The handle the box takes the focus with.
@@ -589,6 +677,52 @@ impl Composer {
         }
     }
 
+    /// The model affordance: a picker when the provider names models, and a
+    /// plain disabled label when it does not. Picking a model asks the owner to
+    /// send the choice; the label moves only once the pane accepts it.
+    fn model_picker(&self, cx: &mut Context<Self>, text: String) -> gpui_kit::AnyElement {
+        let options = self.model.model_options().to_vec();
+        let current = self.model.model_label().to_string();
+        let suffix = match self.model.model_switch() {
+            "in_place" => " (live)",
+            "relaunch" => " (on restart)",
+            _ => "",
+        };
+        let picker = Button::new("composer-affordance-model-button")
+            .label(text.clone())
+            .ghost()
+            .xsmall()
+            .h(px(TOUCH_TARGET_PX))
+            .min_h(px(TOUCH_TARGET_PX))
+            .accessibility_label(format!("Model: {text}"))
+            .tooltip("Choose the model")
+            .disabled(options.is_empty());
+        if options.is_empty() {
+            // A provider with no known models offers nothing to pick.
+            return picker.into_any_element();
+        }
+        let view = cx.entity();
+        picker
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for option in &options {
+                    let id = option.id.clone();
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{}{suffix}", option.label))
+                            .checked(option.id == current)
+                            .on_click(move |_, _, cx| {
+                                view.update(cx, |_this, cx| {
+                                    cx.emit(ComposerEvent::ModelSelected(id.clone()));
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     /// The local-only affordance row: mention, command, access mode and model.
     /// The buttons insert tokens into the draft; the labels only read local
     /// state. Nothing here fetches data, stores a secret, or sends a message.
@@ -599,11 +733,7 @@ impl Composer {
         } else {
             self.model.access_mode_label().to_string()
         };
-        let model = if self.model.model_label().is_empty() {
-            "Model unavailable".to_string()
-        } else {
-            self.model.model_label().to_string()
-        };
+        let model_text = self.model.model_button_label();
 
         let mention = div()
             .id("composer-affordance-mention")
@@ -679,12 +809,11 @@ impl Composer {
             .text_color(theme.token_text_muted())
             .child(access);
 
-        let model_label = div()
+        let model = div()
             .id("composer-affordance-model")
             .debug_selector(|| "composer-affordance-model".to_string())
             .test_support()
             .track_focus(&self.model_focus)
-            .aria_label(format!("Model: {model}"))
             .flex()
             .items_center()
             .h(px(TOUCH_TARGET_PX))
@@ -693,7 +822,7 @@ impl Composer {
             .bg(theme.panel_bg())
             .text_size(px(theme.font_ui_secondary()))
             .text_color(theme.token_text_muted())
-            .child(model);
+            .child(self.model_picker(cx, model_text));
 
         div()
             .id("composer-affordances")
@@ -719,7 +848,7 @@ impl Composer {
                     .items_center()
                     .gap(px(theme.space_2()))
                     .child(access_label)
-                    .child(model_label),
+                    .child(model),
             )
             .into_any_element()
     }
@@ -942,6 +1071,7 @@ impl Render for Composer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::test::TestQueryExt;
     use gpui_kit::test::TestWindowExt;
     #[::core::prelude::v1::test]
     fn an_empty_draft_cannot_be_sent() {
@@ -1296,6 +1426,54 @@ mod tests {
             assert!(
                 cx.update(|window, _| window.try_find("composer-note-blocked").is_some()),
                 "the blocked note survives the clicks"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_model_picker_shows_the_selected_option_label(cx: &mut gpui_kit::TestAppContext) {
+            let (root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            cx.update(|_, app| {
+                root.update(app, |view, _| {
+                    view.model.set_model_options(vec![
+                        ModelOption {
+                            id: "sonnet".to_string(),
+                            label: "Sonnet".to_string(),
+                            default: true,
+                        },
+                        ModelOption {
+                            id: "opus".to_string(),
+                            label: "Opus".to_string(),
+                            default: false,
+                        },
+                    ]);
+                    view.model.set_model_label("sonnet".to_string());
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update(|window, _| window.try_find_by_label("Model: Sonnet").is_some()),
+                "the picker shows the model's label, not its wire id"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_model_picker_is_disabled_without_known_models(cx: &mut gpui_kit::TestAppContext) {
+            let (_root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            let disabled = cx.update(|window, _| {
+                window
+                    .try_find("composer-affordance-model-button")
+                    .unwrap_or_else(|| panic!("the model affordance is rendered"))
+                    .disabled()
+            });
+            assert_eq!(
+                disabled,
+                Some(true),
+                "a provider with no known models offers nothing to pick"
             );
         }
     );

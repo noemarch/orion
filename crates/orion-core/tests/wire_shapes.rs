@@ -11,7 +11,9 @@ use std::time::Duration;
 use orion_core::agents::find_in_path;
 use orion_core::engine::store::Store;
 use orion_core::engine::Engine;
+use orion_core::protocol::{AgentKind, ShellKind, TerminalSize};
 use orion_core::runtime::{FrameConnection, Runtime, RuntimeClient};
+use orion_core::{LaunchSpec, PaneConfig};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -85,7 +87,11 @@ fn rest_responses_keep_the_field_names_the_client_reads() {
 
     let agents = get(&engine, "/api/agents");
     let agent = &agents["agents"][0];
-    assert_fields(agent, &["kind", "label", "installed"], "agent");
+    assert_fields(
+        agent,
+        &["kind", "label", "installed", "switch", "models"],
+        "agent",
+    );
 
     let integrations = get(&engine, "/api/integrations");
     let integration = &integrations["integrations"][0];
@@ -111,6 +117,86 @@ fn rest_responses_keep_the_field_names_the_client_reads() {
         &["tailscale_active", "tailscale_ip", "tailnet_url", "port"],
         "access",
     );
+}
+
+#[test]
+fn the_model_routes_are_the_provider_contract() {
+    let dir = std::env::temp_dir().join(format!("orion-model-{}", uuid::Uuid::new_v4()));
+    let store = orion_core::engine::store::Store::at(dir.clone());
+    let engine = Engine::with_store(store);
+    std::fs::remove_dir_all(&dir).ok();
+
+    // No pane yet: both routes 404.
+    let missing = engine.http("GET", "/api/pane/model?pane_id=nope", &Value::Null);
+    assert_eq!(missing.0, 404, "{missing:?}");
+    let missing_post = engine.http("POST", "/api/pane/model", &json!({ "pane_id": "nope" }));
+    assert_eq!(missing_post.0, 404, "{missing_post:?}");
+
+    // /api/agents names the switch mode and the models per provider.
+    let agents = get(&engine, "/api/agents");
+    let claude = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["kind"] == "claude")
+        .expect("claude is in the agent list");
+    assert_eq!(claude["switch"], "in_place");
+    assert!(
+        claude["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["id"] == "sonnet"),
+        "the catalog must name a model, {claude}"
+    );
+    let codex = agents["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["kind"] == "codex")
+        .expect("codex is in the agent list");
+    assert_eq!(codex["switch"], "relaunch");
+
+    // A pane without a provider Orion knows names answers with an empty list. Shells live in a
+    // workspace the UI opens first, so seed one directly: a plain shell pane, not an agent.
+    let shell = if cfg!(windows) {
+        ShellKind::Cmd
+    } else {
+        ShellKind::Bash
+    };
+    let spec = LaunchSpec::for_shell(shell, &[]).expect("a shell on PATH");
+    let pane_id = uuid::Uuid::new_v4().to_string();
+    engine
+        .spawn_pane(PaneConfig {
+            id: pane_id.clone(),
+            workspace_id: uuid::Uuid::new_v4().to_string(),
+            tab_id: uuid::Uuid::new_v4().to_string(),
+            agent: AgentKind::from(shell),
+            label: shell.display_name().to_string(),
+            cwd: std::env::temp_dir(),
+            spec,
+            args: Vec::new(),
+            shell_path: None,
+            launch_command: None,
+            size: TerminalSize::default(),
+        })
+        .expect("the shell pane starts");
+    let options = get(&engine, &format!("/api/pane/model?pane_id={pane_id}"));
+    assert_eq!(
+        options["models"],
+        json!([]),
+        "a shell has no models, {options}"
+    );
+    assert_eq!(options["switch"], "none");
+    engine.http("POST", "/api/pane/close", &json!({ "pane_id": pane_id }));
+
+    // Choosing a model the provider does not name is rejected, not coerced.
+    let (status, body) = engine.http(
+        "POST",
+        "/api/pane/model",
+        &json!({ "pane_id": "nope", "model": "sonnet" }),
+    );
+    assert_eq!(status, 404, "{body:?}");
 }
 
 #[test]

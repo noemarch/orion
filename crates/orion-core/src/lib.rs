@@ -5,6 +5,7 @@ mod ghostty_extra;
 pub mod process;
 pub mod prompt;
 pub mod protocol;
+pub mod providers;
 pub mod pty;
 pub mod runtime;
 pub mod screen;
