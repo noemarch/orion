@@ -21,6 +21,7 @@ use crate::engine::push::PushService;
 use crate::engine::session::{SessionState, Tab, Workspace};
 use crate::engine::store::{spec_for_saved_pane, Store, DEFAULT_SIZE};
 use crate::engine::tailscale;
+use crate::engine::thread::{is_git_repo, Project, Thread};
 use crate::engine::transcript_manager::TranscriptManager;
 use crate::engine::watcher::Watcher;
 use crate::engine::{expand_home, home_dir, PROTOCOL_VERSION};
@@ -139,6 +140,9 @@ impl RouteTable {
             ("POST", "/api/worktree/create") => self.worktree_create(body, true),
             ("POST", "/api/worktree/open") => self.worktree_create(body, false),
             ("POST", "/api/worktree/remove") => self.worktree_remove(body),
+            ("GET", "/api/projects") => Ok((200, self.projects())),
+            ("GET", "/api/threads") => self.threads(&query),
+            ("POST", "/api/thread/create") => self.thread_create(body),
             ("POST", "/api/tab/create") => self.create_tab(body),
             ("POST", "/api/tab/rename") => self.rename_tab(body),
             ("POST", "/api/tab/close") => self.close_tab(body),
@@ -505,13 +509,18 @@ impl RouteTable {
         &self,
         query: &HashMap<String, String>,
     ) -> std::result::Result<(u16, Value), (u16, Value)> {
-        let workspace_id = required(query, "workspace_id")?;
-        let cwd = {
-            let session = self.session.read();
-            let workspace = session.workspace_of(workspace_id).ok_or_else(|| {
-                api_error(404, "workspace_not_found", "That workspace is not open.")
-            })?;
-            workspace.cwd.clone()
+        // Two callers: an open workspace names itself, and the new-thread dialog names a folder
+        // it has not opened yet. Both ask the same question about the same repository.
+        let cwd = match query.get("path").map(String::as_str) {
+            Some(path) if !path.is_empty() => resolve_cwd(Some(path))?,
+            _ => {
+                let workspace_id = required(query, "workspace_id")?;
+                let session = self.session.read();
+                let workspace = session.workspace_of(workspace_id).ok_or_else(|| {
+                    api_error(404, "workspace_not_found", "That workspace is not open.")
+                })?;
+                workspace.cwd.clone()
+            }
         };
         Ok((
             200,
@@ -613,6 +622,296 @@ impl RouteTable {
                 "branch": branch,
                 "already_open": false,
             }),
+        ))
+    }
+
+    /// `GET /api/projects`: the durable project records threads hang off.
+    fn projects(&self) -> Value {
+        let session = self.session.read();
+        let projects = session
+            .projects
+            .iter()
+            .map(|project| {
+                json!({
+                    "id": project.id,
+                    "label": project.label,
+                    "path": project.path.to_string_lossy(),
+                    "is_git": project.is_git,
+                    "thread_count": session
+                        .threads
+                        .iter()
+                        .filter(|thread| thread.project_id == project.id)
+                        .count(),
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "projects": projects })
+    }
+
+    /// `GET /api/threads[?project_id=…]`: the sidebar's thread rows. Git is asked for the branch
+    /// after the session lock is released, so a slow repository cannot stall the session.
+    fn threads(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let filter = query
+            .get("project_id")
+            .map(String::as_str)
+            .filter(|id| !id.is_empty());
+        let rows = {
+            let session = self.session.read();
+            session
+                .threads
+                .iter()
+                .filter(|thread| filter.is_none_or(|id| thread.project_id == id))
+                .map(|thread| {
+                    (
+                        thread.id.clone(),
+                        thread.project_id.clone(),
+                        session
+                            .project(&thread.project_id)
+                            .map(|project| project.label.clone())
+                            .unwrap_or_default(),
+                        thread.worktree_path.clone(),
+                        session.panes.get(&thread.pane_id).cloned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let threads = rows
+            .into_iter()
+            .map(|(id, project_id, project_label, worktree_path, pane)| {
+                let branch = worktree_path
+                    .as_deref()
+                    .and_then(|path| crate::engine::worktree::branch_at(Path::new(path)));
+                json!({
+                    "id": id,
+                    "project_id": project_id,
+                    "project_label": project_label,
+                    "label": pane.as_ref().map(|pane| pane.label()).unwrap_or_default(),
+                    "worktree_path": worktree_path,
+                    "branch": branch,
+                    "pane": {
+                        "pane_id": pane.as_ref().map(|pane| pane.id.clone()),
+                        "status": pane.as_ref().map(|pane| pane.status().as_wire()),
+                        "model": pane.as_ref().and_then(|pane| pane.selected_model()),
+                        "agent": pane.as_ref().map(|pane| pane.agent.wire_kind().to_string()),
+                        "agent_label": pane.as_ref().map(|pane| pane.agent.display_name().to_string()),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok((200, json!({ "threads": threads })))
+    }
+
+    /// `POST /api/thread/create`: resolve the project, choose the worktree once, and spawn the
+    /// thread's single agent pane under a workspace whose id is the thread's.
+    fn thread_create(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let agent = agent_request(body)?;
+        let project_path = self.thread_project_path(body)?;
+        let project_is_git = is_git_repo(&project_path);
+        let thread_id = Uuid::new_v4().to_string();
+        let worktree_spec = body.get("worktree");
+        let mode = worktree_spec
+            .and_then(|worktree| worktree.get("mode"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+            .unwrap_or("none");
+        let explicit_path = match worktree_spec
+            .and_then(|worktree| worktree.get("path"))
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+        {
+            Some(path) => {
+                let path = PathBuf::from(path);
+                if !path.is_absolute() {
+                    return Err(api_error(
+                        400,
+                        "invalid_path",
+                        "worktree.path must be absolute.",
+                    ));
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        let worktree = match mode {
+            "none" => None,
+            "new" | "existing" => {
+                if !project_is_git {
+                    return Err(api_error(
+                        400,
+                        "not_a_repository",
+                        "A worktree needs a git repository; that folder is not one.",
+                    ));
+                }
+                let requested_branch = worktree_spec
+                    .and_then(|worktree| worktree.get("branch"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|branch| !branch.is_empty())
+                    .map(str::to_string);
+                let branch = match (mode, requested_branch) {
+                    (_, Some(branch)) => branch,
+                    ("new", None) => {
+                        let suffix = Uuid::new_v4().simple().to_string();
+                        format!("thread/{}", &suffix[..8])
+                    }
+                    _ => {
+                        return Err(api_error(
+                            400,
+                            "invalid_request",
+                            "worktree.branch is required for an existing branch.",
+                        ))
+                    }
+                };
+                let path = explicit_path.unwrap_or_else(|| {
+                    crate::engine::worktree::default_worktree_path(&project_path, &branch)
+                });
+                let created = if mode == "new" {
+                    let base = worktree_spec
+                        .and_then(|worktree| worktree.get("base"))
+                        .and_then(Value::as_str)
+                        .filter(|base| !base.trim().is_empty());
+                    crate::engine::worktree::create(&project_path, &path, &branch, base)
+                } else {
+                    crate::engine::worktree::checkout(&project_path, &path, &branch)
+                };
+                created.map_err(|error| {
+                    api_error(
+                        400,
+                        "worktree_create_failed",
+                        &format!("The worktree could not be created: {error}"),
+                    )
+                })?;
+                Some((path, branch))
+            }
+            _ => {
+                return Err(api_error(
+                    400,
+                    "invalid_request",
+                    "worktree.mode must be new, existing, or none.",
+                ))
+            }
+        };
+        let project_label = folder_name(&project_path).unwrap_or_else(|| "Project".to_string());
+        let label = body
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|label| !label.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                worktree
+                    .as_ref()
+                    .map(|(_, branch)| branch.clone())
+                    .unwrap_or_else(|| project_label.clone())
+            });
+        let project_id = {
+            let mut session = self.session.write();
+            match session
+                .projects
+                .iter()
+                .find(|project| project.path == project_path)
+            {
+                Some(project) => project.id.clone(),
+                None => {
+                    let project = Project::new(project_label, project_path.clone(), project_is_git);
+                    let id = project.id.clone();
+                    session.projects.push(project);
+                    id
+                }
+            }
+        };
+        let tab_id = Uuid::new_v4().to_string();
+        let pane_id = Uuid::new_v4().to_string();
+        let run_cwd = worktree
+            .as_ref()
+            .map(|(path, _)| path.clone())
+            .unwrap_or_else(|| project_path.clone());
+        let pane = self
+            .spawn_pane_request(PaneRequest {
+                id: pane_id.clone(),
+                workspace_id: thread_id.clone(),
+                tab_id: tab_id.clone(),
+                agent: agent.kind,
+                label: label.clone(),
+                cwd: run_cwd.clone(),
+                args: agent.args,
+                session: None,
+                resume_last: false,
+            })
+            .map_err(|error| {
+                api_error(
+                    400,
+                    "agent_failed",
+                    &format!("The agent could not start: {error}"),
+                )
+            })?;
+        // A thread is one workspace, one tab, one pane: the ids line up so the shell's existing
+        // activation paths (focus a workspace or a pane) work without a translation layer.
+        let created_workspace = self
+            .session
+            .register_pane(&pane, &thread_id, &tab_id, &label, &run_cwd);
+        if created_workspace {
+            self.watchers.lock().insert(
+                thread_id.clone(),
+                Watcher::start(run_cwd, Arc::clone(&self.connections)),
+            );
+        }
+        {
+            let mut session = self.session.write();
+            session.threads.push(Thread::new(
+                thread_id.clone(),
+                project_id.clone(),
+                worktree
+                    .as_ref()
+                    .map(|(path, _)| path.to_string_lossy().to_string()),
+                pane_id.clone(),
+            ));
+        }
+        self.save();
+        Ok((
+            200,
+            json!({
+                "thread_id": thread_id,
+                "project_id": project_id,
+                "pane_id": pane_id,
+                "worktree_path": worktree
+                    .as_ref()
+                    .map(|(path, _)| path.to_string_lossy().to_string()),
+                "branch": worktree.map(|(_, branch)| branch),
+            }),
+        ))
+    }
+
+    /// The project a create request names: a path (expanded like every other cwd) or an id from a
+    /// record that is already known.
+    fn thread_project_path(&self, body: &Value) -> std::result::Result<PathBuf, (u16, Value)> {
+        if let Some(path) = body
+            .get("project_path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+        {
+            return resolve_cwd(Some(path));
+        }
+        if let Some(id) = body.get("project_id").and_then(Value::as_str) {
+            let session = self.session.read();
+            if let Some(project) = session.project(id) {
+                if project.path.is_dir() {
+                    return Ok(project.path.clone());
+                }
+                return Err(api_error(
+                    400,
+                    "invalid_cwd",
+                    "That project's directory is not there.",
+                ));
+            }
+        }
+        Err(api_error(
+            400,
+            "invalid_request",
+            "project_path or project_id is required.",
         ))
     }
 
@@ -3102,6 +3401,207 @@ mod tests {
             "test".to_string(),
             Arc::new(ConnectionRegistry::new()),
         )
+    }
+
+    fn git_thread_project() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orion-thread-git-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("project dir");
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            run_git(&dir, args);
+        }
+        std::fs::write(dir.join("seed.txt"), "seed\n").expect("seed file");
+        run_git(&dir, &["add", "--", "seed.txt"]);
+        run_git(&dir, &["commit", "-q", "-m", "seed"]);
+        dir
+    }
+
+    fn run_git(cwd: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_available() -> bool {
+        find_in_path("git").is_some()
+    }
+
+    fn plain_project() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orion-thread-plain-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("project dir");
+        dir
+    }
+
+    fn create_thread(routes: &RouteTable, body: Value) -> Value {
+        let (status, created) = routes.http("POST", "/api/thread/create", &body);
+        assert_eq!(status, 200, "thread create failed: {created}");
+        created
+    }
+
+    #[test]
+    fn thread_create_without_a_worktree_records_a_durable_project_and_thread() {
+        let routes = test_routes();
+        let project = plain_project();
+        let created = create_thread(
+            &routes,
+            json!({ "project_path": project.to_string_lossy(), "agent": { "kind": "claude" } }),
+        );
+        assert_eq!(created["worktree_path"], Value::Null);
+        assert_eq!(created["branch"], Value::Null);
+        let thread_id = created["thread_id"]
+            .as_str()
+            .expect("thread id")
+            .to_string();
+        let project_id = created["project_id"]
+            .as_str()
+            .expect("project id")
+            .to_string();
+
+        // Asking again for the same directory reuses the project record, never the thread.
+        let second = create_thread(
+            &routes,
+            json!({ "project_id": project_id, "agent": { "kind": "claude" } }),
+        );
+        assert_eq!(second["project_id"].as_str(), Some(project_id.as_str()));
+        assert_ne!(second["thread_id"].as_str(), Some(thread_id.as_str()));
+
+        let saved = routes.session.to_saved();
+        assert_eq!(saved.projects.len(), 1, "one project record");
+        assert_eq!(saved.projects[0].id, project_id);
+        assert_eq!(saved.threads.len(), 2, "two threads on one project");
+        assert!(saved.threads.iter().any(|thread| thread.id == thread_id));
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn thread_create_with_a_new_worktree_checks_out_the_branch() {
+        if !git_available() {
+            eprintln!("skipped: git is not on PATH");
+            return;
+        }
+        let routes = test_routes();
+        let project = git_thread_project();
+        let created = create_thread(
+            &routes,
+            json!({
+                "project_path": project.to_string_lossy(),
+                "agent": { "kind": "claude" },
+                "worktree": { "mode": "new", "branch": "feat/thread" },
+            }),
+        );
+        let worktree = PathBuf::from(created["worktree_path"].as_str().expect("a worktree path"));
+        assert!(worktree.is_dir(), "the checkout exists: {worktree:?}");
+        assert_eq!(created["branch"], "feat/thread");
+        assert_eq!(
+            crate::engine::worktree::branch_at(&worktree).as_deref(),
+            Some("feat/thread"),
+            "the checkout is on the branch the thread named"
+        );
+        let snapshot = routes.snapshot_value();
+        let pane = snapshot["panes"]
+            .as_array()
+            .expect("panes")
+            .iter()
+            .find(|pane| pane["pane_id"] == created["pane_id"])
+            .expect("the thread pane");
+        assert_eq!(
+            pane["cwd"].as_str(),
+            Some(worktree.to_string_lossy().as_ref()),
+            "the agent runs in the worktree"
+        );
+        assert_eq!(pane["git_branch"], "feat/thread");
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn thread_create_with_an_existing_branch_checks_it_out() {
+        if !git_available() {
+            eprintln!("skipped: git is not on PATH");
+            return;
+        }
+        let routes = test_routes();
+        let project = git_thread_project();
+        run_git(&project, &["branch", "existing"]);
+        let created = create_thread(
+            &routes,
+            json!({
+                "project_path": project.to_string_lossy(),
+                "agent": { "kind": "claude" },
+                "worktree": { "mode": "existing", "branch": "existing" },
+            }),
+        );
+        assert_eq!(created["branch"], "existing");
+        let worktree = PathBuf::from(created["worktree_path"].as_str().expect("a worktree path"));
+        assert_eq!(
+            crate::engine::worktree::branch_at(&worktree).as_deref(),
+            Some("existing"),
+            "an existing branch is checked out, not created"
+        );
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn thread_create_with_a_worktree_on_a_plain_folder_is_refused() {
+        let routes = test_routes();
+        let project = plain_project();
+        let (status, body) = routes.http(
+            "POST",
+            "/api/thread/create",
+            &json!({
+                "project_path": project.to_string_lossy(),
+                "agent": { "kind": "claude" },
+                "worktree": { "mode": "new" },
+            }),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "not_a_repository");
+        assert!(routes.session.to_saved().threads.is_empty());
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn threads_list_filters_by_project() {
+        let routes = test_routes();
+        let one = plain_project();
+        let two = plain_project();
+        let first = create_thread(
+            &routes,
+            json!({ "project_path": one.to_string_lossy(), "agent": { "kind": "claude" } }),
+        );
+        let second = create_thread(
+            &routes,
+            json!({ "project_path": two.to_string_lossy(), "agent": { "kind": "claude" } }),
+        );
+
+        let (status, all) = routes.http("GET", "/api/threads", &Value::Null);
+        assert_eq!(status, 200);
+        assert_eq!(all["threads"].as_array().expect("threads").len(), 2);
+        let (status, filtered) = routes.http(
+            "GET",
+            &format!(
+                "/api/threads?project_id={}",
+                first["project_id"].as_str().unwrap()
+            ),
+            &Value::Null,
+        );
+        assert_eq!(status, 200);
+        let threads = filtered["threads"].as_array().expect("threads");
+        assert_eq!(threads.len(), 1, "only the requested project: {filtered}");
+        assert_eq!(threads[0]["id"], first["thread_id"]);
+        assert_ne!(threads[0]["id"], second["thread_id"]);
+        assert_eq!(threads[0]["pane"]["pane_id"], first["pane_id"]);
+        let _ = std::fs::remove_dir_all(one);
+        let _ = std::fs::remove_dir_all(two);
     }
 
     fn seed_workspace(routes: &RouteTable) {

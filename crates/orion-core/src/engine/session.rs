@@ -11,9 +11,13 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use serde_json::{json, Value};
+use tracing::warn;
 
 use crate::engine::pane::Pane;
-use crate::engine::store::{SavedPane, SavedSession, SavedTab, SavedWorkspace};
+use crate::engine::store::{
+    SavedPane, SavedProject, SavedSession, SavedTab, SavedThread, SavedWorkspace,
+};
+use crate::engine::thread::{Project, Thread};
 use crate::protocol::{AgentStatus, TabLayout};
 
 /// One workspace: its label, directory, and ordered tabs.
@@ -47,6 +51,10 @@ pub struct Session {
     pub panes: HashMap<String, Arc<Pane>>,
     pub focused_pane: Option<String>,
     pub next_number: u32,
+    /// Project records: durable identities for the directories threads hang off.
+    pub projects: Vec<Project>,
+    /// Thread records: durable identities above their single agent pane.
+    pub threads: Vec<Thread>,
 }
 
 impl Session {
@@ -66,6 +74,16 @@ impl Session {
     /// The workspace with this id, if it is open.
     pub fn workspace_of(&self, id: &str) -> Option<&Workspace> {
         self.workspaces.iter().find(|workspace| workspace.id == id)
+    }
+
+    /// The thread that owns this pane, if any.
+    pub fn thread_of_pane(&self, pane_id: &str) -> Option<&Thread> {
+        self.threads.iter().find(|thread| thread.pane_id == pane_id)
+    }
+
+    /// The project record with this id, if it is known.
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|project| project.id == id)
     }
 }
 
@@ -244,7 +262,20 @@ impl SessionState {
         let panes = session
             .panes
             .iter()
-            .map(|(id, pane)| pane.info(Some(id) == focused.as_ref()))
+            .map(|(id, pane)| {
+                let mut info = pane.info(Some(id) == focused.as_ref());
+                // A thread pane also says where it runs and on what branch, when the user chose a
+                // worktree at creation. The pane itself has no thread state, so the session — the
+                // one owner of threads — adds it here.
+                if let Some(thread) = session.thread_of_pane(id) {
+                    if let Some(worktree) = thread.worktree_path.as_deref() {
+                        info["worktree_path"] = json!(worktree);
+                        info["git_branch"] =
+                            json!(crate::engine::worktree::branch_at(Path::new(worktree)));
+                    }
+                }
+                info
+            })
             .collect::<Vec<_>>();
         let agents = session
             .panes
@@ -309,6 +340,22 @@ impl SessionState {
                 args: pane.args.clone(),
                 session_id: None,
                 shell_path: pane.shell_path.clone(),
+            });
+        }
+        for project in &session.projects {
+            saved.projects.push(SavedProject {
+                id: project.id.clone(),
+                label: project.label.clone(),
+                path: project.path.to_string_lossy().to_string(),
+                is_git: project.is_git,
+            });
+        }
+        for thread in &session.threads {
+            saved.threads.push(SavedThread {
+                id: thread.id.clone(),
+                project_id: thread.project_id.clone(),
+                worktree_path: thread.worktree_path.clone(),
+                pane_id: thread.pane_id.clone(),
             });
         }
         saved
@@ -379,6 +426,61 @@ impl SessionState {
         for (id, pane) in restored {
             session.panes.insert(id, pane);
         }
+        // Projects and threads come back with their saved ids. A record whose directory is gone,
+        // or whose pane did not relaunch, is dropped the same way a dead pane is: name it in the
+        // log instead of inventing a replacement.
+        let mut projects = Vec::new();
+        for project in &saved.projects {
+            let path = PathBuf::from(&project.path);
+            if !path.is_dir() {
+                warn!(
+                    "not restoring project {}: {} is gone",
+                    project.id, project.path
+                );
+                continue;
+            }
+            projects.push(Project {
+                id: project.id.clone(),
+                label: project.label.clone(),
+                path,
+                is_git: project.is_git,
+            });
+        }
+        for thread in &saved.threads {
+            if !projects
+                .iter()
+                .any(|project| project.id == thread.project_id)
+            {
+                warn!(
+                    "not restoring thread {}: project {} is gone",
+                    thread.id, thread.project_id
+                );
+                continue;
+            }
+            if !session.panes.contains_key(&thread.pane_id) {
+                warn!(
+                    "not restoring thread {}: pane {} did not come back",
+                    thread.id, thread.pane_id
+                );
+                continue;
+            }
+            if let Some(worktree) = thread.worktree_path.as_deref() {
+                if !Path::new(worktree).is_dir() {
+                    warn!(
+                        "not restoring thread {}: worktree {} is gone",
+                        thread.id, worktree
+                    );
+                    continue;
+                }
+            }
+            session.threads.push(Thread {
+                id: thread.id.clone(),
+                project_id: thread.project_id.clone(),
+                worktree_path: thread.worktree_path.clone(),
+                pane_id: thread.pane_id.clone(),
+            });
+        }
+        session.projects = projects;
         if let Some(focused) = &saved.focused_pane_id {
             if session.panes.contains_key(focused) {
                 session.focused_pane = Some(focused.clone());
@@ -563,6 +665,8 @@ mod tests {
             ],
             panes: Vec::new(),
             focused_pane_id: Some("pane-2".to_string()),
+            projects: Vec::new(),
+            threads: Vec::new(),
         };
         let restored = HashMap::from([
             ("pane-1".to_string(), fake_pane("pane-1")),
@@ -594,5 +698,90 @@ mod tests {
             Some("pane-2"),
             "the restored selection is what the next restart saves"
         );
+    }
+
+    fn thread_saved_session(project: &str, worktree: &Path) -> SavedSession {
+        SavedSession {
+            version: 1,
+            workspaces: Vec::new(),
+            panes: Vec::new(),
+            focused_pane_id: None,
+            projects: vec![SavedProject {
+                id: "project-1".to_string(),
+                label: "orion".to_string(),
+                path: project.to_string(),
+                is_git: true,
+            }],
+            threads: vec![SavedThread {
+                id: "thread-1".to_string(),
+                project_id: "project-1".to_string(),
+                worktree_path: Some(worktree.to_string_lossy().to_string()),
+                pane_id: "pane-1".to_string(),
+            }],
+        }
+    }
+
+    fn thread_restore_dirs() -> (PathBuf, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("orion-thread-restore-{}", uuid::Uuid::new_v4()));
+        let worktree = dir.join("worktree");
+        std::fs::create_dir_all(&worktree).expect("worktree directory");
+        (dir, worktree)
+    }
+
+    #[test]
+    fn restoring_keeps_the_project_and_thread_ids() {
+        let (project, worktree) = thread_restore_dirs();
+        let saved = thread_saved_session(&project.to_string_lossy(), &worktree);
+        let restored = HashMap::from([("pane-1".to_string(), fake_pane("pane-1"))]);
+
+        let state = SessionState::new();
+        state.load_restored(&saved, restored);
+
+        let after = state.to_saved();
+        assert_eq!(after.projects.len(), 1, "the project came back");
+        assert_eq!(
+            after.projects[0].id, "project-1",
+            "the project id is stable"
+        );
+        assert_eq!(after.threads.len(), 1, "the thread came back");
+        assert_eq!(after.threads[0].id, "thread-1", "the thread id is stable");
+        assert_eq!(
+            after.threads[0].worktree_path.as_deref(),
+            Some(worktree.to_string_lossy().as_ref()),
+            "the worktree chosen at creation is remembered"
+        );
+        let snapshot = state.snapshot_value("0.0.0-test", 1);
+        assert_eq!(
+            snapshot["panes"][0]["worktree_path"],
+            worktree.to_string_lossy().as_ref(),
+            "the pane tells the sidebar where the thread runs: {snapshot}"
+        );
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a_thread_whose_worktree_is_gone_is_dropped_on_restore() {
+        let (project, worktree) = thread_restore_dirs();
+        let saved = thread_saved_session(&project.to_string_lossy(), &worktree);
+        std::fs::remove_dir_all(&worktree).expect("the worktree disappears");
+
+        let state = SessionState::new();
+        state.load_restored(
+            &saved,
+            HashMap::from([("pane-1".to_string(), fake_pane("pane-1"))]),
+        );
+
+        let after = state.to_saved();
+        assert_eq!(
+            after.projects.len(),
+            1,
+            "the project directory still exists"
+        );
+        assert!(
+            after.threads.is_empty(),
+            "the thread is dropped with its checkout: {after:?}"
+        );
+        let _ = std::fs::remove_dir_all(project);
     }
 }

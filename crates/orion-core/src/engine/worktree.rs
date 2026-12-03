@@ -92,6 +92,26 @@ pub fn create(cwd: &Path, path: &Path, branch: &str, base: Option<&str>) -> Resu
     Ok(())
 }
 
+/// Checks an existing branch out into `path` (`git worktree add <path> <branch>`). Unlike
+/// [`create`], the branch must already exist.
+pub fn checkout(cwd: &Path, path: &Path, branch: &str) -> Result<(), String> {
+    let path = path.to_string_lossy().to_string();
+    git(cwd, &["worktree", "add", &path, branch])?;
+    Ok(())
+}
+
+/// The branch checked out at `path`, when it is a git worktree on a branch. `None` for a
+/// detached head, a bare repository, or a directory git cannot read.
+pub fn branch_at(path: &Path) -> Option<String> {
+    let text = git(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    let branch = text.trim();
+    if branch.is_empty() || branch == "HEAD" {
+        None
+    } else {
+        Some(branch.to_string())
+    }
+}
+
 /// Removes the worktree at `path`, with `--force` when asked.
 /// Git refuses to remove the current worktree from inside it, so the command runs in the
 /// main checkout instead.
