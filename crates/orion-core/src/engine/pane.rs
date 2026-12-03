@@ -98,7 +98,21 @@ struct PaneState {
     grid_seq: u64,
     prompt: Option<DetectedPrompt>,
     exit: Option<i32>,
+    /// The model the CLI itself reported for its current session.
     reported_model: Option<String>,
+    /// The model the user chose. It is what the pane runs, or what it will run
+    /// the next time it is launched when the provider can only switch on start.
+    selected_model: Option<String>,
+}
+
+/// The model a pane shows: the user's choice when there is one, otherwise what
+/// the CLI reported about itself. `None` means nobody has named a model yet, and
+/// the UI must say so rather than invent one.
+fn model_label(state: &PaneState) -> Option<String> {
+    state
+        .selected_model
+        .clone()
+        .or_else(|| state.reported_model.clone())
 }
 
 /// A live agent pane.
@@ -135,6 +149,7 @@ impl Pane {
             prompt: None,
             exit: None,
             reported_model: None,
+            selected_model: None,
         }));
 
         // Prompt detection scans the whole visible screen, so it must not run per PTY chunk under
@@ -579,7 +594,7 @@ impl Pane {
             "pane_kind": if self.agent.is_shell() { "shell" } else { "agent" },
             "agent_kind": self.agent.wire_kind(),
             "shell_path": self.shell_path,
-            "model": state.reported_model.clone(),
+            "model": model_label(&state),
         })
     }
 
@@ -607,12 +622,22 @@ impl Pane {
             "pane_kind": if self.agent.is_shell() { "shell" } else { "agent" },
             "agent_kind": self.agent.wire_kind(),
             "shell_path": self.shell_path,
-            "model": state.reported_model.clone(),
+            "model": model_label(&state),
         })
     }
 
     pub fn set_reported_model(&self, model: Option<String>) {
         self.state.lock().reported_model = model;
+    }
+
+    /// Records the model the user chose. Returns the previous choice.
+    pub fn select_model(&self, model: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.state.lock().selected_model, model)
+    }
+
+    /// The model the user chose, if any.
+    pub fn selected_model(&self) -> Option<String> {
+        self.state.lock().selected_model.clone()
     }
 
     /// Whether this pane runs a user-invoked shell rather than an AI agent CLI.
@@ -902,6 +927,7 @@ mod tests {
             prompt: None,
             exit: None,
             reported_model: None,
+            selected_model: None,
         }
     }
 
@@ -1000,6 +1026,53 @@ mod tests {
             Some("claude-sonnet-4-5")
         );
         assert_eq!(agent.get("model"), info.get("model"));
+    }
+
+    #[test]
+    fn a_chosen_model_is_what_the_pane_shows() {
+        let spec = LaunchSpec {
+            program: std::env::current_exe().expect("the test binary's path"),
+            args: vec!["--list".to_string()],
+        };
+        let events: Arc<dyn Fn(PaneEvent) + Send + Sync> = Arc::new(|_| {});
+        let pane = Pane::spawn(
+            PaneConfig {
+                id: "p1".to_string(),
+                workspace_id: "ws-1".to_string(),
+                tab_id: "t1".to_string(),
+                agent: AgentKind::Claude,
+                label: "Build".to_string(),
+                cwd: std::env::current_dir().expect("a working directory"),
+                spec,
+                args: Vec::new(),
+                shell_path: None,
+                launch_command: None,
+                size: TerminalSize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            },
+            events,
+        )
+        .expect("a stand-in pane spawns");
+
+        pane.set_reported_model(Some("sonnet".to_string()));
+        assert_eq!(pane.select_model(Some("opus".to_string())), None);
+        assert_eq!(pane.selected_model().as_deref(), Some("opus"));
+        assert_eq!(
+            pane.info(false).get("model").and_then(Value::as_str),
+            Some("opus"),
+            "the choice outranks what the CLI last reported"
+        );
+
+        assert_eq!(pane.select_model(None).as_deref(), Some("opus"));
+        assert_eq!(
+            pane.info(false).get("model").and_then(Value::as_str),
+            Some("sonnet"),
+            "clearing the choice falls back to the reported model"
+        );
     }
 
     #[test]

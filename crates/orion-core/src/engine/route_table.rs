@@ -154,6 +154,8 @@ impl RouteTable {
             ("POST", "/api/pane/focus") => self.focus_pane(body),
             ("POST", "/api/pane/rename") => self.rename_pane(body),
             ("POST", "/api/pane/clear") => self.clear_pane(body),
+            ("GET", "/api/pane/model") => self.model_options(&query),
+            ("POST", "/api/pane/model") => self.select_model(body),
             ("GET", "/api/pane/read") => self.read_pane(&query),
             ("GET", "/api/pane/conversation") => self.conversation(&query),
             ("GET", "/api/pane/omo-tasks") => self.omo_tasks(&query),
@@ -305,10 +307,23 @@ impl RouteTable {
         let agents = AgentRegistry::discover_all()
             .into_iter()
             .map(|agent| {
+                let profile = crate::providers::profile(agent.kind);
                 json!({
                     "kind": agent.kind.wire_kind(),
                     "label": agent.name,
                     "installed": agent.installed,
+                    "switch": profile.switch.wire(),
+                    "models": profile
+                        .models
+                        .iter()
+                        .map(|model| {
+                            json!({
+                                "id": model.id,
+                                "label": model.label,
+                                "default": model.default,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
                 })
             })
             .collect::<Vec<_>>();
@@ -2170,6 +2185,93 @@ impl RouteTable {
         ))
     }
 
+    /// GET /api/pane/model: the models the pane's provider names, its choice,
+    /// and how a choice reaches the pane. Shells and providers Orion has no
+    /// model for answer with an empty list.
+    fn model_options(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        let pane = self.pane(pane_id)?;
+        let profile = crate::providers::profile(pane.agent);
+        Ok((
+            200,
+            json!({
+                "pane_id": pane.id,
+                "provider": pane.agent.default_command(),
+                "current": pane.selected_model(),
+                "switch": profile.switch.wire(),
+                "models": profile
+                    .models
+                    .iter()
+                    .map(|model| {
+                        json!({
+                            "id": model.id,
+                            "label": model.label,
+                            "default": model.default,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            }),
+        ))
+    }
+
+    /// POST /api/pane/model: record a model for the pane. A provider that can
+    /// switch from its prompt (`in_place`) gets the command typed into the live
+    /// PTY; a relaunch provider saves the choice for the next launch. `model:
+    /// null` clears the choice.
+    fn select_model(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = body
+            .get("pane_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_error(400, "invalid_request", "pane_id is required."))?;
+        let pane = self.pane(pane_id)?;
+        let model_field = body.get("model");
+        let model = match model_field {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str().ok_or_else(|| {
+                api_error(400, "invalid_request", "model must be a string or null.")
+            })?),
+        };
+        let profile = crate::providers::profile(pane.agent);
+        let applied = match model {
+            Some(model) => {
+                if !profile.names(model) {
+                    return Err(api_error(
+                        400,
+                        "unknown_model",
+                        &format!("`{model}` is not a model of {}.", pane.agent.display_name()),
+                    ));
+                }
+                pane.select_model(Some(model.to_string()));
+                match profile.switch.in_place_command(model) {
+                    Some(command) if pane.exited().is_none() => {
+                        pane.write(&format!("{command}\r"))
+                            .map_err(|error| api_error(500, "write_failed", &format!("{error}")))?;
+                        "in_place"
+                    }
+                    _ => "next_launch",
+                }
+            }
+            None => {
+                pane.select_model(None);
+                "reset"
+            }
+        };
+        self.connections
+            .broadcast(json!({ "type": "session-changed" }));
+        Ok((
+            200,
+            json!({
+                "pane_id": pane_id,
+                "model": model,
+                "applied": applied,
+                "switch": profile.switch.wire(),
+            }),
+        ))
+    }
+
     fn answer_prompt(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
         let pane_id = body
             .get("pane_id")
@@ -2523,13 +2625,24 @@ impl RouteTable {
         if old.exited().is_none() {
             return Err(api_error(409, "pane_alive", "The pane is still running."));
         }
-        let (workspace_id, tab_id, label, cwd, agent, args, shell_path, launch_command) = (
+        // A model the user chose for a provider that only reads it at launch
+        // goes on the command line; the spec is built from the stored args plus
+        // that flag. In-place providers keep their choice in the pane instead.
+        let mut args = old.args.clone();
+        if let Some(model) = old.selected_model() {
+            if let Some(flag) = crate::providers::profile(old.agent).switch.launch_flag() {
+                if !args.iter().any(|arg| arg == flag) {
+                    args.push(flag.to_string());
+                    args.push(model);
+                }
+            }
+        }
+        let (workspace_id, tab_id, label, cwd, agent, shell_path, launch_command) = (
             old.workspace_id.clone(),
             old.tab_id.clone(),
             old.label(),
             old.cwd.clone(),
             old.agent,
-            old.args.clone(),
             old.shell_path.clone(),
             old.launch_command.clone(),
         );
@@ -2573,8 +2686,15 @@ impl RouteTable {
         );
         {
             let mut session = self.session.write();
-            session.panes.insert(pane_id.to_string(), new_pane);
+            session
+                .panes
+                .insert(pane_id.to_string(), Arc::clone(&new_pane));
             session.focused_pane = focused_before;
+        }
+        // Carry the user's model choice onto the fresh pane so a relaunch keeps
+        // it (and a later restart applies it to the command line again).
+        if let Some(model) = old.selected_model() {
+            new_pane.select_model(Some(model));
         }
         self.save();
         self.connections
