@@ -28,6 +28,7 @@ use crate::engine::watcher::Watcher;
 use crate::engine::{expand_home, home_dir, PROTOCOL_VERSION};
 use crate::error::Result;
 use crate::protocol::{AgentKind, AgentStatus, ShellKind, TabLayout, TerminalSize};
+use crate::providers::CommandAction;
 
 /// The REST seam.
 pub struct RouteTable {
@@ -170,7 +171,7 @@ impl RouteTable {
             ("GET", "/api/pane/read") => self.read_pane(&query),
             ("GET", "/api/pane/conversation") => self.conversation(&query),
             ("GET", "/api/pane/omo-tasks") => self.omo_tasks(&query),
-            ("GET", "/api/pane/commands") => Ok((200, json!({ "commands": [] }))),
+            ("GET", "/api/pane/commands") => self.pane_commands(&query),
             ("GET", "/api/pane/plan") => self.pane_plan(&query),
             ("POST", "/api/pane/prompt/answer") => self.answer_prompt(body),
             ("GET", "/api/pane/prompt") => self.prompt(&query),
@@ -179,6 +180,7 @@ impl RouteTable {
             ("POST", "/api/pane/find") => self.find(body),
             ("GET", "/api/pane/selection") => self.selection(&query),
             ("GET", "/api/workspace/directories") => self.directories(&query),
+            ("GET", "/api/workspace/mentions") => self.workspace_mentions(&query),
             ("GET", "/api/workspace/diff/files") => self.diff_files(&query),
             ("GET", "/api/workspace/diff/file") => self.diff_file(&query),
             ("GET", "/api/git/status") => self.git_status(&query),
@@ -2745,6 +2747,213 @@ impl RouteTable {
         Ok((200, queue_shape(&pane)))
     }
 
+    /// `GET /api/pane/commands`: the pane's provider commands, plus Orion's own `model` action
+    /// when the provider has a catalog. Nothing here runs: an `insert` command is text and a
+    /// `pick_model` is the shell calling `POST /api/pane/model`.
+    fn pane_commands(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        // A pane that is not open (or a provider Orion names nothing for) answers with no
+        // commands rather than an error: a picker with an empty list is the honest answer.
+        let Some(pane) = self.session.pane(pane_id) else {
+            return Ok((200, json!({ "commands": [] })));
+        };
+        let profile = crate::providers::profile(pane.agent);
+        let mut commands = profile
+            .commands
+            .iter()
+            .map(|command| {
+                json!({
+                    "name": command.name,
+                    "description": command.description,
+                    "action": command.action.wire(),
+                })
+            })
+            .collect::<Vec<_>>();
+        if !profile.models.is_empty() {
+            commands.insert(
+                0,
+                json!({
+                    "name": "model",
+                    "description": "Change the model for this thread",
+                    "action": CommandAction::PickModel.wire(),
+                }),
+            );
+        }
+        Ok((
+            200,
+            json!({
+                "pane_id": pane.id,
+                "provider": pane.agent.default_command(),
+                "commands": commands,
+            }),
+        ))
+    }
+
+    /// `GET /api/workspace/mentions`: one search over everything an `@` can name — the pane's
+    /// files and folders, the session's threads and projects, and the provider's models.
+    ///
+    /// The session read lock is released before the walk so a large tree cannot stall the
+    /// engine, and nothing here asks git anything.
+    fn workspace_mentions(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        let pane = self.pane(pane_id)?;
+        let needle = query
+            .get("q")
+            .map(|q| q.trim().to_lowercase())
+            .unwrap_or_default();
+        let limit = query
+            .get("limit")
+            .and_then(|limit| limit.parse::<usize>().ok())
+            .unwrap_or(60)
+            .clamp(1, 100);
+
+        // Snapshot the session's durable records under one short read lock, then drop it.
+        let (threads, projects) = {
+            let session = self.session.read();
+            let threads = session
+                .threads
+                .iter()
+                .map(|thread| {
+                    (
+                        thread.id.clone(),
+                        session
+                            .panes
+                            .get(&thread.pane_id)
+                            .map(|pane| pane.label())
+                            .unwrap_or_default(),
+                        session
+                            .project(&thread.project_id)
+                            .map(|project| project.label.clone())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let projects = session
+                .projects
+                .iter()
+                .map(|project| {
+                    (
+                        project.id.clone(),
+                        project.label.clone(),
+                        project.path.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (threads, projects)
+        };
+
+        let profile = crate::providers::profile(pane.agent);
+        let mut entries: Vec<(i32, Value)> = Vec::new();
+
+        // Threads, projects, and models: always present, matching ones first. A thread's mention
+        // carries the pane it activates; a project's carries its directory.
+        let rank = |text: &str| -> i32 {
+            if needle.is_empty() {
+                1
+            } else if text.to_lowercase().starts_with(&needle) {
+                0
+            } else if text.to_lowercase().contains(&needle) {
+                2
+            } else {
+                -1
+            }
+        };
+        for (id, label, project_label) in threads {
+            let label = if label.is_empty() {
+                project_label.clone()
+            } else {
+                label
+            };
+            let order = rank(&label);
+            if order >= 0 {
+                entries.push((
+                    order,
+                    json!({
+                        "kind": "thread",
+                        "label": label,
+                        "id": id,
+                        "detail": project_label,
+                    }),
+                ));
+            }
+        }
+        for (id, label, path) in projects {
+            let order = rank(&label);
+            if order >= 0 {
+                entries.push((
+                    order,
+                    json!({
+                        "kind": "project",
+                        "label": label,
+                        "id": id,
+                        "path": path.to_string_lossy(),
+                    }),
+                ));
+            }
+        }
+        for model in profile.models {
+            let order = rank(model.label);
+            if order >= 0 {
+                entries.push((
+                    order,
+                    json!({
+                        "kind": "model",
+                        "label": model.label,
+                        "id": model.id,
+                        "detail": if model.default { "default" } else { "" },
+                    }),
+                ));
+            }
+        }
+
+        let (files, folders) = walk_mentions(&pane.cwd, &needle);
+        for found in &files {
+            entries.push((
+                2,
+                json!({
+                    "kind": "file",
+                    "label": found.relative,
+                    "path": found.absolute,
+                    "detail": mention_detail(&found.relative),
+                }),
+            ));
+        }
+        for found in &folders {
+            entries.push((
+                2,
+                json!({
+                    "kind": "folder",
+                    "label": found.relative,
+                    "path": found.absolute,
+                    "detail": mention_detail(&found.relative),
+                }),
+            ));
+        }
+
+        // A stable sort keeps the walk's order (it already puts prefix matches first) inside
+        // each rank, and the limit clamps the total.
+        entries.sort_by_key(|(order, _)| *order);
+        let mentions = entries
+            .into_iter()
+            .map(|(_, mention)| mention)
+            .take(limit)
+            .collect::<Vec<_>>();
+        Ok((
+            200,
+            json!({
+                "pane_id": pane.id,
+                "query": needle,
+                "mentions": mentions,
+            }),
+        ))
+    }
+
     /// Types a composed message into the pane and records it. Every direct delivery clears the
     /// queue's pause: the user just acted.
     fn deliver(
@@ -3567,6 +3776,104 @@ fn queue_shape(pane: &Pane) -> Value {
             .map(queued_message_wire)
             .collect::<Vec<_>>(),
     })
+}
+
+/// One file or folder the mention walker found: how to show it and what to attach.
+struct MentionPath {
+    /// The absolute path, which is what a chip carries.
+    absolute: String,
+    /// The cwd-relative path, which is what the row shows and what the query matched.
+    relative: String,
+}
+
+/// The folder a relative path sits in, for the picker's secondary line.
+fn mention_detail(relative: &str) -> String {
+    Path::new(relative)
+        .parent()
+        .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+        .filter(|parent| !parent.is_empty())
+        .unwrap_or_default()
+}
+
+/// Walks the pane's directory for `@` candidates.
+///
+/// Bounded and cheap: at most 4000 directory entries are read, path containers and hidden
+/// entries (`.git`, `target`, `node_modules`, `.orion`) are skipped, and the walk never shells
+/// out. Prefix matches come first, then substring matches; at most 40 files and 15 folders.
+fn walk_mentions(cwd: &Path, needle: &str) -> (Vec<MentionPath>, Vec<MentionPath>) {
+    const MAX_ENTRIES: usize = 4000;
+    const MAX_FILES: usize = 40;
+    const MAX_FOLDERS: usize = 15;
+    let skipped = [".git", "target", "node_modules", ".orion"];
+
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    let mut directories = vec![cwd.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        let mut entries = entries
+            .filter_map(std::result::Result::ok)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || skipped.contains(&name.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(relative) = path.strip_prefix(cwd) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            let lower = relative.to_lowercase();
+            let matched = if needle.is_empty() {
+                true
+            } else {
+                lower.contains(needle) || name.to_lowercase().starts_with(needle)
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if matched && folders.len() < MAX_FOLDERS {
+                    folders.push(MentionPath {
+                        absolute: path.to_string_lossy().to_string(),
+                        relative,
+                    });
+                }
+                directories.push(path);
+            } else if file_type.is_file() && matched && files.len() < MAX_FILES {
+                files.push(MentionPath {
+                    absolute: path.to_string_lossy().to_string(),
+                    relative,
+                });
+            }
+        }
+    }
+    // Prefix matches first; `sort_by_key` is stable, so the walk's order survives inside a rank.
+    files.sort_by_key(|found| !is_prefix_match(&found.relative, needle));
+    folders.sort_by_key(|found| !is_prefix_match(&found.relative, needle));
+    (files, folders)
+}
+
+/// Whether a candidate starts with the query, at the start of its path or its final component.
+fn is_prefix_match(relative: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let lower = relative.to_lowercase();
+    lower.starts_with(needle)
+        || lower
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with(needle))
 }
 
 fn required<'a>(
@@ -5018,5 +5325,167 @@ mod tests {
             .sent_messages()
             .iter()
             .any(|message| message.text == "one edited"));
+    }
+
+    #[test]
+    fn provider_commands_name_the_model_action_and_claude_clear() {
+        let routes = test_routes();
+        let project = plain_project();
+        let created = create_thread(
+            &routes,
+            json!({ "project_path": project.to_string_lossy(), "agent": { "kind": "claude" } }),
+        );
+        let pane_id = created["pane_id"].as_str().expect("pane id").to_string();
+        let (status, body) = routes.http(
+            "GET",
+            &format!("/api/pane/commands?pane_id={pane_id}"),
+            &Value::Null,
+        );
+        assert_eq!(status, 200, "{body}");
+        let commands = body["commands"].as_array().expect("commands");
+        let model = &commands[0];
+        assert_eq!(model["name"], "model");
+        assert_eq!(model["action"], "pick_model");
+        let clear = commands
+            .iter()
+            .find(|command| command["name"] == "clear")
+            .expect("Claude Code names /clear");
+        assert_eq!(clear["action"], "insert");
+        assert!(!clear["description"].as_str().unwrap().is_empty());
+
+        // A shell pane (or a pane that is not open) has no commands.
+        let shell = shell_pane(&routes);
+        let empty = routes
+            .http(
+                "GET",
+                &format!("/api/pane/commands?pane_id={shell}"),
+                &Value::Null,
+            )
+            .1;
+        assert_eq!(empty["commands"], json!([]));
+        let unknown = routes.http("GET", "/api/pane/commands?pane_id=nope", &Value::Null);
+        assert_eq!(unknown.0, 200);
+        assert_eq!(unknown.1["commands"], json!([]));
+
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn mentions_cover_files_folders_threads_and_models() {
+        let routes = test_routes();
+        let project = plain_project();
+        std::fs::create_dir_all(project.join("src")).expect("src");
+        std::fs::write(project.join("src").join("composer.rs"), "// composed\n").expect("file");
+        std::fs::write(project.join("README.md"), "# readme\n").expect("readme");
+        let created = create_thread(
+            &routes,
+            json!({ "project_path": project.to_string_lossy(), "agent": { "kind": "claude" } }),
+        );
+        let pane_id = created["pane_id"].as_str().expect("pane id").to_string();
+
+        // An empty query offers the durable records and the top files: the session's thread and
+        // project are always among them, and every provider model is listed.
+        let all = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}"),
+                &Value::Null,
+            )
+            .1;
+        let all_mentions = all["mentions"].as_array().expect("mentions");
+        assert!(!all_mentions.is_empty(), "{all}");
+        for mention in all_mentions {
+            for field in ["kind", "label"] {
+                assert!(
+                    mention.get(field).is_some(),
+                    "a mention is missing {field}: {mention}"
+                );
+            }
+        }
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "model" && mention["id"] == "sonnet"),
+            "models are always offered: {all}"
+        );
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "thread"),
+            "the session's thread is offered: {all}"
+        );
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "project"),
+            "the session's project is offered: {all}"
+        );
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "file" && mention["label"] == "README.md"),
+            "the walker sees the project's files: {all}"
+        );
+
+        // A query narrows the list to what matches.
+        let body = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}&q=comp"),
+                &Value::Null,
+            )
+            .1;
+        let mentions = body["mentions"].as_array().expect("mentions");
+        assert!(!mentions.is_empty(), "{body}");
+        let file = mentions
+            .iter()
+            .find(|mention| mention["kind"] == "file")
+            .expect("a file mention");
+        assert_eq!(file["label"], "src/composer.rs");
+        assert_eq!(
+            file["path"],
+            json!(project
+                .join("src")
+                .join("composer.rs")
+                .to_string_lossy()
+                .to_string())
+        );
+        assert_eq!(file["detail"], "src");
+        assert!(
+            !mentions
+                .iter()
+                .any(|mention| mention["label"] == "README.md"),
+            "the query filters non-matching files: {body}"
+        );
+
+        // The limit clamps the total, and a folder is offerable by path.
+        let limited = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}&limit=2"),
+                &Value::Null,
+            )
+            .1;
+        assert_eq!(limited["mentions"].as_array().unwrap().len(), 2);
+        let folders = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}&q=src"),
+                &Value::Null,
+            )
+            .1;
+        assert!(
+            folders["mentions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|mention| mention["kind"] == "folder"
+                    && mention["path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("src"))),
+            "{folders}"
+        );
+
+        let _ = std::fs::remove_dir_all(project);
     }
 }
