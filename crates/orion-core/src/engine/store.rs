@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agents::LaunchSpec;
+use crate::engine::composer::SentMessage;
 use crate::error::{OrionError, Result};
 use crate::protocol::{AgentKind, TabLayout, TerminalSize};
 
@@ -31,6 +32,10 @@ pub struct SavedPane {
     /// The user-supplied shell executable, when the pane was opened from a custom path.
     #[serde(default)]
     pub shell_path: Option<String>,
+    /// The composer ledger: what the shell sent this pane, most recent last. Absent in a file
+    /// written before the composer existed, so `default` keeps an old document loadable.
+    #[serde(default)]
+    pub sent: Vec<SentMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +318,7 @@ mod tests {
                 args: vec!["--permission-mode".into(), "bypassPermissions".into()],
                 session_id: Some("abc".into()),
                 shell_path: None,
+                sent: Vec::new(),
             }],
             focused_pane_id: Some("p1".into()),
             projects: Vec::new(),
@@ -388,6 +394,7 @@ mod tests {
             args: vec!["-Extra".into()],
             session_id: Some("some-session".into()),
             shell_path: None,
+            sent: Vec::new(),
         };
         let spec = spec_for_saved_pane(&pane).expect("shell spec");
         assert!(!spec
@@ -408,6 +415,7 @@ mod tests {
             args: vec![],
             session_id: None,
             shell_path: Some(exe.to_string_lossy().to_string()),
+            sent: Vec::new(),
         };
         let spec = spec_for_saved_pane(&pane).expect("custom shell spec");
         assert_eq!(spec.program, exe);
@@ -423,6 +431,7 @@ mod tests {
             args: vec![],
             session_id: None,
             shell_path: None,
+            sent: Vec::new(),
         };
         assert!(spec_for_saved_pane(&pane).is_err());
     }

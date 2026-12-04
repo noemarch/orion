@@ -14,6 +14,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agents::{find_in_path, AgentRegistry, LaunchSpec};
+use crate::engine::composer::{self, Attachment, AttachmentKind, Delivery};
 use crate::engine::connection_registry::ConnectionRegistry;
 use crate::engine::devices::DeviceStore;
 use crate::engine::pane::{Pane, PaneConfig, PaneEvent};
@@ -160,6 +161,7 @@ impl RouteTable {
             ("POST", "/api/pane/clear") => self.clear_pane(body),
             ("GET", "/api/pane/model") => self.model_options(&query),
             ("POST", "/api/pane/model") => self.select_model(body),
+            ("POST", "/api/pane/message") => self.send_message(body),
             ("GET", "/api/pane/read") => self.read_pane(&query),
             ("GET", "/api/pane/conversation") => self.conversation(&query),
             ("GET", "/api/pane/omo-tasks") => self.omo_tasks(&query),
@@ -2378,6 +2380,13 @@ impl RouteTable {
     ) -> std::result::Result<(u16, Value), (u16, Value)> {
         let pane_id = required(query, "pane_id")?;
         let pane = self.pane(pane_id)?;
+        // The composer's own ledger rides along in either shape: the shell renders a sent message
+        // with the chips it carried, which the provider transcript never records.
+        let sent = json!(pane
+            .sent_messages()
+            .iter()
+            .map(sent_message_wire)
+            .collect::<Vec<_>>());
         if let Some((response, status)) = self.transcripts.conversation(
             pane_id,
             pane.agent,
@@ -2402,6 +2411,8 @@ impl RouteTable {
                     );
                 }
             }
+            let mut response = response;
+            response["sent"] = sent;
             return Ok((200, response));
         }
         // The agent has not written a transcript yet, or it keeps none: the chat reads the grid.
@@ -2410,6 +2421,7 @@ impl RouteTable {
             json!({
                 "source": "scrollback",
                 "turns": [],
+                "sent": sent,
             }),
         ))
     }
@@ -2569,6 +2581,78 @@ impl RouteTable {
                 "switch": profile.switch.wire(),
             }),
         ))
+    }
+
+    /// `POST /api/pane/message`: the composer's send. Validates the text and its chips, expands
+    /// the prompt with the attached paths, then either queues it behind a running turn or types
+    /// it into the PTY and records it in the pane's ledger.
+    fn send_message(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = body
+            .get("pane_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| api_error(400, "invalid_request", "pane_id is required."))?;
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_error(400, "invalid_request", "text is required."))?;
+        let attachments = parse_attachments(body.get("attachments"))?;
+        let pane = self.pane(pane_id)?;
+        let attachments = composer::validate(text, &attachments).map_err(composer_error)?;
+
+        let prompt = composer::expand_prompt(text, &attachments);
+        self.deliver(&pane, text, prompt, attachments)
+    }
+
+    /// Types a composed message into the pane and records it.
+    fn deliver(
+        &self,
+        pane: &Arc<Pane>,
+        text: &str,
+        prompt: String,
+        attachments: Vec<composer::Attachment>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        pane.write(&format!("{prompt}\r"))
+            .map_err(|error| api_error(500, "write_failed", &format!("{error}")))?;
+        pane.note_submit();
+        let sent = composer::SentMessage {
+            id: Uuid::new_v4().to_string(),
+            text: text.trim().to_string(),
+            prompt,
+            attachments,
+            ts: composer::now_ms(),
+            delivery: Delivery::Steer,
+        };
+        pane.record_sent(sent.clone());
+        self.broadcast_sent(pane, false);
+        Ok((
+            200,
+            json!({
+                "ok": true,
+                "queued": false,
+                "message": sent_message_wire(&sent),
+            }),
+        ))
+    }
+
+    /// Tells clients a send landed: the pane is working, and the ledger (and maybe the queue)
+    /// changed. Pane-level frames, never `session-changed`.
+    fn broadcast_sent(&self, pane: &Arc<Pane>, queue_changed: bool) {
+        self.connections.broadcast(json!({
+            "type": "pane-status",
+            "pane_id": pane.id,
+            "agent_status": AgentStatus::Working.as_wire(),
+        }));
+        self.connections.broadcast(json!({
+            "type": "sent-changed",
+            "pane_id": pane.id,
+        }));
+        if queue_changed {
+            self.connections.broadcast(json!({
+                "type": "queue-changed",
+                "pane_id": pane.id,
+            }));
+        }
     }
 
     fn answer_prompt(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
@@ -3079,8 +3163,10 @@ impl RouteTable {
                 },
                 on_event,
             ) {
-                Ok(pane) => {
-                    restored.insert(pane.id.clone(), Arc::new(pane));
+                Ok(spawned) => {
+                    // The composer ledger comes back with the pane: what was sent stays.
+                    spawned.restore_sent(pane.sent.clone());
+                    restored.insert(spawned.id.clone(), Arc::new(spawned));
                 }
                 Err(error) => warn!("not restoring pane {}: {error}", pane.id),
             }
@@ -3215,6 +3301,90 @@ pub(crate) fn api_error(status: u16, code: &str, message: &str) -> (u16, Value) 
         status,
         json!({ "error": { "code": code, "message": message } }),
     )
+}
+
+/// A composed message's refusal, in the route's uniform error shape.
+fn composer_error(error: composer::ComposerError) -> (u16, Value) {
+    api_error(400, error.code, &error.message)
+}
+
+/// Parses the `attachments` array of a send. A malformed chip is a bad request, never a partial
+/// send.
+fn parse_attachments(value: Option<&Value>) -> std::result::Result<Vec<Attachment>, (u16, Value)> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value.as_array().ok_or_else(|| {
+        api_error(
+            400,
+            "invalid_request",
+            "attachments must be an array of chips.",
+        )
+    })?;
+    let mut attachments = Vec::with_capacity(items.len());
+    for item in items {
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|raw| match raw {
+                "file" => Some(AttachmentKind::File),
+                "folder" => Some(AttachmentKind::Folder),
+                "thread" => Some(AttachmentKind::Thread),
+                "project" => Some(AttachmentKind::Project),
+                "model" => Some(AttachmentKind::Model),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                api_error(
+                    400,
+                    "invalid_request",
+                    "an attachment kind must be file, folder, thread, project, or model.",
+                )
+            })?;
+        attachments.push(Attachment {
+            kind,
+            path: item.get("path").and_then(Value::as_str).map(str::to_string),
+            id: item.get("id").and_then(Value::as_str).map(str::to_string),
+            label: item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    Ok(attachments)
+}
+
+/// One attachment chip on the wire: `kind, path, id, label`.
+fn attachment_wire(attachment: &Attachment) -> Value {
+    json!({
+        "kind": attachment.kind.wire(),
+        "path": attachment.path,
+        "id": attachment.id,
+        "label": attachment.label,
+    })
+}
+
+/// One sent message on the wire: `id, text, prompt, attachments, ts, delivery`.
+fn sent_message_wire(message: &composer::SentMessage) -> Value {
+    json!({
+        "id": message.id,
+        "text": message.text,
+        "prompt": message.prompt,
+        "attachments": message
+            .attachments
+            .iter()
+            .map(attachment_wire)
+            .collect::<Vec<_>>(),
+        "ts": message.ts,
+        "delivery": match message.delivery {
+            Delivery::Steer => "steer",
+            Delivery::Queue => "queue",
+        },
+    })
 }
 
 fn required<'a>(
@@ -4407,5 +4577,112 @@ mod tests {
             );
         }
         println!("QA git_error codes: each gh failure names its own state, static text only");
+    }
+
+    // ---- composer: messages, the follow-up queue, commands, and mentions ----
+
+    /// A live shell pane: unlike the test agent (which lists tests and exits), a shell accepts a
+    /// write, so the composer's send and queue paths can be driven end to end.
+    fn shell_pane(routes: &RouteTable) -> String {
+        seed_workspace(routes);
+        let shell = if cfg!(windows) { "cmd" } else { "bash" };
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/shell",
+            &json!({ "workspace_id": "w1", "shell": { "kind": shell } }),
+        );
+        assert_eq!(status, 200, "shell pane: {body}");
+        body["pane_id"].as_str().expect("pane id").to_string()
+    }
+
+    fn pane_of(routes: &RouteTable, pane_id: &str) -> Arc<Pane> {
+        routes.session.pane(pane_id).expect("the pane is open")
+    }
+
+    fn composer_fixture() -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("orion-composer-route-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).expect("fixture dir");
+        let file = dir.join("src").join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("fixture file");
+        (dir, file.to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn a_sent_message_lands_in_the_ledger_with_its_chips() {
+        let routes = test_routes();
+        let pane_id = shell_pane(&routes);
+        let (dir, file) = composer_fixture();
+
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/message",
+            &json!({
+                "pane_id": pane_id,
+                "text": "  read this  ",
+                "attachments": [{ "kind": "file", "path": file }],
+            }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["queued"], false);
+        let message = &body["message"];
+        for field in ["id", "text", "prompt", "attachments", "ts", "delivery"] {
+            assert!(
+                message.get(field).is_some(),
+                "message is missing {field}: {body}"
+            );
+        }
+        assert_eq!(
+            message["text"], "read this",
+            "the ledger stores the text trimmed"
+        );
+        assert_eq!(message["delivery"], "steer");
+        assert_eq!(
+            message["prompt"],
+            format!("read this\n\nAttached paths:\n- {file}"),
+            "the prompt carries the attached path"
+        );
+        let chip = &message["attachments"][0];
+        for field in ["kind", "path", "id", "label"] {
+            assert!(chip.get(field).is_some(), "chip is missing {field}: {body}");
+        }
+        assert_eq!(chip["kind"], "file");
+        assert_eq!(chip["path"], file);
+        assert_eq!(
+            chip["label"], "main.rs",
+            "the label is derived from the path"
+        );
+
+        let pane = pane_of(&routes, &pane_id);
+        assert_eq!(pane.sent_messages().len(), 1);
+        assert_eq!(pane.status(), AgentStatus::Working);
+
+        let conversation = routes.http(
+            "GET",
+            &format!("/api/pane/conversation?pane_id={pane_id}"),
+            &Value::Null,
+        );
+        assert_eq!(conversation.0, 200, "{:?}", conversation.1);
+        assert_eq!(
+            conversation.1["sent"][0]["text"], "read this",
+            "the conversation carries the composer ledger: {}",
+            conversation.1
+        );
+
+        // A refused chip never half-sends.
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/message",
+            &json!({
+                "pane_id": pane_id,
+                "text": "missing",
+                "attachments": [{ "kind": "file", "path": dir.join("nope.rs").to_string_lossy() }],
+            }),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "attachment_missing");
+        assert_eq!(pane.sent_messages().len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -15,6 +15,7 @@
 //! `pty-data`, status changes as `pane-status`, and structure changes as `session-changed`.
 
 pub mod auth;
+pub mod composer;
 pub(crate) mod connection_registry;
 pub mod devices;
 pub mod diff;

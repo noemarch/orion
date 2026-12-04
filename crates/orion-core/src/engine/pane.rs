@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use crate::agents::LaunchSpec;
+use crate::engine::composer::{self, SentMessage};
 use crate::error::{OrionError, Result};
 use crate::prompt::{self, DetectedPrompt};
 use crate::protocol::{AgentKind, AgentStatus, TerminalSize};
@@ -103,6 +104,8 @@ struct PaneState {
     /// The model the user chose. It is what the pane runs, or what it will run
     /// the next time it is launched when the provider can only switch on start.
     selected_model: Option<String>,
+    /// The composer ledger: what the shell sent this pane, most recent last.
+    sent: Vec<SentMessage>,
 }
 
 /// The model a pane shows: the user's choice when there is one, otherwise what
@@ -150,6 +153,7 @@ impl Pane {
             exit: None,
             reported_model: None,
             selected_model: None,
+            sent: Vec::new(),
         }));
 
         // Prompt detection scans the whole visible screen, so it must not run per PTY chunk under
@@ -511,6 +515,29 @@ impl Pane {
         state.status = AgentStatus::Working;
         state.state_change_seq += 1;
         state.prompt = None;
+    }
+
+    // ---- the composer ledger ----
+
+    /// Appends a sent message to the ledger, keeping the most recent [`MAX_SENT`](composer::MAX_SENT).
+    pub fn record_sent(&self, message: SentMessage) {
+        let mut state = self.state.lock();
+        composer::push_sent(&mut state.sent, message);
+    }
+
+    /// The sent ledger, oldest first.
+    pub fn sent_messages(&self) -> Vec<SentMessage> {
+        self.state.lock().sent.clone()
+    }
+
+    /// Installs a ledger saved by a previous run, capped like a live one.
+    pub fn restore_sent(&self, sent: Vec<SentMessage>) {
+        let mut state = self.state.lock();
+        state.sent = sent;
+        let overflow = state.sent.len().saturating_sub(composer::MAX_SENT);
+        if overflow > 0 {
+            state.sent.drain(0..overflow);
+        }
     }
 
     /// Applies the turn state the agent's own transcript reports, returning the transition to
@@ -928,6 +955,7 @@ mod tests {
             exit: None,
             reported_model: None,
             selected_model: None,
+            sent: Vec::new(),
         }
     }
 

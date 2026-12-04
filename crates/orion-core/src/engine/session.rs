@@ -340,6 +340,7 @@ impl SessionState {
                 args: pane.args.clone(),
                 session_id: None,
                 shell_path: pane.shell_path.clone(),
+                sent: pane.sent_messages(),
             });
         }
         for project in &session.projects {
