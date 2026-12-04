@@ -18,7 +18,7 @@ Milestone 1 (providers) is merged into `main` at `f1fc8f1` and its gate passed �
 `crates/orion-ui/src/composer.rs:680-724` and `crates/orion-ui/src/chat.rs:321-356,627-681`, and
 `docs/visual/2026-12-03-providers-evidence.md`.
 
-Milestone 2 (threads) is complete on `feat/threads-core` at `6d97c77` and its gate passed — see
+Milestone 2 (threads) is merged into `main` at `bb1fdeb` and its gate passed — see
 `crates/orion-core/src/engine/thread.rs`, the `GET /api/projects`, `GET /api/threads`, and
 `POST /api/thread/create` routes in `crates/orion-core/src/engine/route_table.rs:143-145`, the
 project-grouped rows in `crates/orion-ui/src/sidebar.rs:434-483`, and
