@@ -341,6 +341,8 @@ impl SessionState {
                 session_id: None,
                 shell_path: pane.shell_path.clone(),
                 sent: pane.sent_messages(),
+                queue: pane.queued(),
+                queue_paused: pane.queue_paused(),
             });
         }
         for project in &session.projects {

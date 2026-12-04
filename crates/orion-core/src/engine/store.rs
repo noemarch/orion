@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agents::LaunchSpec;
-use crate::engine::composer::SentMessage;
+use crate::engine::composer::{QueuedMessage, SentMessage};
 use crate::error::{OrionError, Result};
 use crate::protocol::{AgentKind, TabLayout, TerminalSize};
 
@@ -36,6 +36,11 @@ pub struct SavedPane {
     /// written before the composer existed, so `default` keeps an old document loadable.
     #[serde(default)]
     pub sent: Vec<SentMessage>,
+    /// Follow-ups that had not run yet when the session was saved. They come back paused.
+    #[serde(default)]
+    pub queue: Vec<QueuedMessage>,
+    #[serde(default)]
+    pub queue_paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +324,8 @@ mod tests {
                 session_id: Some("abc".into()),
                 shell_path: None,
                 sent: Vec::new(),
+                queue: Vec::new(),
+                queue_paused: false,
             }],
             focused_pane_id: Some("p1".into()),
             projects: Vec::new(),
@@ -368,6 +375,78 @@ mod tests {
     }
 
     #[test]
+    fn a_composer_ledger_survives_a_write_and_read() {
+        let dir = std::env::temp_dir().join(format!("orion-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let sent = SentMessage {
+            id: "sent-1".into(),
+            text: "look at this".into(),
+            prompt: "look at this\n\nAttached paths:\n- C:\\work\\main.rs".into(),
+            attachments: vec![crate::engine::composer::Attachment {
+                kind: crate::engine::composer::AttachmentKind::File,
+                path: Some("C:\\work\\main.rs".into()),
+                id: None,
+                label: "main.rs".into(),
+            }],
+            ts: 1_700_000_000_000,
+            delivery: crate::engine::composer::Delivery::Steer,
+        };
+        let queued = QueuedMessage {
+            id: "queued-1".into(),
+            text: "then summarise".into(),
+            attachments: Vec::new(),
+            ts: 1_700_000_000_001,
+        };
+        let session = SavedSession {
+            version: 1,
+            workspaces: Vec::new(),
+            panes: vec![SavedPane {
+                id: "p1".into(),
+                agent: "claude".into(),
+                label: "claude".into(),
+                cwd: "C:\\work".into(),
+                args: Vec::new(),
+                session_id: None,
+                shell_path: None,
+                sent: vec![sent.clone()],
+                queue: vec![queued.clone()],
+                queue_paused: true,
+            }],
+            focused_pane_id: None,
+            projects: Vec::new(),
+            threads: Vec::new(),
+        };
+        store.save_session(&session).expect("write");
+        let read = store.load_session();
+        assert_eq!(read.panes[0].sent, vec![sent], "the sent ledger comes back");
+        assert_eq!(
+            read.panes[0].queue,
+            vec![queued],
+            "the follow-up queue comes back"
+        );
+        assert!(read.panes[0].queue_paused, "a restored queue is paused");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_written_before_the_composer_still_loads() {
+        let dir = std::env::temp_dir().join(format!("orion-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(
+            dir.join("workspaces.json"),
+            r#"{"version":1,"workspaces":[],"panes":[{"id":"p1","agent":"claude","label":"claude","cwd":"C:\\work"}]}"#,
+        )
+        .expect("old document");
+        let read = store.load_session();
+        assert_eq!(read.panes.len(), 1);
+        assert!(read.panes[0].sent.is_empty());
+        assert!(read.panes[0].queue.is_empty());
+        assert!(!read.panes[0].queue_paused);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_leftover_temp_file_does_not_corrupt_the_saved_document() {
         let dir = std::env::temp_dir().join(format!("orion-store-{}", uuid::Uuid::new_v4()));
         let store = Store::at(dir.clone());
@@ -395,6 +474,8 @@ mod tests {
             session_id: Some("some-session".into()),
             shell_path: None,
             sent: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
         };
         let spec = spec_for_saved_pane(&pane).expect("shell spec");
         assert!(!spec
@@ -416,6 +497,8 @@ mod tests {
             session_id: None,
             shell_path: Some(exe.to_string_lossy().to_string()),
             sent: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
         };
         let spec = spec_for_saved_pane(&pane).expect("custom shell spec");
         assert_eq!(spec.program, exe);
@@ -432,6 +515,8 @@ mod tests {
             session_id: None,
             shell_path: None,
             sent: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
         };
         assert!(spec_for_saved_pane(&pane).is_err());
     }

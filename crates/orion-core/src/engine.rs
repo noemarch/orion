@@ -344,8 +344,41 @@ pub(crate) fn on_pane_event(
                     push.broadcast(&payload, status, agent_kind.as_deref());
                 }
             }
+
+            // A finished turn is the flush hook: one queued follow-up starts now. The pane's own
+            // ledger decides whether the queue is paused or empty, so a stop or a restart never
+            // dispatches work the user did not ask for.
+            if matches!(status, AgentStatus::Idle | AgentStatus::Done) {
+                if let Some(pane) = session.pane(&pane_id) {
+                    if pane.flush_queued().is_some() {
+                        connections.broadcast(json!({
+                            "type": "queue-changed",
+                            "pane_id": pane_id,
+                        }));
+                        connections.broadcast(json!({
+                            "type": "sent-changed",
+                            "pane_id": pane_id,
+                        }));
+                        // After the observed idle/done so clients paint the queued send starting.
+                        connections.broadcast(json!({
+                            "type": "pane-status",
+                            "pane_id": pane_id,
+                            "agent_status": AgentStatus::Working.as_wire(),
+                        }));
+                    }
+                }
+            }
         }
         PaneEvent::Exited { pane_id, code } => {
+            // An exit stops the train of follow-ups: the queue waits for the user, as it does
+            // after an interrupt and across a daemon restart.
+            if let Some(pane) = session.pane(&pane_id) {
+                pane.pause_queue();
+                connections.broadcast(json!({
+                    "type": "queue-changed",
+                    "pane_id": pane_id,
+                }));
+            }
             connections.broadcast(json!({
                 "type": "pty-exit",
                 "pane_id": pane_id,

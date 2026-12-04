@@ -162,6 +162,11 @@ impl RouteTable {
             ("GET", "/api/pane/model") => self.model_options(&query),
             ("POST", "/api/pane/model") => self.select_model(body),
             ("POST", "/api/pane/message") => self.send_message(body),
+            ("GET", "/api/pane/queue") => self.queue(&query),
+            ("POST", "/api/pane/queue/resume") => self.queue_resume(body),
+            ("POST", "/api/pane/queue/send") => self.queue_send(body),
+            ("POST", "/api/pane/queue/edit") => self.queue_edit(body),
+            ("POST", "/api/pane/queue/remove") => self.queue_remove(body),
             ("GET", "/api/pane/read") => self.read_pane(&query),
             ("GET", "/api/pane/conversation") => self.conversation(&query),
             ("GET", "/api/pane/omo-tasks") => self.omo_tasks(&query),
@@ -2597,23 +2602,162 @@ impl RouteTable {
             .and_then(Value::as_str)
             .ok_or_else(|| api_error(400, "invalid_request", "text is required."))?;
         let attachments = parse_attachments(body.get("attachments"))?;
+        let delivery = match body.get("delivery") {
+            None | Some(Value::Null) => Delivery::Steer,
+            Some(Value::String(raw)) if raw == "steer" => Delivery::Steer,
+            Some(Value::String(raw)) if raw == "queue" => Delivery::Queue,
+            Some(_) => {
+                return Err(api_error(
+                    400,
+                    "invalid_request",
+                    "delivery must be \"steer\" or \"queue\".",
+                ))
+            }
+        };
         let pane = self.pane(pane_id)?;
         let attachments = composer::validate(text, &attachments).map_err(composer_error)?;
 
+        // A queued follow-up waits behind a turn that is already running or asking a question.
+        if delivery == Delivery::Queue
+            && matches!(pane.status(), AgentStatus::Working | AgentStatus::Blocked)
+        {
+            let queued = composer::QueuedMessage {
+                id: Uuid::new_v4().to_string(),
+                text: text.trim().to_string(),
+                attachments,
+                ts: composer::now_ms(),
+            };
+            pane.enqueue(queued.clone());
+            self.connections.broadcast(json!({
+                "type": "queue-changed",
+                "pane_id": pane.id,
+            }));
+            return Ok((
+                200,
+                json!({
+                    "ok": true,
+                    "queued": true,
+                    "message": queued_message_wire(&queued),
+                }),
+            ));
+        }
+
         let prompt = composer::expand_prompt(text, &attachments);
-        self.deliver(&pane, text, prompt, attachments)
+        self.deliver(&pane, text, prompt, attachments, delivery)
     }
 
-    /// Types a composed message into the pane and records it.
+    /// `GET /api/pane/queue`: the follow-up queue and whether it is holding.
+    fn queue(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        let pane = self.pane(pane_id)?;
+        Ok((200, queue_shape(&pane)))
+    }
+
+    /// `POST /api/pane/queue/resume`: lets the queue move again and starts the next follow-up
+    /// when the pane is not running a turn.
+    fn queue_resume(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        pane.resume_queue();
+        let sent = pane.flush_queued();
+        if sent.is_some() {
+            self.broadcast_sent(&pane, true);
+        }
+        let mut answer = queue_shape(&pane);
+        answer["message"] = sent.as_ref().map(sent_message_wire).unwrap_or(Value::Null);
+        Ok((200, answer))
+    }
+
+    /// `POST /api/pane/queue/send`: sends one queued follow-up now, even while the pane runs a
+    /// turn — an explicit steer, not a wait.
+    fn queue_send(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        let id = required_body_str(body, "id")?;
+        let queued = pane.take_queued(id).ok_or_else(|| {
+            api_error(
+                404,
+                "queued_message_not_found",
+                "That follow-up is not in the queue.",
+            )
+        })?;
+        let prompt = composer::expand_prompt(&queued.text, &queued.attachments);
+        let (_, sent_body) = self.deliver(
+            &pane,
+            &queued.text,
+            prompt,
+            queued.attachments,
+            Delivery::Steer,
+        )?;
+        let mut answer = queue_shape(&pane);
+        answer["message"] = sent_body["message"].clone();
+        Ok((200, answer))
+    }
+
+    /// `POST /api/pane/queue/edit`: replaces one queued follow-up's text, keeping its chips.
+    fn queue_edit(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        let id = required_body_str(body, "id")?;
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_error(400, "invalid_request", "text is required."))?;
+        if text.len() > composer::MAX_TEXT {
+            return Err(api_error(
+                400,
+                "message_too_long",
+                &format!(
+                    "A message carries at most {} characters.",
+                    composer::MAX_TEXT
+                ),
+            ));
+        }
+        if !pane.edit_queued(id, text.trim()) {
+            return Err(api_error(
+                404,
+                "queued_message_not_found",
+                "That follow-up is not in the queue.",
+            ));
+        }
+        self.connections.broadcast(json!({
+            "type": "queue-changed",
+            "pane_id": pane.id,
+        }));
+        Ok((200, queue_shape(&pane)))
+    }
+
+    /// `POST /api/pane/queue/remove`: drops one queued follow-up.
+    fn queue_remove(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        let id = required_body_str(body, "id")?;
+        if !pane.remove_queued(id) {
+            return Err(api_error(
+                404,
+                "queued_message_not_found",
+                "That follow-up is not in the queue.",
+            ));
+        }
+        self.connections.broadcast(json!({
+            "type": "queue-changed",
+            "pane_id": pane.id,
+        }));
+        Ok((200, queue_shape(&pane)))
+    }
+
+    /// Types a composed message into the pane and records it. Every direct delivery clears the
+    /// queue's pause: the user just acted.
     fn deliver(
         &self,
         pane: &Arc<Pane>,
         text: &str,
         prompt: String,
         attachments: Vec<composer::Attachment>,
+        delivery: Delivery,
     ) -> std::result::Result<(u16, Value), (u16, Value)> {
         pane.write(&format!("{prompt}\r"))
             .map_err(|error| api_error(500, "write_failed", &format!("{error}")))?;
+        pane.resume_queue();
         pane.note_submit();
         let sent = composer::SentMessage {
             id: Uuid::new_v4().to_string(),
@@ -2621,7 +2765,7 @@ impl RouteTable {
             prompt,
             attachments,
             ts: composer::now_ms(),
-            delivery: Delivery::Steer,
+            delivery,
         };
         pane.record_sent(sent.clone());
         self.broadcast_sent(pane, false);
@@ -3164,8 +3308,9 @@ impl RouteTable {
                 on_event,
             ) {
                 Ok(spawned) => {
-                    // The composer ledger comes back with the pane: what was sent stays.
-                    spawned.restore_sent(pane.sent.clone());
+                    // The composer ledger comes back with the pane: what was sent stays, and any
+                    // follow-up that had not run waits behind the pause a restart sets.
+                    spawned.restore_ledger(pane.sent.clone(), pane.queue.clone());
                     restored.insert(spawned.id.clone(), Arc::new(spawned));
                 }
                 Err(error) => warn!("not restoring pane {}: {error}", pane.id),
@@ -3308,6 +3453,17 @@ fn composer_error(error: composer::ComposerError) -> (u16, Value) {
     api_error(400, error.code, &error.message)
 }
 
+/// A required string field from a POST body.
+fn required_body_str<'a>(
+    body: &'a Value,
+    name: &str,
+) -> std::result::Result<&'a str, (u16, Value)> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| api_error(400, "invalid_request", &format!("{name} is required.")))
+}
+
 /// Parses the `attachments` array of a send. A malformed chip is a bad request, never a partial
 /// send.
 fn parse_attachments(value: Option<&Value>) -> std::result::Result<Vec<Attachment>, (u16, Value)> {
@@ -3384,6 +3540,32 @@ fn sent_message_wire(message: &composer::SentMessage) -> Value {
             Delivery::Steer => "steer",
             Delivery::Queue => "queue",
         },
+    })
+}
+
+/// One queued follow-up on the wire: `id, text, attachments, ts`.
+fn queued_message_wire(message: &composer::QueuedMessage) -> Value {
+    json!({
+        "id": message.id,
+        "text": message.text,
+        "attachments": message
+            .attachments
+            .iter()
+            .map(attachment_wire)
+            .collect::<Vec<_>>(),
+        "ts": message.ts,
+    })
+}
+
+/// The queue routes' shared answer: `{paused, queue}`.
+fn queue_shape(pane: &Pane) -> Value {
+    json!({
+        "paused": pane.queue_paused(),
+        "queue": pane
+            .queued()
+            .iter()
+            .map(queued_message_wire)
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -4684,5 +4866,157 @@ mod tests {
         assert_eq!(pane.sent_messages().len(), 1);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_follow_up_waits_behind_a_running_turn_and_drains_on_done() {
+        let routes = test_routes();
+        let pane_id = shell_pane(&routes);
+        let pane = pane_of(&routes, &pane_id);
+        pane.note_submit();
+
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/message",
+            &json!({ "pane_id": pane_id, "text": "next", "delivery": "queue" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        for field in ["id", "text", "attachments", "ts"] {
+            assert!(body["message"].get(field).is_some(), "{body}");
+        }
+        assert!(
+            pane.sent_messages().is_empty(),
+            "a queued message is not sent"
+        );
+
+        let queue = routes.http(
+            "GET",
+            &format!("/api/pane/queue?pane_id={pane_id}"),
+            &Value::Null,
+        );
+        assert_eq!(queue.0, 200);
+        assert_eq!(queue.1["paused"], false);
+        assert_eq!(queue.1["queue"].as_array().unwrap().len(), 1);
+
+        // An explicit resume while the pane works clears the pause but flushes nothing.
+        let resumed = routes.http(
+            "POST",
+            "/api/pane/queue/resume",
+            &json!({ "pane_id": pane_id }),
+        );
+        assert_eq!(resumed.0, 200, "{:?}", resumed.1);
+        assert_eq!(resumed.1["paused"], false);
+        assert_eq!(resumed.1["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(resumed.1["message"], Value::Null);
+
+        // The finish hook drains one follow-up and reports the pane working again.
+        assert!(pane.note_transcript_status(AgentStatus::Idle).is_some());
+        crate::engine::on_pane_event(
+            &routes.session,
+            &routes.connections,
+            &routes.push,
+            PaneEvent::Status {
+                pane_id: pane_id.clone(),
+                status: AgentStatus::Done,
+                completion: true,
+            },
+        );
+        assert!(pane.queued().is_empty(), "the follow-up left the queue");
+        assert_eq!(
+            pane.sent_messages().last().expect("a sent message").text,
+            "next"
+        );
+        assert_eq!(
+            pane.status(),
+            AgentStatus::Working,
+            "the queued send starts the next turn"
+        );
+    }
+
+    #[test]
+    fn a_stop_pauses_the_queue_and_each_item_can_be_edited_removed_or_steered() {
+        let routes = test_routes();
+        let pane_id = shell_pane(&routes);
+        let pane = pane_of(&routes, &pane_id);
+        pane.note_submit();
+        for text in ["one", "two"] {
+            let (status, body) = routes.http(
+                "POST",
+                "/api/pane/message",
+                &json!({ "pane_id": pane_id, "text": text, "delivery": "queue" }),
+            );
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["queued"], true);
+        }
+
+        // A stop holds the queue: nothing is typed until the user resumes.
+        assert!(pane.interrupt().is_ok());
+        assert!(pane.queue_paused());
+        assert!(pane.flush_queued().is_none());
+        let queue = routes
+            .http(
+                "GET",
+                &format!("/api/pane/queue?pane_id={pane_id}"),
+                &Value::Null,
+            )
+            .1;
+        assert_eq!(queue["paused"], true);
+        assert_eq!(queue["queue"].as_array().unwrap().len(), 2);
+
+        // An exit pauses too.
+        pane.resume_queue();
+        crate::engine::on_pane_event(
+            &routes.session,
+            &routes.connections,
+            &routes.push,
+            PaneEvent::Exited {
+                pane_id: pane_id.clone(),
+                code: Some(0),
+            },
+        );
+        assert!(pane.queue_paused());
+
+        // Edit keeps the chips and replaces the text.
+        let first = pane.queued()[0].id.clone();
+        let second = pane.queued()[1].id.clone();
+        let edited = routes.http(
+            "POST",
+            "/api/pane/queue/edit",
+            &json!({ "pane_id": pane_id, "id": first, "text": "one edited" }),
+        );
+        assert_eq!(edited.0, 200, "{:?}", edited.1);
+        assert_eq!(edited.1["queue"][0]["text"], "one edited");
+
+        // Remove drops one item and says so when it is gone.
+        let removed = routes.http(
+            "POST",
+            "/api/pane/queue/remove",
+            &json!({ "pane_id": pane_id, "id": second }),
+        );
+        assert_eq!(removed.0, 200, "{:?}", removed.1);
+        assert_eq!(removed.1["queue"].as_array().unwrap().len(), 1);
+        let missing = routes.http(
+            "POST",
+            "/api/pane/queue/remove",
+            &json!({ "pane_id": pane_id, "id": second }),
+        );
+        assert_eq!(missing.0, 404);
+        assert_eq!(missing.1["error"]["code"], "queued_message_not_found");
+
+        // Send-now steers even while the pane runs a turn, and records the message.
+        let sent = routes.http(
+            "POST",
+            "/api/pane/queue/send",
+            &json!({ "pane_id": pane_id, "id": first }),
+        );
+        assert_eq!(sent.0, 200, "{:?}", sent.1);
+        assert!(sent.1["queue"].as_array().unwrap().is_empty());
+        assert_eq!(sent.1["message"]["delivery"], "steer");
+        assert!(!pane.queue_paused(), "a direct send clears the pause");
+        assert!(pane
+            .sent_messages()
+            .iter()
+            .any(|message| message.text == "one edited"));
     }
 }
