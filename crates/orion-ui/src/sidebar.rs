@@ -141,7 +141,120 @@ pub struct TabEntry {
     pub layout: String,
 }
 
+/// One thread row parsed from `GET /api/threads`. The route is the only source of truth for
+/// which projects and threads exist; the session snapshot supplies the pane under them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadEntry {
+    pub id: String,
+    pub project_id: String,
+    pub project_label: String,
+    pub label: String,
+    pub pane_id: Option<String>,
+    pub status: AgentStatus,
+    pub model: Option<String>,
+    pub agent: Option<String>,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
+}
+
+impl ThreadEntry {
+    /// Projects one `/api/threads` row, tolerating a missing optional field.
+    pub fn parse(row: &Value) -> Option<Self> {
+        let id = row.get("id").and_then(Value::as_str)?.to_string();
+        let project_id = row.get("project_id").and_then(Value::as_str)?.to_string();
+        let pane = row.get("pane");
+        let pane_id = pane
+            .and_then(|pane| pane.get("pane_id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let status = pane
+            .and_then(|pane| pane.get("status"))
+            .and_then(Value::as_str)
+            .and_then(AgentStatus::from_wire)
+            .unwrap_or(AgentStatus::Idle);
+        Some(Self {
+            id,
+            project_id,
+            project_label: row
+                .get("project_label")
+                .and_then(Value::as_str)
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or("Project")
+                .to_string(),
+            label: row
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or("Thread")
+                .to_string(),
+            pane_id,
+            status,
+            model: pane
+                .and_then(|pane| pane.get("model"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            agent: pane
+                .and_then(|pane| pane.get("agent_label"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            worktree_path: row
+                .get("worktree_path")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            branch: row
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+
+    /// The location line: `worktree · branch`, or empty when the thread runs in the project.
+    pub fn location_line(&self) -> String {
+        let worktree = self
+            .worktree_path
+            .as_deref()
+            .filter(|path| !path.is_empty());
+        if worktree.is_none() && self.branch.is_none() {
+            return String::new();
+        }
+        let path = truncate_middle(worktree.unwrap_or_default(), 10);
+        match &self.branch {
+            Some(branch) => format!("{path} · {branch}"),
+            None => path,
+        }
+    }
+}
+
+fn thread_matches(thread: &ThreadEntry, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    [
+        Some(thread.label.as_str()),
+        Some(thread.project_label.as_str()),
+        thread.branch.as_deref(),
+        thread.worktree_path.as_deref(),
+        thread.agent.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.to_lowercase().contains(needle))
+}
+
 enum TreeRow {
+    ProjectHeader {
+        project_id: String,
+        label: String,
+        collapsed: bool,
+        thread_count: usize,
+    },
+    Thread {
+        thread: ThreadEntry,
+        brand: IconName,
+        state: session_status::RowState,
+        status_line: String,
+        model_line: String,
+    },
     Header {
         workspace: WorkspaceEntry,
         collapsed: bool,
@@ -169,6 +282,8 @@ fn header_count(working: usize, agent_count: usize) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TreeCursor {
+    Project(String),
+    Thread(String),
     Header(String),
     Pane(String),
 }
@@ -181,6 +296,9 @@ pub struct WorkspaceSidebar {
     runtime_online: bool,
     snapshot: Option<Value>,
     last_body: Option<String>,
+    /// `GET /api/threads` body: the project/thread section, polled with the session.
+    threads: Option<Value>,
+    last_threads_body: Option<String>,
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
@@ -221,6 +339,8 @@ impl WorkspaceSidebar {
             runtime_online: true,
             snapshot: None,
             last_body: None,
+            threads: None,
+            last_threads_body: None,
             focus_handle: cx.focus_handle().tab_stop(true),
             search_input,
             _search_subscription: subscription,
@@ -279,6 +399,16 @@ impl WorkspaceSidebar {
         self.last_body.as_deref()
     }
 
+    /// The thread rows from the last `GET /api/threads` answer. Parsing is tolerant, so one
+    /// malformed record cannot blank the section.
+    pub fn thread_entries(&self) -> Vec<ThreadEntry> {
+        self.threads
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter_map(ThreadEntry::parse).collect())
+            .unwrap_or_default()
+    }
+
     fn visible_rows(&self, query: &str) -> Vec<TreeRow> {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return Vec::new();
@@ -289,7 +419,73 @@ impl WorkspaceSidebar {
         let searching = !needle.is_empty();
         let mut rows = Vec::new();
 
+        // Threads come first, grouped by project. A thread owns one pane, and that pane's
+        // workspace carries the thread's id, so the workspace tree skips those ids: the thread
+        // section is the one place a thread-facing row is painted.
+        let threads = self.thread_entries();
+        let thread_workspaces: HashSet<String> =
+            threads.iter().map(|thread| thread.id.clone()).collect();
+        let mut project_order: Vec<(String, String)> = Vec::new();
+        for thread in &threads {
+            if !project_order.iter().any(|(id, _)| id == &thread.project_id) {
+                project_order.push((thread.project_id.clone(), thread.project_label.clone()));
+            }
+        }
+        for (project_id, label) in project_order {
+            let group: Vec<&ThreadEntry> = threads
+                .iter()
+                .filter(|thread| thread.project_id == project_id && thread_matches(thread, &needle))
+                .collect();
+            if searching && group.is_empty() {
+                continue;
+            }
+            let collapsed = !searching && self.collapsed_workspaces.contains(&project_id);
+            rows.push(TreeRow::ProjectHeader {
+                project_id: project_id.clone(),
+                label,
+                collapsed,
+                thread_count: group.len(),
+            });
+            if collapsed {
+                continue;
+            }
+            for thread in group {
+                let state = session_status::row_state(
+                    Some(thread.status.as_wire()),
+                    false,
+                    self.runtime_online,
+                );
+                let base = match state {
+                    session_status::RowState::Working => "working",
+                    session_status::RowState::Idle => "idle",
+                    session_status::RowState::Offline => "offline",
+                    session_status::RowState::None => "",
+                };
+                let location = thread.location_line();
+                let status_line = if location.is_empty() {
+                    base.to_string()
+                } else if base.is_empty() {
+                    location
+                } else {
+                    format!("{base} · {location}")
+                };
+                rows.push(TreeRow::Thread {
+                    thread: thread.clone(),
+                    brand: IconName::Bot,
+                    state,
+                    status_line,
+                    model_line: thread
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "model unavailable".to_string()),
+                });
+            }
+        }
+
         for ws in self.workspaces() {
+            if thread_workspaces.contains(&ws.id) {
+                continue;
+            }
             let mut pane_ids: Vec<String> = self
                 .tabs(&ws.id)
                 .into_iter()
@@ -401,6 +597,13 @@ impl WorkspaceSidebar {
 
     fn row_target(row: &TreeRow) -> (TreeCursor, &str) {
         match row {
+            TreeRow::ProjectHeader { project_id, .. } => {
+                (TreeCursor::Project(project_id.clone()), project_id.as_str())
+            }
+            TreeRow::Thread { thread, .. } => (
+                TreeCursor::Thread(thread.id.clone()),
+                thread.project_id.as_str(),
+            ),
             TreeRow::Header { workspace, .. } => (
                 TreeCursor::Header(workspace.id.clone()),
                 workspace.id.as_str(),
@@ -659,6 +862,17 @@ impl WorkspaceSidebar {
                     return;
                 };
                 match &rows[index] {
+                    TreeRow::ProjectHeader { project_id, .. } if !searching => {
+                        self.toggle_workspace(project_id, cx);
+                    }
+                    TreeRow::ProjectHeader { .. } => {}
+                    TreeRow::Thread { thread, .. } => {
+                        if let Some(pane_id) = thread.pane_id.clone() {
+                            self.focus_pane_async(&pane_id, cx);
+                            cx.emit(SidebarEvent::PaneFocused(pane_id));
+                        }
+                        cx.notify();
+                    }
                     TreeRow::Header { workspace, .. } if !searching => {
                         self.toggle_workspace(&workspace.id, cx);
                     }
@@ -684,8 +898,16 @@ impl WorkspaceSidebar {
                 if !self.apply_workspace_collapsed(&workspace_id, collapse) {
                     return;
                 }
-                if collapse && matches!(rows[index], TreeRow::Pane { .. }) {
-                    self.cursor = Some(TreeCursor::Header(workspace_id));
+                if collapse {
+                    match &rows[index] {
+                        TreeRow::Pane { .. } => {
+                            self.cursor = Some(TreeCursor::Header(workspace_id));
+                        }
+                        TreeRow::Thread { .. } => {
+                            self.cursor = Some(TreeCursor::Project(workspace_id));
+                        }
+                        _ => {}
+                    }
                 }
                 cx.notify();
             }
@@ -918,6 +1140,211 @@ impl WorkspaceSidebar {
     ) -> impl IntoElement {
         let scale = theme.density_scale();
         match row {
+            TreeRow::ProjectHeader {
+                project_id,
+                label,
+                collapsed,
+                thread_count,
+            } => {
+                let focused = self.focus_handle.is_focused(window)
+                    && cursor == Some(&TreeCursor::Project(project_id.clone()));
+                let chevron = if *collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                };
+                div()
+                    .id(format!("sidebar-project-{project_id}"))
+                    .test_support()
+                    .h(px(HEADER_ROW_PX))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SPACE_2 * scale))
+                    .pl(px(SPACE_2 * scale))
+                    .pr(px(SPACE_2 * scale))
+                    .role(gpui_kit::Role::TreeItem)
+                    .aria_expanded(!collapsed)
+                    .aria_label(label.clone())
+                    .when(focused, |el| el.bg(theme.selected_bg()))
+                    .on_click(cx.listener({
+                        let id = project_id.clone();
+                        move |this, _, _, cx| {
+                            if this.search_input.read(cx).value().trim().is_empty() {
+                                this.toggle_workspace(&id, cx);
+                            }
+                        }
+                    }))
+                    .child(
+                        Icon::new(chevron)
+                            .size(px(12.0))
+                            .text_color(theme.token_text_muted()),
+                    )
+                    .child(
+                        div()
+                            .id(format!("sidebar-project-{project_id}-label"))
+                            .test_support()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme.font_ui_secondary()))
+                            .text_color(theme.text_dim)
+                            .child(if rail { String::new() } else { label.clone() }),
+                    )
+                    .child(
+                        div()
+                            .id(format!("sidebar-project-{project_id}-count"))
+                            .test_support()
+                            .aria_label(format!("{thread_count} threads"))
+                            .flex_none()
+                            .text_size(px(theme.font_ui_secondary()))
+                            .text_color(theme.token_text_muted())
+                            .child(if rail {
+                                String::new()
+                            } else {
+                                thread_count.to_string()
+                            }),
+                    )
+            }
+            TreeRow::Thread {
+                thread,
+                brand,
+                state,
+                status_line,
+                model_line,
+            } => {
+                let selected = thread.pane_id.as_deref().is_some_and(|pane_id| {
+                    self.snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.get("focused_pane_id"))
+                        .and_then(Value::as_str)
+                        == Some(pane_id)
+                });
+                let focused = self.focus_handle.is_focused(window)
+                    && cursor == Some(&TreeCursor::Thread(thread.id.clone()));
+                let pane_id = thread.pane_id.clone();
+                div()
+                    .id(format!("sidebar-thread-{}", thread.id))
+                    .test_support()
+                    .role(gpui_kit::Role::Row)
+                    .aria_selected(selected)
+                    .aria_label(status_line.clone())
+                    .h(px(PANE_ROW_PX))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(SPACE_1 * scale))
+                    .px(px(SPACE_3 * scale))
+                    .when(selected, |el| el.bg(theme.selected_bg()))
+                    .when(focused, |el| {
+                        el.child(
+                            div()
+                                .id(format!("sidebar-thread-{}-focus-ring", thread.id))
+                                .test_support()
+                                .absolute()
+                                .inset(px(2.0))
+                                .rounded(px(RADIUS_SM))
+                                .flex_none()
+                                .focus_ring_style(window, cx),
+                        )
+                    })
+                    .on_click(cx.listener({
+                        let pane_id = pane_id.clone();
+                        move |this, _, _, cx| {
+                            if let Some(pane_id) = pane_id.clone() {
+                                this.focus_pane_async(&pane_id, cx);
+                                cx.emit(SidebarEvent::PaneFocused(pane_id));
+                            }
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SPACE_2 * scale))
+                            .child(
+                                div()
+                                    .id(format!("sidebar-thread-{}-state", thread.id))
+                                    .test_support()
+                                    .w(px(MARK_SIZE_PX))
+                                    .flex_none()
+                                    .flex()
+                                    .justify_center()
+                                    .child(match state {
+                                        session_status::RowState::Working
+                                        | session_status::RowState::Idle => {
+                                            self.status_indicator(&thread.id, thread.status, theme)
+                                        }
+                                        session_status::RowState::None => div().into_any_element(),
+                                        session_status::RowState::Offline => {
+                                            Icon::new(IconName::TriangleAlert)
+                                                .size(px(ICON_SIZE_PX))
+                                                .text_color(theme.warning_amber)
+                                                .into_any_element()
+                                        }
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("sidebar-thread-{}-brand", thread.id))
+                                    .test_support()
+                                    .aria_label(
+                                        thread.agent.clone().unwrap_or_else(|| "Agent".to_string()),
+                                    )
+                                    .child(
+                                        Icon::new(*brand)
+                                            .size(px(ICON_SIZE_PX))
+                                            .text_color(theme.token_text_muted()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("sidebar-thread-{}-title", thread.id))
+                                    .test_support()
+                                    .aria_label(thread.label.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(theme.font_ui_body()))
+                                    .text_color(theme.text_primary())
+                                    .child(if rail {
+                                        String::new()
+                                    } else {
+                                        thread.label.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id(format!("sidebar-thread-{}-model", thread.id))
+                                    .test_support()
+                                    .aria_label(model_line.clone())
+                                    .flex_none()
+                                    .truncate()
+                                    .text_size(px(theme.font_ui_secondary()))
+                                    .text_color(theme.token_text_muted())
+                                    .child(if rail {
+                                        String::new()
+                                    } else {
+                                        model_line.clone()
+                                    }),
+                            ),
+                    )
+                    .when(!status_line.is_empty() && !rail, |el| {
+                        el.child(
+                            div()
+                                .id(format!("sidebar-thread-{}-location", thread.id))
+                                .test_support()
+                                .truncate()
+                                .text_size(px(theme.font_ui_secondary()))
+                                .text_color(theme.token_text_muted())
+                                .child(status_line.clone()),
+                        )
+                    })
+            }
             TreeRow::Header {
                 workspace,
                 collapsed,
@@ -1049,7 +1476,9 @@ impl WorkspaceSidebar {
                 let focused = self.focus_handle.is_focused(window)
                     && match cursor {
                         Some(TreeCursor::Pane(id)) => id == &agent.pane_id,
-                        Some(TreeCursor::Header(_)) => false,
+                        Some(TreeCursor::Project(_))
+                        | Some(TreeCursor::Thread(_))
+                        | Some(TreeCursor::Header(_)) => false,
                         None => selected,
                     };
                 let keyboard_reveal = self.focus_handle.is_focused(window)
@@ -1364,34 +1793,38 @@ impl WorkspaceSidebar {
             return;
         };
         let body = json!({ "pane_id": pane_id });
-        let (tx, rx) = flume::bounded::<(u16, Value)>(1);
+        let (tx, rx) = flume::bounded::<(u16, Value, u16, Value)>(1);
         std::thread::spawn(move || {
             let _ = engine.http("POST", "/api/pane/focus", &body);
             let (status, session) = engine.http("GET", "/api/session", &Value::Null);
-            let _ = tx.send((status, session));
+            let (threads_status, threads) = engine.http("GET", "/api/threads", &Value::Null);
+            let _ = tx.send((status, session, threads_status, threads));
         });
-        Self::apply_when_ready(cx, rx);
+        Self::apply_poll(cx, rx);
     }
 
-    /// Fetch `/api/session` on a dedicated thread so blocking wire I/O never
+    /// Fetch `/api/session` and `/api/threads` on a dedicated thread so blocking wire I/O never
     /// runs on the UI thread. The caller awaits the returned channel.
-    fn fetch_session(engine: Arc<dyn Runtime>) -> flume::Receiver<(u16, Value)> {
+    fn fetch_poll(engine: Arc<dyn Runtime>) -> flume::Receiver<(u16, Value, u16, Value)> {
         let (tx, rx) = flume::bounded(1);
         std::thread::spawn(move || {
             let (status, body) = engine.http("GET", "/api/session", &Value::Null);
-            let _ = tx.send((status, body));
+            let (threads_status, threads) = engine.http("GET", "/api/threads", &Value::Null);
+            let _ = tx.send((status, body, threads_status, threads));
         });
         rx
     }
 
-    /// Apply one off-thread fetch on the UI thread, notifying only on change.
-    fn apply_when_ready(cx: &mut Context<Self>, rx: flume::Receiver<(u16, Value)>) {
+    /// Apply one off-thread poll on the UI thread, notifying only on change.
+    fn apply_poll(cx: &mut Context<Self>, rx: flume::Receiver<(u16, Value, u16, Value)>) {
         cx.spawn(async move |this, cx| {
-            let Ok((status, body)) = rx.recv_async().await else {
+            let Ok((status, body, threads_status, threads)) = rx.recv_async().await else {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                if view.apply_session(status, body) {
+                let session_changed = view.apply_session(status, body);
+                let threads_changed = view.apply_threads(threads_status, threads);
+                if session_changed || threads_changed {
                     cx.notify();
                 }
             });
@@ -1402,7 +1835,9 @@ impl WorkspaceSidebar {
     /// Returns whether the session actually changed, so the poll can notify
     /// only on a real update instead of relying on the pulse to repaint.
     pub fn refresh(&mut self) -> bool {
-        self.refresh_session()
+        let session_changed = self.refresh_session();
+        let threads_changed = self.refresh_threads();
+        session_changed || threads_changed
     }
 
     fn refresh_session(&mut self) -> bool {
@@ -1411,6 +1846,35 @@ impl WorkspaceSidebar {
         };
         let (status, body) = engine.http("GET", "/api/session", &Value::Null);
         self.apply_session(status, body)
+    }
+
+    /// `GET /api/threads` on the same poll as the session: thread rows are not part of the
+    /// session snapshot.
+    fn refresh_threads(&mut self) -> bool {
+        let Some(engine) = self.engine.clone() else {
+            return false;
+        };
+        let (status, body) = engine.http("GET", "/api/threads", &Value::Null);
+        self.apply_threads(status, body)
+    }
+
+    /// Apply one `/api/threads` answer and report whether the list moved.
+    fn apply_threads(&mut self, status: u16, body: Value) -> bool {
+        if status != 200 {
+            if self.threads.is_some() {
+                self.threads = None;
+                self.last_threads_body = None;
+                return true;
+            }
+            return false;
+        }
+        let encoded = body.to_string();
+        if self.last_threads_body.as_deref() == Some(encoded.as_str()) {
+            return false;
+        }
+        self.last_threads_body = Some(encoded);
+        self.threads = body.get("threads").cloned();
+        true
     }
 
     /// Apply one `/api/session` answer and report whether the snapshot moved.
@@ -1435,7 +1899,7 @@ impl WorkspaceSidebar {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        Self::apply_when_ready(cx, Self::fetch_session(engine));
+        Self::apply_poll(cx, Self::fetch_poll(engine));
     }
 
     fn start_poll(&self, cx: &mut Context<Self>) {
@@ -1448,11 +1912,15 @@ impl WorkspaceSidebar {
             else {
                 break;
             };
-            let Ok((status, body)) = Self::fetch_session(engine).recv_async().await else {
+            let Ok((status, body, threads_status, threads)) =
+                Self::fetch_poll(engine).recv_async().await
+            else {
                 break;
             };
             let _ = view.update(cx, |view, cx| {
-                if view.apply_session(status, body) {
+                let session_changed = view.apply_session(status, body);
+                let threads_changed = view.apply_threads(threads_status, threads);
+                if session_changed || threads_changed {
                     cx.notify();
                 }
             });
@@ -1798,6 +2266,8 @@ impl Render for WorkspaceSidebar {
         let sizes = Rc::new(
             rows.iter()
                 .map(|row| match row {
+                    TreeRow::ProjectHeader { .. } => size(px(0.0), px(HEADER_ROW_PX)),
+                    TreeRow::Thread { .. } => size(px(0.0), px(PANE_ROW_PX)),
                     TreeRow::Header { .. } => size(px(0.0), px(HEADER_ROW_PX)),
                     TreeRow::Pane { .. } => size(px(0.0), px(PANE_ROW_PX)),
                 })
@@ -1930,6 +2400,7 @@ mod tests {
 
     struct FixtureState {
         snapshot: Value,
+        threads: Value,
         calls: Vec<(String, String, Value)>,
         session_status: u16,
     }
@@ -1939,10 +2410,15 @@ mod tests {
             Self {
                 state: Mutex::new(FixtureState {
                     snapshot,
+                    threads: json!({ "threads": [] }),
                     calls: Vec::new(),
                     session_status: 200,
                 }),
             }
+        }
+
+        fn answer_threads(&self, threads: Value) {
+            self.state.lock().expect("fixture state").threads = threads;
         }
 
         fn fail_session(&self) {
@@ -2002,6 +2478,9 @@ mod tests {
                     return (state.session_status, Value::Null);
                 }
                 return (200, json!({ "snapshot": state.snapshot }));
+            }
+            if method == "GET" && path == "/api/threads" {
+                return (200, state.threads.clone());
             }
             if method == "POST" && path == "/api/pane/focus" {
                 if let Some(pane_id) = body.get("pane_id").and_then(Value::as_str) {
@@ -2180,6 +2659,42 @@ mod tests {
         );
     }
 
+    #[::core::prelude::v1::test]
+    fn thread_rows_parse_the_list_route_and_describe_their_location() {
+        let row = json!({
+            "id": "th-1", "project_id": "pr-1", "project_label": "Orion",
+            "label": "Build", "worktree_path": "/work/orion/.orion/threads/build",
+            "branch": "thread/build",
+            "pane": {
+                "pane_id": "pane-th", "status": "working", "model": "opus",
+                "agent": "claude", "agent_label": "Claude Code"
+            }
+        });
+        let thread = ThreadEntry::parse(&row).expect("a thread row");
+        assert_eq!(thread.id, "th-1");
+        assert_eq!(thread.project_id, "pr-1");
+        assert_eq!(thread.project_label, "Orion");
+        assert_eq!(thread.label, "Build");
+        assert_eq!(thread.pane_id.as_deref(), Some("pane-th"));
+        assert_eq!(thread.status, AgentStatus::Working);
+        assert_eq!(thread.model.as_deref(), Some("opus"));
+        assert_eq!(thread.agent.as_deref(), Some("Claude Code"));
+        assert!(thread.location_line().contains("thread/build"));
+        assert!(thread_matches(&thread, "orion"));
+        assert!(thread_matches(&thread, "build"));
+        assert!(!thread_matches(&thread, "unrelated"));
+
+        let plain = ThreadEntry::parse(&json!({
+            "id": "th-2", "project_id": "pr-2", "label": "Scratch", "pane": null
+        }))
+        .expect("a thread row without a pane");
+        assert_eq!(plain.project_label, "Project");
+        assert!(plain.pane_id.is_none());
+        assert_eq!(plain.status, AgentStatus::Idle);
+        assert!(plain.location_line().is_empty());
+        assert!(ThreadEntry::parse(&json!({ "project_id": "pr-1" })).is_none());
+    }
+
     crate::orion_test!(
         fn the_sidebar_renders_a_fixture_snapshot_with_stable_rows(
             cx: &mut gpui_kit::TestAppContext,
@@ -2290,6 +2805,104 @@ mod tests {
                     .borrow()
                     .contains(&SidebarEvent::PaneFocused("p1".to_string())),
                 "clicking the row reports its pane: {:?}",
+                events.borrow()
+            );
+            drop(subscription);
+        }
+    );
+
+    crate::orion_test!(
+        fn threads_group_under_their_project_and_own_their_workspace_row(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use gpui_kit::test::TestWindowExt;
+            use std::cell::RefCell;
+            use std::rc::Rc;
+
+            let snapshot = json!({
+                "workspaces": [
+                    {
+                        "workspace_id": "th-1", "label": "Build", "active_tab_id": "tab-th",
+                        "focused": true, "agent_status": "working"
+                    },
+                    {
+                        "workspace_id": "ws-2", "label": "Other", "active_tab_id": "tab-2",
+                        "focused": false, "agent_status": "idle"
+                    }
+                ],
+                "tabs": [
+                    {
+                        "tab_id": "tab-th", "workspace_id": "th-1", "label": "main",
+                        "pane_ids": ["pane-th"], "active_pane_id": "pane-th",
+                        "focused": true, "agent_status": "working"
+                    },
+                    {
+                        "tab_id": "tab-2", "workspace_id": "ws-2", "label": "main",
+                        "pane_ids": ["pane-2"], "active_pane_id": "pane-2",
+                        "focused": false, "agent_status": "idle"
+                    }
+                ],
+                "panes": [
+                    {
+                        "pane_id": "pane-th", "workspace_id": "th-1", "tab_id": "tab-th",
+                        "label": "Build", "display_agent": "claude", "cwd": "/work/orion",
+                        "agent_status": "working", "focused": true,
+                        "worktree_path": "/work/orion/.orion/threads/build",
+                        "git_branch": "thread/build"
+                    },
+                    {
+                        "pane_id": "pane-2", "workspace_id": "ws-2", "tab_id": "tab-2",
+                        "label": "Other", "display_agent": "codex", "cwd": "/work/other",
+                        "agent_status": "idle", "focused": false
+                    }
+                ],
+                "focused_pane_id": "pane-th",
+            });
+            let fixture = Arc::new(TreeFixture::new(snapshot));
+            fixture.answer_threads(json!({ "threads": [{
+                "id": "th-1", "project_id": "pr-1", "project_label": "Orion",
+                "label": "Build", "worktree_path": "/work/orion/.orion/threads/build",
+                "branch": "thread/build",
+                "pane": {
+                    "pane_id": "pane-th", "status": "working", "model": "opus",
+                    "agent": "claude", "agent_label": "Claude Code"
+                }
+            }] }));
+            let runtime: Arc<dyn Runtime> = fixture;
+            let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-project-pr-1").is_some()),
+                "the project header is in the tree"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-thread-th-1").is_some()),
+                "the thread row is in the tree"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-workspace-th-1").is_none()),
+                "a thread's workspace does not repeat as a workspace row"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-workspace-ws-2").is_some()),
+                "a workspace without a thread is still listed"
+            );
+
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let collected = events.clone();
+            let subscription = cx.update(|_window, app| {
+                app.subscribe(&root, move |_entity, event: &SidebarEvent, _cx| {
+                    collected.borrow_mut().push(event.clone());
+                })
+            });
+            cx.update(|window, cx| window.click("sidebar-thread-th-1", cx));
+            assert!(
+                events
+                    .borrow()
+                    .contains(&SidebarEvent::PaneFocused("pane-th".to_string())),
+                "clicking a thread reports its pane: {:?}",
                 events.borrow()
             );
             drop(subscription);

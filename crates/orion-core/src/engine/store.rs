@@ -58,6 +58,27 @@ pub struct SavedWorkspace {
     pub tabs: Vec<SavedTab>,
 }
 
+/// The saved shape of one project: one directory, optionally a git repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProject {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    #[serde(default)]
+    pub is_git: bool,
+}
+
+/// The saved shape of one thread: its durable id, the project it hangs off, the worktree it was
+/// opened in (when any), and the single pane it owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedThread {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    pub pane_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedSession {
     pub version: u32,
@@ -67,6 +88,13 @@ pub struct SavedSession {
     pub panes: Vec<SavedPane>,
     #[serde(default)]
     pub focused_pane_id: Option<String>,
+    /// Project records. Absent in a file written before threads existed, so `default` keeps an
+    /// old document loadable.
+    #[serde(default)]
+    pub projects: Vec<SavedProject>,
+    /// Thread records, same compatibility rule as `projects`.
+    #[serde(default)]
+    pub threads: Vec<SavedThread>,
 }
 
 impl Default for SavedSession {
@@ -76,6 +104,8 @@ impl Default for SavedSession {
             workspaces: Vec::new(),
             panes: Vec::new(),
             focused_pane_id: None,
+            projects: Vec::new(),
+            threads: Vec::new(),
         }
     }
 }
@@ -285,6 +315,8 @@ mod tests {
                 shell_path: None,
             }],
             focused_pane_id: Some("p1".into()),
+            projects: Vec::new(),
+            threads: Vec::new(),
         };
         store.save_session(&session).expect("write");
         let read = store.load_session();
@@ -292,6 +324,40 @@ mod tests {
         assert_eq!(read.panes[0].session_id.as_deref(), Some("abc"));
         // the temp file is gone: the rename consumed it
         assert!(!dir.join("workspaces.json.tmp").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_project_and_thread_survive_a_write_and_read() {
+        let dir = std::env::temp_dir().join(format!("orion-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let session = SavedSession {
+            version: 1,
+            workspaces: Vec::new(),
+            panes: Vec::new(),
+            focused_pane_id: None,
+            projects: vec![SavedProject {
+                id: "project-1".into(),
+                label: "orion".into(),
+                path: "C:\\rust-projects\\orion".into(),
+                is_git: true,
+            }],
+            threads: vec![SavedThread {
+                id: "thread-1".into(),
+                project_id: "project-1".into(),
+                worktree_path: Some("C:\\rust-projects\\orion-feat".into()),
+                pane_id: "pane-1".into(),
+            }],
+        };
+        store.save_session(&session).expect("write");
+        let read = store.load_session();
+        assert_eq!(read.projects, session.projects, "project ids are stable");
+        assert_eq!(read.threads, session.threads, "thread ids are stable");
+        assert_eq!(
+            read.threads[0].worktree_path.as_deref(),
+            Some("C:\\rust-projects\\orion-feat"),
+            "the worktree chosen at creation survives"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 

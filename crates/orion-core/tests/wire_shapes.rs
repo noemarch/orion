@@ -1720,3 +1720,119 @@ fn git_parity_every_action_endpoint_answers_identically_over_both_transports() {
         "QA git_parity actions: stage/unstage/stage-all/commit/push/pull/sync/create-pr all equal across transports; clean_after=true"
     );
 }
+
+#[test]
+fn thread_routes_keep_the_client_fields() {
+    if !claude_available() {
+        eprintln!("skipped: claude is not on PATH");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("orion-wire-thread-{}", uuid::Uuid::new_v4()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).expect("project directory");
+    let engine = Engine::with_store(Store::at(dir.join("data")));
+
+    // Create: one project + one thread + one pane, no worktree.
+    let (status, created) = engine.http(
+        "POST",
+        "/api/thread/create",
+        &json!({ "project_path": project.to_string_lossy(), "agent": { "kind": "claude" } }),
+    );
+    assert_eq!(status, 200, "thread create failed: {created}");
+    assert_fields(
+        &created,
+        &[
+            "thread_id",
+            "project_id",
+            "pane_id",
+            "worktree_path",
+            "branch",
+        ],
+        "thread create",
+    );
+    assert_eq!(created["worktree_path"], Value::Null, "{created}");
+    assert_eq!(created["branch"], Value::Null, "{created}");
+    let thread_id = created["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+    let pane_id = created["pane_id"].as_str().expect("pane id").to_string();
+
+    // List: the sidebar's row shape.
+    let threads = get(&engine, "/api/threads");
+    assert_fields(&threads, &["threads"], "thread list");
+    let thread = &threads["threads"][0];
+    assert_fields(
+        thread,
+        &[
+            "id",
+            "project_id",
+            "project_label",
+            "label",
+            "worktree_path",
+            "branch",
+            "pane",
+        ],
+        "thread",
+    );
+    assert_fields(
+        &thread["pane"],
+        &["pane_id", "status", "model", "agent", "agent_label"],
+        "thread pane",
+    );
+    assert_eq!(thread["id"], json!(thread_id));
+    assert_eq!(
+        thread["project_label"],
+        json!("project"),
+        "the row names its project"
+    );
+    assert_eq!(thread["pane"]["pane_id"], json!(pane_id));
+    assert_eq!(thread["pane"]["agent"], json!("claude"));
+
+    // Projects: the picker's record shape.
+    let projects = get(&engine, "/api/projects");
+    assert_fields(&projects, &["projects"], "project list");
+    let project_row = &projects["projects"][0];
+    assert_fields(
+        project_row,
+        &["id", "label", "path", "is_git", "thread_count"],
+        "project",
+    );
+    assert_eq!(project_row["id"], created["project_id"]);
+    assert_eq!(project_row["thread_count"], json!(1));
+
+    // Close the thread's workspace before removing its directory: the watcher holds it open.
+    let _ = engine.http(
+        "POST",
+        "/api/workspace/close",
+        &json!({ "workspace_id": thread_id }),
+    );
+
+    // A new worktree is created through the same git route the workspace flow uses.
+    let fx = GitRepo::new();
+    let (status, worktree) = engine.http(
+        "POST",
+        "/api/thread/create",
+        &json!({
+            "project_path": fx.directory(),
+            "agent": { "kind": "claude" },
+            "worktree": { "mode": "new", "branch": "feat/wire" },
+        }),
+    );
+    assert_eq!(status, 200, "worktree thread create failed: {worktree}");
+    assert_eq!(worktree["branch"], json!("feat/wire"));
+    let worktree_path = worktree["worktree_path"]
+        .as_str()
+        .expect("a worktree path")
+        .to_string();
+    assert!(std::path::Path::new(&worktree_path).is_dir(), "{worktree}");
+    let listed = get(&engine, "/api/threads");
+    assert_eq!(listed["threads"].as_array().expect("threads").len(), 2);
+    let _ = engine.http(
+        "POST",
+        "/api/workspace/close",
+        &json!({ "workspace_id": worktree["thread_id"] }),
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

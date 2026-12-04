@@ -29,6 +29,7 @@ pub(crate) mod session;
 pub mod source_control;
 pub mod store;
 pub mod tailscale;
+pub mod thread;
 pub(crate) mod transcript_manager;
 pub mod watcher;
 pub mod worktree;
@@ -264,6 +265,7 @@ impl Engine {
             "/api/worktree/create",
             "/api/worktree/open",
             "/api/worktree/remove",
+            "/api/thread/create",
             "/api/tab/create",
             "/api/tab/rename",
             "/api/tab/close",

@@ -603,7 +603,7 @@ impl OrionApp {
         let review_pane = cx.new(|cx| ReviewPane::new(changes_view.clone(), cx));
         let source_control = cx.new(|cx| SourceControl::new(changes_view.clone(), window, cx));
         let settings = cx.new(SettingsModal::new);
-        let new_workspace = cx.new(NewWorkspaceModal::new);
+        let new_workspace = cx.new(|cx| NewWorkspaceModal::new(window, cx));
         let shell_picker = cx.new(ShellPickerModal::new);
         let split_chat_view = cx.new(ChatView::new);
         let split_terminal_pane = cx.new(TerminalPane::new);
