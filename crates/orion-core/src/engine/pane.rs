@@ -599,7 +599,10 @@ impl Pane {
     pub fn flush_queued(&self) -> Option<SentMessage> {
         let message = {
             let mut state = self.state.lock();
-            if state.queue_paused || state.queue.is_empty() || state.status == AgentStatus::Working
+            if state.queue_paused
+                || state.exit.is_some()
+                || state.queue.is_empty()
+                || state.status == AgentStatus::Working
             {
                 return None;
             }
@@ -870,11 +873,18 @@ fn detect_and_apply(
     let Some(probe) = probe_status(&visible, agent) else {
         return;
     };
-    let mut state = state.lock();
-    if state.grid_seq != grid_seq {
-        return;
+    // The event is built under the lock but emitted after it drops: `on_pane_event` reads the
+    // pane's ledger (and flushes its queue), which locks this same state.
+    let event = {
+        let mut state = state.lock();
+        if state.grid_seq != grid_seq {
+            return;
+        }
+        apply_probe(&mut state, probe, pane_id)
+    };
+    if let Some(event) = event {
+        on_event(event);
     }
-    apply_probe(&mut state, probe, pane_id, on_event);
 }
 
 /// What one screen scan found, before it is reconciled with the pane's current state.
@@ -906,12 +916,7 @@ fn probe_status(visible: &str, agent: AgentKind) -> Option<StatusProbe> {
 }
 
 /// Reconciles one scan with the pane's state and reports a transition once.
-fn apply_probe(
-    state: &mut PaneState,
-    probe: StatusProbe,
-    pane_id: &str,
-    on_event: &Arc<dyn Fn(PaneEvent) + Send + Sync>,
-) {
+fn apply_probe(state: &mut PaneState, probe: StatusProbe, pane_id: &str) -> Option<PaneEvent> {
     let previous = state.status;
     let next = if probe.blocked {
         AgentStatus::Blocked
@@ -924,7 +929,7 @@ fn apply_probe(
     };
     state.prompt = probe.prompt;
     if next == previous {
-        return;
+        return None;
     }
     state.status = next;
     state.state_change_seq += 1;
@@ -932,11 +937,11 @@ fn apply_probe(
     if completion {
         state.completion_seq += 1;
     }
-    on_event(PaneEvent::Status {
+    Some(PaneEvent::Status {
         pane_id: pane_id.to_string(),
         status: next,
         completion,
-    });
+    })
 }
 
 #[cfg(test)]
@@ -948,7 +953,9 @@ fn update_status(
 ) {
     let visible = state.screen.visible_text();
     if let Some(probe) = probe_status(&visible, agent) {
-        apply_probe(state, probe, pane_id, on_event);
+        if let Some(event) = apply_probe(state, probe, pane_id) {
+            on_event(event);
+        }
     }
 }
 
