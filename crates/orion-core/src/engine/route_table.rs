@@ -14,6 +14,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::agents::{find_in_path, AgentRegistry, LaunchSpec};
+use crate::engine::composer::{self, Attachment, AttachmentKind, Delivery};
 use crate::engine::connection_registry::ConnectionRegistry;
 use crate::engine::devices::DeviceStore;
 use crate::engine::pane::{Pane, PaneConfig, PaneEvent};
@@ -27,6 +28,7 @@ use crate::engine::watcher::Watcher;
 use crate::engine::{expand_home, home_dir, PROTOCOL_VERSION};
 use crate::error::Result;
 use crate::protocol::{AgentKind, AgentStatus, ShellKind, TabLayout, TerminalSize};
+use crate::providers::CommandAction;
 
 /// The REST seam.
 pub struct RouteTable {
@@ -160,10 +162,16 @@ impl RouteTable {
             ("POST", "/api/pane/clear") => self.clear_pane(body),
             ("GET", "/api/pane/model") => self.model_options(&query),
             ("POST", "/api/pane/model") => self.select_model(body),
+            ("POST", "/api/pane/message") => self.send_message(body),
+            ("GET", "/api/pane/queue") => self.queue(&query),
+            ("POST", "/api/pane/queue/resume") => self.queue_resume(body),
+            ("POST", "/api/pane/queue/send") => self.queue_send(body),
+            ("POST", "/api/pane/queue/edit") => self.queue_edit(body),
+            ("POST", "/api/pane/queue/remove") => self.queue_remove(body),
             ("GET", "/api/pane/read") => self.read_pane(&query),
             ("GET", "/api/pane/conversation") => self.conversation(&query),
             ("GET", "/api/pane/omo-tasks") => self.omo_tasks(&query),
-            ("GET", "/api/pane/commands") => Ok((200, json!({ "commands": [] }))),
+            ("GET", "/api/pane/commands") => self.pane_commands(&query),
             ("GET", "/api/pane/plan") => self.pane_plan(&query),
             ("POST", "/api/pane/prompt/answer") => self.answer_prompt(body),
             ("GET", "/api/pane/prompt") => self.prompt(&query),
@@ -172,6 +180,7 @@ impl RouteTable {
             ("POST", "/api/pane/find") => self.find(body),
             ("GET", "/api/pane/selection") => self.selection(&query),
             ("GET", "/api/workspace/directories") => self.directories(&query),
+            ("GET", "/api/workspace/mentions") => self.workspace_mentions(&query),
             ("GET", "/api/workspace/diff/files") => self.diff_files(&query),
             ("GET", "/api/workspace/diff/file") => self.diff_file(&query),
             ("GET", "/api/git/status") => self.git_status(&query),
@@ -2378,6 +2387,13 @@ impl RouteTable {
     ) -> std::result::Result<(u16, Value), (u16, Value)> {
         let pane_id = required(query, "pane_id")?;
         let pane = self.pane(pane_id)?;
+        // The composer's own ledger rides along in either shape: the shell renders a sent message
+        // with the chips it carried, which the provider transcript never records.
+        let sent = json!(pane
+            .sent_messages()
+            .iter()
+            .map(sent_message_wire)
+            .collect::<Vec<_>>());
         if let Some((response, status)) = self.transcripts.conversation(
             pane_id,
             pane.agent,
@@ -2402,6 +2418,8 @@ impl RouteTable {
                     );
                 }
             }
+            let mut response = response;
+            response["sent"] = sent;
             return Ok((200, response));
         }
         // The agent has not written a transcript yet, or it keeps none: the chat reads the grid.
@@ -2410,6 +2428,7 @@ impl RouteTable {
             json!({
                 "source": "scrollback",
                 "turns": [],
+                "sent": sent,
             }),
         ))
     }
@@ -2569,6 +2588,424 @@ impl RouteTable {
                 "switch": profile.switch.wire(),
             }),
         ))
+    }
+
+    /// `POST /api/pane/message`: the composer's send. Validates the text and its chips, expands
+    /// the prompt with the attached paths, then either queues it behind a running turn or types
+    /// it into the PTY and records it in the pane's ledger.
+    fn send_message(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = body
+            .get("pane_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| api_error(400, "invalid_request", "pane_id is required."))?;
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_error(400, "invalid_request", "text is required."))?;
+        let attachments = parse_attachments(body.get("attachments"))?;
+        let delivery = match body.get("delivery") {
+            None | Some(Value::Null) => Delivery::Steer,
+            Some(Value::String(raw)) if raw == "steer" => Delivery::Steer,
+            Some(Value::String(raw)) if raw == "queue" => Delivery::Queue,
+            Some(_) => {
+                return Err(api_error(
+                    400,
+                    "invalid_request",
+                    "delivery must be \"steer\" or \"queue\".",
+                ))
+            }
+        };
+        let pane = self.pane(pane_id)?;
+        let attachments = composer::validate(text, &attachments).map_err(composer_error)?;
+
+        // A queued follow-up waits behind a turn that is already running or asking a question.
+        if delivery == Delivery::Queue
+            && matches!(pane.status(), AgentStatus::Working | AgentStatus::Blocked)
+        {
+            let queued = composer::QueuedMessage {
+                id: Uuid::new_v4().to_string(),
+                text: text.trim().to_string(),
+                attachments,
+                ts: composer::now_ms(),
+            };
+            pane.enqueue(queued.clone());
+            self.connections.broadcast(json!({
+                "type": "queue-changed",
+                "pane_id": pane.id,
+            }));
+            return Ok((
+                200,
+                json!({
+                    "ok": true,
+                    "queued": true,
+                    "message": queued_message_wire(&queued),
+                }),
+            ));
+        }
+
+        let prompt = composer::expand_prompt(text, &attachments);
+        self.deliver(&pane, text, prompt, attachments, delivery)
+    }
+
+    /// `GET /api/pane/queue`: the follow-up queue and whether it is holding.
+    fn queue(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        let pane = self.pane(pane_id)?;
+        Ok((200, queue_shape(&pane)))
+    }
+
+    /// `POST /api/pane/queue/resume`: lets the queue move again and starts the next follow-up
+    /// when the pane is not running a turn.
+    fn queue_resume(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        pane.resume_queue();
+        let sent = pane.flush_queued();
+        if sent.is_some() {
+            self.broadcast_sent(&pane, true);
+        }
+        let mut answer = queue_shape(&pane);
+        answer["message"] = sent.as_ref().map(sent_message_wire).unwrap_or(Value::Null);
+        Ok((200, answer))
+    }
+
+    /// `POST /api/pane/queue/send`: sends one queued follow-up now, even while the pane runs a
+    /// turn — an explicit steer, not a wait.
+    fn queue_send(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        let id = required_body_str(body, "id")?;
+        let queued = pane.take_queued(id).ok_or_else(|| {
+            api_error(
+                404,
+                "queued_message_not_found",
+                "That follow-up is not in the queue.",
+            )
+        })?;
+        let prompt = composer::expand_prompt(&queued.text, &queued.attachments);
+        let (_, sent_body) = self.deliver(
+            &pane,
+            &queued.text,
+            prompt,
+            queued.attachments,
+            Delivery::Steer,
+        )?;
+        let mut answer = queue_shape(&pane);
+        answer["message"] = sent_body["message"].clone();
+        Ok((200, answer))
+    }
+
+    /// `POST /api/pane/queue/edit`: replaces one queued follow-up's text, keeping its chips.
+    fn queue_edit(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        let id = required_body_str(body, "id")?;
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_error(400, "invalid_request", "text is required."))?;
+        if text.len() > composer::MAX_TEXT {
+            return Err(api_error(
+                400,
+                "message_too_long",
+                &format!(
+                    "A message carries at most {} characters.",
+                    composer::MAX_TEXT
+                ),
+            ));
+        }
+        if !pane.edit_queued(id, text.trim()) {
+            return Err(api_error(
+                404,
+                "queued_message_not_found",
+                "That follow-up is not in the queue.",
+            ));
+        }
+        self.connections.broadcast(json!({
+            "type": "queue-changed",
+            "pane_id": pane.id,
+        }));
+        Ok((200, queue_shape(&pane)))
+    }
+
+    /// `POST /api/pane/queue/remove`: drops one queued follow-up.
+    fn queue_remove(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane = self.pane(required_body_str(body, "pane_id")?)?;
+        let id = required_body_str(body, "id")?;
+        if !pane.remove_queued(id) {
+            return Err(api_error(
+                404,
+                "queued_message_not_found",
+                "That follow-up is not in the queue.",
+            ));
+        }
+        self.connections.broadcast(json!({
+            "type": "queue-changed",
+            "pane_id": pane.id,
+        }));
+        Ok((200, queue_shape(&pane)))
+    }
+
+    /// `GET /api/pane/commands`: the pane's provider commands, plus Orion's own `model` action
+    /// when the provider has a catalog. Nothing here runs: an `insert` command is text and a
+    /// `pick_model` is the shell calling `POST /api/pane/model`.
+    fn pane_commands(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        // A pane that is not open (or a provider Orion names nothing for) answers with no
+        // commands rather than an error: a picker with an empty list is the honest answer.
+        let Some(pane) = self.session.pane(pane_id) else {
+            return Ok((200, json!({ "commands": [] })));
+        };
+        let profile = crate::providers::profile(pane.agent);
+        let mut commands = profile
+            .commands
+            .iter()
+            .map(|command| {
+                json!({
+                    "name": command.name,
+                    "description": command.description,
+                    "action": command.action.wire(),
+                })
+            })
+            .collect::<Vec<_>>();
+        if !profile.models.is_empty() {
+            commands.insert(
+                0,
+                json!({
+                    "name": "model",
+                    "description": "Change the model for this thread",
+                    "action": CommandAction::PickModel.wire(),
+                }),
+            );
+        }
+        Ok((
+            200,
+            json!({
+                "pane_id": pane.id,
+                "provider": pane.agent.default_command(),
+                "commands": commands,
+            }),
+        ))
+    }
+
+    /// `GET /api/workspace/mentions`: one search over everything an `@` can name — the pane's
+    /// files and folders, the session's threads and projects, and the provider's models.
+    ///
+    /// The session read lock is released before the walk so a large tree cannot stall the
+    /// engine, and nothing here asks git anything.
+    fn workspace_mentions(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        let pane = self.pane(pane_id)?;
+        let needle = query
+            .get("q")
+            .map(|q| q.trim().to_lowercase())
+            .unwrap_or_default();
+        let limit = query
+            .get("limit")
+            .and_then(|limit| limit.parse::<usize>().ok())
+            .unwrap_or(60)
+            .clamp(1, 100);
+
+        // Snapshot the session's durable records under one short read lock, then drop it.
+        let (threads, projects) = {
+            let session = self.session.read();
+            let threads = session
+                .threads
+                .iter()
+                .map(|thread| {
+                    (
+                        thread.id.clone(),
+                        session
+                            .panes
+                            .get(&thread.pane_id)
+                            .map(|pane| pane.label())
+                            .unwrap_or_default(),
+                        session
+                            .project(&thread.project_id)
+                            .map(|project| project.label.clone())
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let projects = session
+                .projects
+                .iter()
+                .map(|project| {
+                    (
+                        project.id.clone(),
+                        project.label.clone(),
+                        project.path.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            (threads, projects)
+        };
+
+        let profile = crate::providers::profile(pane.agent);
+        let mut entries: Vec<(i32, Value)> = Vec::new();
+
+        // Threads, projects, and models: always present, matching ones first. A thread's mention
+        // carries the pane it activates; a project's carries its directory.
+        let rank = |text: &str| -> i32 {
+            if needle.is_empty() {
+                1
+            } else if text.to_lowercase().starts_with(&needle) {
+                0
+            } else if text.to_lowercase().contains(&needle) {
+                2
+            } else {
+                -1
+            }
+        };
+        for (id, label, project_label) in threads {
+            let label = if label.is_empty() {
+                project_label.clone()
+            } else {
+                label
+            };
+            let order = rank(&label);
+            if order >= 0 {
+                entries.push((
+                    order,
+                    json!({
+                        "kind": "thread",
+                        "label": label,
+                        "id": id,
+                        "detail": project_label,
+                    }),
+                ));
+            }
+        }
+        for (id, label, path) in projects {
+            let order = rank(&label);
+            if order >= 0 {
+                entries.push((
+                    order,
+                    json!({
+                        "kind": "project",
+                        "label": label,
+                        "id": id,
+                        "path": path.to_string_lossy(),
+                    }),
+                ));
+            }
+        }
+        for model in profile.models {
+            let order = rank(model.label);
+            if order >= 0 {
+                entries.push((
+                    order,
+                    json!({
+                        "kind": "model",
+                        "label": model.label,
+                        "id": model.id,
+                        "detail": if model.default { "default" } else { "" },
+                    }),
+                ));
+            }
+        }
+
+        let (files, folders) = walk_mentions(&pane.cwd, &needle);
+        for found in &files {
+            entries.push((
+                2,
+                json!({
+                    "kind": "file",
+                    "label": found.relative,
+                    "path": found.absolute,
+                    "detail": mention_detail(&found.relative),
+                }),
+            ));
+        }
+        for found in &folders {
+            entries.push((
+                2,
+                json!({
+                    "kind": "folder",
+                    "label": found.relative,
+                    "path": found.absolute,
+                    "detail": mention_detail(&found.relative),
+                }),
+            ));
+        }
+
+        // A stable sort keeps the walk's order (it already puts prefix matches first) inside
+        // each rank, and the limit clamps the total.
+        entries.sort_by_key(|(order, _)| *order);
+        let mentions = entries
+            .into_iter()
+            .map(|(_, mention)| mention)
+            .take(limit)
+            .collect::<Vec<_>>();
+        Ok((
+            200,
+            json!({
+                "pane_id": pane.id,
+                "query": needle,
+                "mentions": mentions,
+            }),
+        ))
+    }
+
+    /// Types a composed message into the pane and records it. Every direct delivery clears the
+    /// queue's pause: the user just acted.
+    fn deliver(
+        &self,
+        pane: &Arc<Pane>,
+        text: &str,
+        prompt: String,
+        attachments: Vec<composer::Attachment>,
+        delivery: Delivery,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        pane.write(&format!("{prompt}\r"))
+            .map_err(|error| api_error(500, "write_failed", &format!("{error}")))?;
+        pane.resume_queue();
+        pane.note_submit();
+        let sent = composer::SentMessage {
+            id: Uuid::new_v4().to_string(),
+            text: text.trim().to_string(),
+            prompt,
+            attachments,
+            ts: composer::now_ms(),
+            delivery,
+        };
+        pane.record_sent(sent.clone());
+        self.broadcast_sent(pane, false);
+        Ok((
+            200,
+            json!({
+                "ok": true,
+                "queued": false,
+                "message": sent_message_wire(&sent),
+            }),
+        ))
+    }
+
+    /// Tells clients a send landed: the pane is working, and the ledger (and maybe the queue)
+    /// changed. Pane-level frames, never `session-changed`.
+    fn broadcast_sent(&self, pane: &Arc<Pane>, queue_changed: bool) {
+        self.connections.broadcast(json!({
+            "type": "pane-status",
+            "pane_id": pane.id,
+            "agent_status": AgentStatus::Working.as_wire(),
+        }));
+        self.connections.broadcast(json!({
+            "type": "sent-changed",
+            "pane_id": pane.id,
+        }));
+        if queue_changed {
+            self.connections.broadcast(json!({
+                "type": "queue-changed",
+                "pane_id": pane.id,
+            }));
+        }
     }
 
     fn answer_prompt(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
@@ -3079,8 +3516,11 @@ impl RouteTable {
                 },
                 on_event,
             ) {
-                Ok(pane) => {
-                    restored.insert(pane.id.clone(), Arc::new(pane));
+                Ok(spawned) => {
+                    // The composer ledger comes back with the pane: what was sent stays, and any
+                    // follow-up that had not run waits behind the pause a restart sets.
+                    spawned.restore_ledger(pane.sent.clone(), pane.queue.clone());
+                    restored.insert(spawned.id.clone(), Arc::new(spawned));
                 }
                 Err(error) => warn!("not restoring pane {}: {error}", pane.id),
             }
@@ -3215,6 +3655,225 @@ pub(crate) fn api_error(status: u16, code: &str, message: &str) -> (u16, Value) 
         status,
         json!({ "error": { "code": code, "message": message } }),
     )
+}
+
+/// A composed message's refusal, in the route's uniform error shape.
+fn composer_error(error: composer::ComposerError) -> (u16, Value) {
+    api_error(400, error.code, &error.message)
+}
+
+/// A required string field from a POST body.
+fn required_body_str<'a>(
+    body: &'a Value,
+    name: &str,
+) -> std::result::Result<&'a str, (u16, Value)> {
+    body.get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| api_error(400, "invalid_request", &format!("{name} is required.")))
+}
+
+/// Parses the `attachments` array of a send. A malformed chip is a bad request, never a partial
+/// send.
+fn parse_attachments(value: Option<&Value>) -> std::result::Result<Vec<Attachment>, (u16, Value)> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value.as_array().ok_or_else(|| {
+        api_error(
+            400,
+            "invalid_request",
+            "attachments must be an array of chips.",
+        )
+    })?;
+    let mut attachments = Vec::with_capacity(items.len());
+    for item in items {
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(|raw| match raw {
+                "file" => Some(AttachmentKind::File),
+                "folder" => Some(AttachmentKind::Folder),
+                "thread" => Some(AttachmentKind::Thread),
+                "project" => Some(AttachmentKind::Project),
+                "model" => Some(AttachmentKind::Model),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                api_error(
+                    400,
+                    "invalid_request",
+                    "an attachment kind must be file, folder, thread, project, or model.",
+                )
+            })?;
+        attachments.push(Attachment {
+            kind,
+            path: item.get("path").and_then(Value::as_str).map(str::to_string),
+            id: item.get("id").and_then(Value::as_str).map(str::to_string),
+            label: item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    Ok(attachments)
+}
+
+/// One attachment chip on the wire: `kind, path, id, label`.
+fn attachment_wire(attachment: &Attachment) -> Value {
+    json!({
+        "kind": attachment.kind.wire(),
+        "path": attachment.path,
+        "id": attachment.id,
+        "label": attachment.label,
+    })
+}
+
+/// One sent message on the wire: `id, text, prompt, attachments, ts, delivery`.
+fn sent_message_wire(message: &composer::SentMessage) -> Value {
+    json!({
+        "id": message.id,
+        "text": message.text,
+        "prompt": message.prompt,
+        "attachments": message
+            .attachments
+            .iter()
+            .map(attachment_wire)
+            .collect::<Vec<_>>(),
+        "ts": message.ts,
+        "delivery": match message.delivery {
+            Delivery::Steer => "steer",
+            Delivery::Queue => "queue",
+        },
+    })
+}
+
+/// One queued follow-up on the wire: `id, text, attachments, ts`.
+fn queued_message_wire(message: &composer::QueuedMessage) -> Value {
+    json!({
+        "id": message.id,
+        "text": message.text,
+        "attachments": message
+            .attachments
+            .iter()
+            .map(attachment_wire)
+            .collect::<Vec<_>>(),
+        "ts": message.ts,
+    })
+}
+
+/// The queue routes' shared answer: `{paused, queue}`.
+fn queue_shape(pane: &Pane) -> Value {
+    json!({
+        "paused": pane.queue_paused(),
+        "queue": pane
+            .queued()
+            .iter()
+            .map(queued_message_wire)
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// One file or folder the mention walker found: how to show it and what to attach.
+struct MentionPath {
+    /// The absolute path, which is what a chip carries.
+    absolute: String,
+    /// The cwd-relative path, which is what the row shows and what the query matched.
+    relative: String,
+}
+
+/// The folder a relative path sits in, for the picker's secondary line.
+fn mention_detail(relative: &str) -> String {
+    Path::new(relative)
+        .parent()
+        .map(|parent| parent.to_string_lossy().replace('\\', "/"))
+        .filter(|parent| !parent.is_empty())
+        .unwrap_or_default()
+}
+
+/// Walks the pane's directory for `@` candidates.
+///
+/// Bounded and cheap: at most 4000 directory entries are read, path containers and hidden
+/// entries (`.git`, `target`, `node_modules`, `.orion`) are skipped, and the walk never shells
+/// out. Prefix matches come first, then substring matches; at most 40 files and 15 folders.
+fn walk_mentions(cwd: &Path, needle: &str) -> (Vec<MentionPath>, Vec<MentionPath>) {
+    const MAX_ENTRIES: usize = 4000;
+    const MAX_FILES: usize = 40;
+    const MAX_FOLDERS: usize = 15;
+    let skipped = [".git", "target", "node_modules", ".orion"];
+
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    let mut directories = vec![cwd.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        let mut entries = entries
+            .filter_map(std::result::Result::ok)
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || skipped.contains(&name.as_str()) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(relative) = path.strip_prefix(cwd) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            let lower = relative.to_lowercase();
+            let matched = if needle.is_empty() {
+                true
+            } else {
+                lower.contains(needle) || name.to_lowercase().starts_with(needle)
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if matched && folders.len() < MAX_FOLDERS {
+                    folders.push(MentionPath {
+                        absolute: path.to_string_lossy().to_string(),
+                        relative,
+                    });
+                }
+                directories.push(path);
+            } else if file_type.is_file() && matched && files.len() < MAX_FILES {
+                files.push(MentionPath {
+                    absolute: path.to_string_lossy().to_string(),
+                    relative,
+                });
+            }
+        }
+    }
+    // Prefix matches first; `sort_by_key` is stable, so the walk's order survives inside a rank.
+    files.sort_by_key(|found| !is_prefix_match(&found.relative, needle));
+    folders.sort_by_key(|found| !is_prefix_match(&found.relative, needle));
+    (files, folders)
+}
+
+/// Whether a candidate starts with the query, at the start of its path or its final component.
+fn is_prefix_match(relative: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let lower = relative.to_lowercase();
+    lower.starts_with(needle)
+        || lower
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with(needle))
 }
 
 fn required<'a>(
@@ -4407,5 +5066,426 @@ mod tests {
             );
         }
         println!("QA git_error codes: each gh failure names its own state, static text only");
+    }
+
+    // ---- composer: messages, the follow-up queue, commands, and mentions ----
+
+    /// A live shell pane: unlike the test agent (which lists tests and exits), a shell accepts a
+    /// write, so the composer's send and queue paths can be driven end to end.
+    fn shell_pane(routes: &RouteTable) -> String {
+        seed_workspace(routes);
+        let shell = if cfg!(windows) { "cmd" } else { "bash" };
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/shell",
+            &json!({ "workspace_id": "w1", "shell": { "kind": shell } }),
+        );
+        assert_eq!(status, 200, "shell pane: {body}");
+        body["pane_id"].as_str().expect("pane id").to_string()
+    }
+
+    fn pane_of(routes: &RouteTable, pane_id: &str) -> Arc<Pane> {
+        routes.session.pane(pane_id).expect("the pane is open")
+    }
+
+    fn composer_fixture() -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("orion-composer-route-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).expect("fixture dir");
+        let file = dir.join("src").join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").expect("fixture file");
+        (dir, file.to_string_lossy().to_string())
+    }
+
+    #[test]
+    fn a_sent_message_lands_in_the_ledger_with_its_chips() {
+        let routes = test_routes();
+        let pane_id = shell_pane(&routes);
+        let (dir, file) = composer_fixture();
+
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/message",
+            &json!({
+                "pane_id": pane_id,
+                "text": "  read this  ",
+                "attachments": [{ "kind": "file", "path": file }],
+            }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["queued"], false);
+        let message = &body["message"];
+        for field in ["id", "text", "prompt", "attachments", "ts", "delivery"] {
+            assert!(
+                message.get(field).is_some(),
+                "message is missing {field}: {body}"
+            );
+        }
+        assert_eq!(
+            message["text"], "read this",
+            "the ledger stores the text trimmed"
+        );
+        assert_eq!(message["delivery"], "steer");
+        assert_eq!(
+            message["prompt"],
+            format!("read this\n\nAttached paths:\n- {file}"),
+            "the prompt carries the attached path"
+        );
+        let chip = &message["attachments"][0];
+        for field in ["kind", "path", "id", "label"] {
+            assert!(chip.get(field).is_some(), "chip is missing {field}: {body}");
+        }
+        assert_eq!(chip["kind"], "file");
+        assert_eq!(chip["path"], file);
+        assert_eq!(
+            chip["label"], "main.rs",
+            "the label is derived from the path"
+        );
+
+        let pane = pane_of(&routes, &pane_id);
+        assert_eq!(pane.sent_messages().len(), 1);
+        assert_eq!(pane.status(), AgentStatus::Working);
+
+        let conversation = routes.http(
+            "GET",
+            &format!("/api/pane/conversation?pane_id={pane_id}"),
+            &Value::Null,
+        );
+        assert_eq!(conversation.0, 200, "{:?}", conversation.1);
+        assert_eq!(
+            conversation.1["sent"][0]["text"], "read this",
+            "the conversation carries the composer ledger: {}",
+            conversation.1
+        );
+
+        // A refused chip never half-sends.
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/message",
+            &json!({
+                "pane_id": pane_id,
+                "text": "missing",
+                "attachments": [{ "kind": "file", "path": dir.join("nope.rs").to_string_lossy() }],
+            }),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "attachment_missing");
+        assert_eq!(pane.sent_messages().len(), 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_follow_up_waits_behind_a_running_turn_and_drains_on_done() {
+        let routes = test_routes();
+        let pane_id = shell_pane(&routes);
+        let pane = pane_of(&routes, &pane_id);
+        pane.note_submit();
+
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/message",
+            &json!({ "pane_id": pane_id, "text": "next", "delivery": "queue" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["queued"], true, "{body}");
+        for field in ["id", "text", "attachments", "ts"] {
+            assert!(body["message"].get(field).is_some(), "{body}");
+        }
+        assert!(
+            pane.sent_messages().is_empty(),
+            "a queued message is not sent"
+        );
+
+        let queue = routes.http(
+            "GET",
+            &format!("/api/pane/queue?pane_id={pane_id}"),
+            &Value::Null,
+        );
+        assert_eq!(queue.0, 200);
+        assert_eq!(queue.1["paused"], false);
+        assert_eq!(queue.1["queue"].as_array().unwrap().len(), 1);
+
+        // An explicit resume while the pane works clears the pause but flushes nothing.
+        let resumed = routes.http(
+            "POST",
+            "/api/pane/queue/resume",
+            &json!({ "pane_id": pane_id }),
+        );
+        assert_eq!(resumed.0, 200, "{:?}", resumed.1);
+        assert_eq!(resumed.1["paused"], false);
+        assert_eq!(resumed.1["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(resumed.1["message"], Value::Null);
+
+        // The finish hook drains one follow-up and reports the pane working again.
+        assert!(pane.note_transcript_status(AgentStatus::Idle).is_some());
+        crate::engine::on_pane_event(
+            &routes.session,
+            &routes.connections,
+            &routes.push,
+            PaneEvent::Status {
+                pane_id: pane_id.clone(),
+                status: AgentStatus::Done,
+                completion: true,
+            },
+        );
+        assert!(pane.queued().is_empty(), "the follow-up left the queue");
+        assert_eq!(
+            pane.sent_messages().last().expect("a sent message").text,
+            "next"
+        );
+        assert_eq!(
+            pane.status(),
+            AgentStatus::Working,
+            "the queued send starts the next turn"
+        );
+    }
+
+    #[test]
+    fn a_stop_pauses_the_queue_and_each_item_can_be_edited_removed_or_steered() {
+        let routes = test_routes();
+        let pane_id = shell_pane(&routes);
+        let pane = pane_of(&routes, &pane_id);
+        pane.note_submit();
+        for text in ["one", "two"] {
+            let (status, body) = routes.http(
+                "POST",
+                "/api/pane/message",
+                &json!({ "pane_id": pane_id, "text": text, "delivery": "queue" }),
+            );
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["queued"], true);
+        }
+
+        // A stop holds the queue: nothing is typed until the user resumes.
+        assert!(pane.interrupt().is_ok());
+        assert!(pane.queue_paused());
+        assert!(pane.flush_queued().is_none());
+        let queue = routes
+            .http(
+                "GET",
+                &format!("/api/pane/queue?pane_id={pane_id}"),
+                &Value::Null,
+            )
+            .1;
+        assert_eq!(queue["paused"], true);
+        assert_eq!(queue["queue"].as_array().unwrap().len(), 2);
+
+        // An exit pauses too.
+        pane.resume_queue();
+        crate::engine::on_pane_event(
+            &routes.session,
+            &routes.connections,
+            &routes.push,
+            PaneEvent::Exited {
+                pane_id: pane_id.clone(),
+                code: Some(0),
+            },
+        );
+        assert!(pane.queue_paused());
+
+        // Edit keeps the chips and replaces the text.
+        let first = pane.queued()[0].id.clone();
+        let second = pane.queued()[1].id.clone();
+        let edited = routes.http(
+            "POST",
+            "/api/pane/queue/edit",
+            &json!({ "pane_id": pane_id, "id": first, "text": "one edited" }),
+        );
+        assert_eq!(edited.0, 200, "{:?}", edited.1);
+        assert_eq!(edited.1["queue"][0]["text"], "one edited");
+
+        // Remove drops one item and says so when it is gone.
+        let removed = routes.http(
+            "POST",
+            "/api/pane/queue/remove",
+            &json!({ "pane_id": pane_id, "id": second }),
+        );
+        assert_eq!(removed.0, 200, "{:?}", removed.1);
+        assert_eq!(removed.1["queue"].as_array().unwrap().len(), 1);
+        let missing = routes.http(
+            "POST",
+            "/api/pane/queue/remove",
+            &json!({ "pane_id": pane_id, "id": second }),
+        );
+        assert_eq!(missing.0, 404);
+        assert_eq!(missing.1["error"]["code"], "queued_message_not_found");
+
+        // Send-now steers even while the pane runs a turn, and records the message.
+        let sent = routes.http(
+            "POST",
+            "/api/pane/queue/send",
+            &json!({ "pane_id": pane_id, "id": first }),
+        );
+        assert_eq!(sent.0, 200, "{:?}", sent.1);
+        assert!(sent.1["queue"].as_array().unwrap().is_empty());
+        assert_eq!(sent.1["message"]["delivery"], "steer");
+        assert!(!pane.queue_paused(), "a direct send clears the pause");
+        assert!(pane
+            .sent_messages()
+            .iter()
+            .any(|message| message.text == "one edited"));
+    }
+
+    #[test]
+    fn provider_commands_name_the_model_action_and_claude_clear() {
+        let routes = test_routes();
+        let project = plain_project();
+        let created = create_thread(
+            &routes,
+            json!({ "project_path": project.to_string_lossy(), "agent": { "kind": "claude" } }),
+        );
+        let pane_id = created["pane_id"].as_str().expect("pane id").to_string();
+        let (status, body) = routes.http(
+            "GET",
+            &format!("/api/pane/commands?pane_id={pane_id}"),
+            &Value::Null,
+        );
+        assert_eq!(status, 200, "{body}");
+        let commands = body["commands"].as_array().expect("commands");
+        let model = &commands[0];
+        assert_eq!(model["name"], "model");
+        assert_eq!(model["action"], "pick_model");
+        let clear = commands
+            .iter()
+            .find(|command| command["name"] == "clear")
+            .expect("Claude Code names /clear");
+        assert_eq!(clear["action"], "insert");
+        assert!(!clear["description"].as_str().unwrap().is_empty());
+
+        // A shell pane (or a pane that is not open) has no commands.
+        let shell = shell_pane(&routes);
+        let empty = routes
+            .http(
+                "GET",
+                &format!("/api/pane/commands?pane_id={shell}"),
+                &Value::Null,
+            )
+            .1;
+        assert_eq!(empty["commands"], json!([]));
+        let unknown = routes.http("GET", "/api/pane/commands?pane_id=nope", &Value::Null);
+        assert_eq!(unknown.0, 200);
+        assert_eq!(unknown.1["commands"], json!([]));
+
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn mentions_cover_files_folders_threads_and_models() {
+        let routes = test_routes();
+        let project = plain_project();
+        std::fs::create_dir_all(project.join("src")).expect("src");
+        std::fs::write(project.join("src").join("composer.rs"), "// composed\n").expect("file");
+        std::fs::write(project.join("README.md"), "# readme\n").expect("readme");
+        let created = create_thread(
+            &routes,
+            json!({ "project_path": project.to_string_lossy(), "agent": { "kind": "claude" } }),
+        );
+        let pane_id = created["pane_id"].as_str().expect("pane id").to_string();
+
+        // An empty query offers the durable records and the top files: the session's thread and
+        // project are always among them, and every provider model is listed.
+        let all = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}"),
+                &Value::Null,
+            )
+            .1;
+        let all_mentions = all["mentions"].as_array().expect("mentions");
+        assert!(!all_mentions.is_empty(), "{all}");
+        for mention in all_mentions {
+            for field in ["kind", "label"] {
+                assert!(
+                    mention.get(field).is_some(),
+                    "a mention is missing {field}: {mention}"
+                );
+            }
+        }
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "model" && mention["id"] == "sonnet"),
+            "models are always offered: {all}"
+        );
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "thread"),
+            "the session's thread is offered: {all}"
+        );
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "project"),
+            "the session's project is offered: {all}"
+        );
+        assert!(
+            all_mentions
+                .iter()
+                .any(|mention| mention["kind"] == "file" && mention["label"] == "README.md"),
+            "the walker sees the project's files: {all}"
+        );
+
+        // A query narrows the list to what matches.
+        let body = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}&q=comp"),
+                &Value::Null,
+            )
+            .1;
+        let mentions = body["mentions"].as_array().expect("mentions");
+        assert!(!mentions.is_empty(), "{body}");
+        let file = mentions
+            .iter()
+            .find(|mention| mention["kind"] == "file")
+            .expect("a file mention");
+        assert_eq!(file["label"], "src/composer.rs");
+        assert_eq!(
+            file["path"],
+            json!(project
+                .join("src")
+                .join("composer.rs")
+                .to_string_lossy()
+                .to_string())
+        );
+        assert_eq!(file["detail"], "src");
+        assert!(
+            !mentions
+                .iter()
+                .any(|mention| mention["label"] == "README.md"),
+            "the query filters non-matching files: {body}"
+        );
+
+        // The limit clamps the total, and a folder is offerable by path.
+        let limited = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}&limit=2"),
+                &Value::Null,
+            )
+            .1;
+        assert_eq!(limited["mentions"].as_array().unwrap().len(), 2);
+        let folders = routes
+            .http(
+                "GET",
+                &format!("/api/workspace/mentions?pane_id={pane_id}&q=src"),
+                &Value::Null,
+            )
+            .1;
+        assert!(
+            folders["mentions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|mention| mention["kind"] == "folder"
+                    && mention["path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("src"))),
+            "{folders}"
+        );
+
+        let _ = std::fs::remove_dir_all(project);
     }
 }

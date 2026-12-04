@@ -1836,3 +1836,171 @@ fn thread_routes_keep_the_client_fields() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn composer_routes_keep_the_client_fields() {
+    if find_in_path("opencode").is_none() {
+        eprintln!(
+            "skipped: opencode is not on PATH, so no agent pane can be opened for the composer routes"
+        );
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("orion-wire-composer-{}", uuid::Uuid::new_v4()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(project.join("src")).expect("project directory");
+    let file = project.join("src").join("main.rs");
+    std::fs::write(&file, "fn main() {}\n").expect("fixture file");
+    let engine = Engine::with_store(Store::at(dir.join("data")));
+
+    // One thread opens the workspace and one live agent pane.
+    let (status, created) = engine.http(
+        "POST",
+        "/api/thread/create",
+        &json!({ "project_path": project.to_string_lossy(), "agent": { "kind": "opencode" } }),
+    );
+    assert_eq!(status, 200, "thread create failed: {created}");
+    let workspace_id = created["thread_id"]
+        .as_str()
+        .expect("thread id")
+        .to_string();
+
+    // The commands route names the provider and Orion's own model action.
+    let agent_pane = created["pane_id"].as_str().expect("pane id");
+    let commands = get(&engine, &format!("/api/pane/commands?pane_id={agent_pane}"));
+    assert_fields(&commands, &["pane_id", "provider", "commands"], "commands");
+    assert_eq!(commands["pane_id"], json!(agent_pane));
+    assert_eq!(commands["provider"], json!("opencode"));
+    let model = &commands["commands"][0];
+    assert_fields(model, &["name", "description", "action"], "command");
+    assert_eq!(model["name"], json!("model"));
+    assert_eq!(model["action"], json!("pick_model"));
+
+    // A shell pane accepts the send without running an agent, and has no provider commands.
+    let shell_kind = if cfg!(windows) { "cmd" } else { "bash" };
+    let (status, shell) = engine.http(
+        "POST",
+        "/api/pane/shell",
+        &json!({ "workspace_id": workspace_id, "shell": { "kind": shell_kind } }),
+    );
+    assert_eq!(status, 200, "shell pane failed: {shell}");
+    let pane_id = shell["pane_id"].as_str().expect("pane id").to_string();
+    let empty = get(&engine, &format!("/api/pane/commands?pane_id={pane_id}"));
+    assert_fields(&empty, &["pane_id", "commands"], "shell commands");
+    assert_eq!(
+        empty["commands"],
+        json!([]),
+        "a shell has no provider commands: {empty}"
+    );
+
+    // The send: trimmed text and a path chip, answered with the ledger row it recorded.
+    let (status, sent) = engine.http(
+        "POST",
+        "/api/pane/message",
+        &json!({
+            "pane_id": pane_id,
+            "text": "  read this  ",
+            "attachments": [{ "kind": "file", "path": file.to_string_lossy() }],
+        }),
+    );
+    assert_eq!(status, 200, "message send failed: {sent}");
+    assert_fields(&sent, &["ok", "queued", "message"], "message reply");
+    assert_eq!(sent["ok"], json!(true));
+    assert_eq!(sent["queued"], json!(false));
+    assert_fields(
+        &sent["message"],
+        &["id", "text", "prompt", "attachments", "ts", "delivery"],
+        "sent message",
+    );
+    assert_eq!(sent["message"]["text"], json!("read this"));
+    assert_eq!(sent["message"]["delivery"], json!("steer"));
+    let chip = &sent["message"]["attachments"][0];
+    assert_fields(chip, &["kind", "path", "id", "label"], "attachment");
+    assert_eq!(chip["kind"], json!("file"));
+    assert_eq!(chip["path"], json!(file.to_string_lossy().to_string()));
+
+    // The conversation carries the ledger so a reopened pane shows what was sent.
+    let conversation = get(
+        &engine,
+        &format!("/api/pane/conversation?pane_id={pane_id}"),
+    );
+    assert_fields(&conversation, &["sent"], "conversation");
+    assert_eq!(conversation["sent"][0]["text"], json!("read this"));
+
+    // While that send runs, the next message waits in the engine's follow-up queue.
+    let (status, queued) = engine.http(
+        "POST",
+        "/api/pane/message",
+        &json!({ "pane_id": pane_id, "text": "next", "delivery": "queue" }),
+    );
+    assert_eq!(status, 200, "queue send failed: {queued}");
+    assert_eq!(queued["queued"], json!(true), "{queued}");
+    assert_fields(
+        &queued["message"],
+        &["id", "text", "attachments", "ts"],
+        "queued message",
+    );
+    let queue = get(&engine, &format!("/api/pane/queue?pane_id={pane_id}"));
+    assert_fields(&queue, &["paused", "queue"], "queue");
+    assert_eq!(queue["paused"], json!(false));
+    assert_fields(
+        &queue["queue"][0],
+        &["id", "text", "attachments", "ts"],
+        "queued row",
+    );
+    assert_eq!(queue["queue"][0]["text"], json!("next"));
+
+    // The mentions route names files, folders, threads, projects, and models. File and folder
+    // rows carry the path a chip attaches; the durable records carry the id they activate.
+    let mentions = get(
+        &engine,
+        &format!("/api/workspace/mentions?pane_id={pane_id}&q=main"),
+    );
+    assert_fields(&mentions, &["pane_id", "query", "mentions"], "mentions");
+    let file_row = mentions["mentions"]
+        .as_array()
+        .expect("mentions")
+        .iter()
+        .find(|mention| mention["kind"] == json!("file"))
+        .expect("the file mention");
+    assert_fields(
+        file_row,
+        &["kind", "label", "path", "detail"],
+        "file mention",
+    );
+    assert_eq!(file_row["label"], json!("src/main.rs"));
+    assert_eq!(file_row["detail"], json!("src"));
+
+    let all = get(
+        &engine,
+        &format!("/api/workspace/mentions?pane_id={agent_pane}"),
+    );
+    let rows = all["mentions"].as_array().expect("mentions");
+    let row_of = |kind: &str| {
+        rows.iter()
+            .find(|mention| mention["kind"] == json!(kind))
+            .unwrap_or_else(|| panic!("the {kind} mention is missing: {all}"))
+    };
+    assert_fields(
+        row_of("thread"),
+        &["kind", "label", "id", "detail"],
+        "thread mention",
+    );
+    assert_fields(
+        row_of("project"),
+        &["kind", "label", "id", "path"],
+        "project mention",
+    );
+    assert_fields(
+        row_of("model"),
+        &["kind", "label", "id", "detail"],
+        "model mention",
+    );
+
+    // Close the workspace before removing its directory: the pane holds it open.
+    let _ = engine.http(
+        "POST",
+        "/api/workspace/close",
+        &json!({ "workspace_id": workspace_id }),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

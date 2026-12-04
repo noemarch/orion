@@ -67,11 +67,42 @@ impl SwitchMode {
     }
 }
 
+/// How a provider command reaches the pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAction {
+    /// Orion types the command into the pane's prompt; the provider runs it.
+    Insert,
+    /// Nothing is typed: the shell opens its own model picker and calls the model route.
+    PickModel,
+}
+
+impl CommandAction {
+    /// The word the wire uses for this action.
+    pub fn wire(self) -> &'static str {
+        match self {
+            CommandAction::Insert => "insert",
+            CommandAction::PickModel => "pick_model",
+        }
+    }
+}
+
+/// One command a provider understands from its own prompt. Orion never executes these itself:
+/// an `insert` command is text for the pane, and a `pick_model` is an Orion action the shell
+/// performs against the model route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderCommand {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub action: CommandAction,
+}
+
 /// What Orion knows about one provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderProfile {
     pub models: &'static [ModelChoice],
     pub switch: SwitchMode,
+    /// Commands the provider understands from its prompt, where Orion knows them.
+    pub commands: &'static [ProviderCommand],
 }
 
 impl ProviderProfile {
@@ -107,11 +138,18 @@ const CLAUDE_MODELS: &[ModelChoice] = &[
     },
 ];
 
+const CLAUDE_COMMANDS: &[ProviderCommand] = &[ProviderCommand {
+    name: "clear",
+    description: "Start a fresh provider session",
+    action: CommandAction::Insert,
+}];
+
 const CLAUDE: ProviderProfile = ProviderProfile {
     models: CLAUDE_MODELS,
     switch: SwitchMode::InPlace {
         command: "/model {model}",
     },
+    commands: CLAUDE_COMMANDS,
 };
 
 /// Codex names its models per account and plan, and its TUI switch is a picker
@@ -133,6 +171,7 @@ const CODEX_MODELS: &[ModelChoice] = &[
 const CODEX: ProviderProfile = ProviderProfile {
     models: CODEX_MODELS,
     switch: SwitchMode::Relaunch,
+    commands: &[],
 };
 
 /// OpenCode addresses a model by provider-qualified id.
@@ -152,6 +191,7 @@ const OPENCODE_MODELS: &[ModelChoice] = &[
 const OPENCODE: ProviderProfile = ProviderProfile {
     models: OPENCODE_MODELS,
     switch: SwitchMode::Relaunch,
+    commands: &[],
 };
 
 /// Pi requires `--provider` beside `--model`, and rejects flags that change its
@@ -172,6 +212,7 @@ const PI_MODELS: &[ModelChoice] = &[
 const PI: ProviderProfile = ProviderProfile {
     models: PI_MODELS,
     switch: SwitchMode::Relaunch,
+    commands: &[],
 };
 
 /// Providers Orion cannot name a model for. The pane keeps whatever the CLI
@@ -179,6 +220,7 @@ const PI: ProviderProfile = ProviderProfile {
 const UNKNOWN: ProviderProfile = ProviderProfile {
     models: &[],
     switch: SwitchMode::None,
+    commands: &[],
 };
 
 /// The catalog entry for a provider kind.
@@ -294,5 +336,22 @@ mod tests {
         assert_eq!(profile.switch, SwitchMode::Relaunch);
         assert_eq!(profile.switch.in_place_command("gpt-5"), None);
         assert_eq!(profile.switch.launch_flag(), Some("--model"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_claude_code_names_a_command_and_nobody_invents_one() {
+        let claude = profile(AgentKind::Claude);
+        assert_eq!(claude.commands.len(), 1);
+        assert_eq!(claude.commands[0].name, "clear");
+        assert_eq!(claude.commands[0].action, CommandAction::Insert);
+        assert!(!claude.commands[0].description.is_empty());
+        for kind in [AgentKind::Codex, AgentKind::OpenCode, AgentKind::Pi] {
+            assert!(
+                profile(kind).commands.is_empty(),
+                "{:?} must not name a command Orion has not verified",
+                kind
+            );
+        }
+        assert!(profile(AgentKind::Devin).commands.is_empty());
     }
 }

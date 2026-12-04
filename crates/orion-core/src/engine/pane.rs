@@ -18,8 +18,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use tracing::warn;
 
 use crate::agents::LaunchSpec;
+use crate::engine::composer::{self, Delivery, QueuedMessage, SentMessage};
 use crate::error::{OrionError, Result};
 use crate::prompt::{self, DetectedPrompt};
 use crate::protocol::{AgentKind, AgentStatus, TerminalSize};
@@ -103,6 +105,12 @@ struct PaneState {
     /// The model the user chose. It is what the pane runs, or what it will run
     /// the next time it is launched when the provider can only switch on start.
     selected_model: Option<String>,
+    /// The composer ledger: what the shell sent this pane, most recent last.
+    sent: Vec<SentMessage>,
+    /// Follow-ups waiting behind the running turn, oldest first.
+    queue: Vec<QueuedMessage>,
+    /// Whether the queue holds until the user resumes it (stop, exit, restart).
+    queue_paused: bool,
 }
 
 /// The model a pane shows: the user's choice when there is one, otherwise what
@@ -150,6 +158,9 @@ impl Pane {
             exit: None,
             reported_model: None,
             selected_model: None,
+            sent: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
         }));
 
         // Prompt detection scans the whole visible screen, so it must not run per PTY chunk under
@@ -420,7 +431,10 @@ impl Pane {
     }
 
     pub fn interrupt(&self) -> Result<()> {
-        self.session.interrupt()
+        let result = self.session.interrupt();
+        // A stop stops the train of follow-ups too: the queue waits for the user to resume it.
+        self.state.lock().queue_paused = true;
+        result
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
@@ -511,6 +525,119 @@ impl Pane {
         state.status = AgentStatus::Working;
         state.state_change_seq += 1;
         state.prompt = None;
+    }
+
+    // ---- the composer ledger and its follow-up queue ----
+
+    /// Appends a sent message to the ledger, keeping the most recent [`MAX_SENT`](composer::MAX_SENT).
+    pub fn record_sent(&self, message: SentMessage) {
+        let mut state = self.state.lock();
+        composer::push_sent(&mut state.sent, message);
+    }
+
+    /// The sent ledger, oldest first.
+    pub fn sent_messages(&self) -> Vec<SentMessage> {
+        self.state.lock().sent.clone()
+    }
+
+    /// Queues a follow-up behind the running turn.
+    pub fn enqueue(&self, message: QueuedMessage) {
+        self.state.lock().queue.push(message);
+    }
+
+    /// The follow-up queue, oldest first.
+    pub fn queued(&self) -> Vec<QueuedMessage> {
+        self.state.lock().queue.clone()
+    }
+
+    /// Whether the queue is holding for the user.
+    pub fn queue_paused(&self) -> bool {
+        self.state.lock().queue_paused
+    }
+
+    /// Holds the queue (a stop, an exit, or a restart).
+    pub fn pause_queue(&self) {
+        self.state.lock().queue_paused = true;
+    }
+
+    /// Lets the queue move again (an explicit resume).
+    pub fn resume_queue(&self) {
+        self.state.lock().queue_paused = false;
+    }
+
+    /// Drops one queued follow-up. Returns whether it was there.
+    pub fn remove_queued(&self, id: &str) -> bool {
+        let mut state = self.state.lock();
+        let before = state.queue.len();
+        state.queue.retain(|message| message.id != id);
+        state.queue.len() != before
+    }
+
+    /// Replaces one queued follow-up's text, keeping its chips. Returns whether it was there.
+    pub fn edit_queued(&self, id: &str, text: &str) -> bool {
+        let mut state = self.state.lock();
+        match state.queue.iter_mut().find(|message| message.id == id) {
+            Some(message) => {
+                message.text = text.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes one queued follow-up and returns it, for a send-now.
+    pub fn take_queued(&self, id: &str) -> Option<QueuedMessage> {
+        let mut state = self.state.lock();
+        let index = state.queue.iter().position(|message| message.id == id)?;
+        Some(state.queue.remove(index))
+    }
+
+    /// Writes one queued follow-up to the agent and records it as sent.
+    ///
+    /// No-op while the queue is paused, empty, or the pane is running a turn. A write that fails
+    /// puts the message back at the front, so nothing is lost when the PTY is gone.
+    pub fn flush_queued(&self) -> Option<SentMessage> {
+        let message = {
+            let mut state = self.state.lock();
+            if state.queue_paused
+                || state.exit.is_some()
+                || state.queue.is_empty()
+                || state.status == AgentStatus::Working
+            {
+                return None;
+            }
+            state.queue.remove(0)
+        };
+        let prompt = composer::expand_prompt(&message.text, &message.attachments);
+        if let Err(error) = self.write(&format!("{prompt}\r")) {
+            warn!("queued message not sent: {error}");
+            self.state.lock().queue.insert(0, message);
+            return None;
+        }
+        self.note_submit();
+        let sent = SentMessage {
+            id: message.id,
+            text: message.text,
+            prompt,
+            attachments: message.attachments,
+            ts: composer::now_ms(),
+            delivery: Delivery::Queue,
+        };
+        self.record_sent(sent.clone());
+        Some(sent)
+    }
+
+    /// Installs a ledger saved by a previous run: the sent messages come back as they were, and
+    /// the queue comes back paused — a restart never dispatches work the user has not resumed.
+    pub fn restore_ledger(&self, sent: Vec<SentMessage>, queue: Vec<QueuedMessage>) {
+        let mut state = self.state.lock();
+        state.sent = sent;
+        let overflow = state.sent.len().saturating_sub(composer::MAX_SENT);
+        if overflow > 0 {
+            state.sent.drain(0..overflow);
+        }
+        state.queue = queue;
+        state.queue_paused = true;
     }
 
     /// Applies the turn state the agent's own transcript reports, returning the transition to
@@ -746,11 +873,18 @@ fn detect_and_apply(
     let Some(probe) = probe_status(&visible, agent) else {
         return;
     };
-    let mut state = state.lock();
-    if state.grid_seq != grid_seq {
-        return;
+    // The event is built under the lock but emitted after it drops: `on_pane_event` reads the
+    // pane's ledger (and flushes its queue), which locks this same state.
+    let event = {
+        let mut state = state.lock();
+        if state.grid_seq != grid_seq {
+            return;
+        }
+        apply_probe(&mut state, probe, pane_id)
+    };
+    if let Some(event) = event {
+        on_event(event);
     }
-    apply_probe(&mut state, probe, pane_id, on_event);
 }
 
 /// What one screen scan found, before it is reconciled with the pane's current state.
@@ -782,12 +916,7 @@ fn probe_status(visible: &str, agent: AgentKind) -> Option<StatusProbe> {
 }
 
 /// Reconciles one scan with the pane's state and reports a transition once.
-fn apply_probe(
-    state: &mut PaneState,
-    probe: StatusProbe,
-    pane_id: &str,
-    on_event: &Arc<dyn Fn(PaneEvent) + Send + Sync>,
-) {
+fn apply_probe(state: &mut PaneState, probe: StatusProbe, pane_id: &str) -> Option<PaneEvent> {
     let previous = state.status;
     let next = if probe.blocked {
         AgentStatus::Blocked
@@ -800,7 +929,7 @@ fn apply_probe(
     };
     state.prompt = probe.prompt;
     if next == previous {
-        return;
+        return None;
     }
     state.status = next;
     state.state_change_seq += 1;
@@ -808,11 +937,11 @@ fn apply_probe(
     if completion {
         state.completion_seq += 1;
     }
-    on_event(PaneEvent::Status {
+    Some(PaneEvent::Status {
         pane_id: pane_id.to_string(),
         status: next,
         completion,
-    });
+    })
 }
 
 #[cfg(test)]
@@ -824,7 +953,9 @@ fn update_status(
 ) {
     let visible = state.screen.visible_text();
     if let Some(probe) = probe_status(&visible, agent) {
-        apply_probe(state, probe, pane_id, on_event);
+        if let Some(event) = apply_probe(state, probe, pane_id) {
+            on_event(event);
+        }
     }
 }
 
@@ -928,6 +1059,9 @@ mod tests {
             exit: None,
             reported_model: None,
             selected_model: None,
+            sent: Vec::new(),
+            queue: Vec::new(),
+            queue_paused: false,
         }
     }
 
