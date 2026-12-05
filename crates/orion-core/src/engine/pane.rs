@@ -115,8 +115,13 @@ struct PaneState {
     queue: Vec<QueuedMessage>,
     /// Whether the queue holds until the user resumes it (stop, exit, restart).
     queue_paused: bool,
-    /// The mode this process was launched under; what a restart reuses.
+    /// The mode a launch should use; a live process keeps running under the one
+    /// it started with until it is restarted.
     access: AccessMode,
+    /// The mode the running process was actually launched with. It differs from
+    /// `access` only after a choice is recorded on a pane that is still live,
+    /// which is what makes a pending change visible.
+    launched_access: AccessMode,
 }
 
 /// The model a pane shows: the user's choice when there is one, otherwise what
@@ -168,6 +173,7 @@ impl Pane {
             queue: Vec::new(),
             queue_paused: false,
             access: config.access,
+            launched_access: config.access,
         }));
 
         // Prompt detection scans the whole visible screen, so it must not run per PTY chunk under
@@ -785,6 +791,13 @@ impl Pane {
         self.state.lock().access
     }
 
+    /// The mode the running process was launched with. A live pane keeps it
+    /// until a restart, so a recorded mode that differs from this one has not
+    /// taken effect yet.
+    pub fn launched_access(&self) -> AccessMode {
+        self.state.lock().launched_access
+    }
+
     /// Records the mode a launch should use. A live pane keeps running under the
     /// mode it started with; the next launch reads this one. Returns the previous
     /// mode.
@@ -1088,6 +1101,7 @@ mod tests {
             queue: Vec::new(),
             queue_paused: false,
             access: AccessMode::Supervised,
+            launched_access: AccessMode::Supervised,
         }
     }
 

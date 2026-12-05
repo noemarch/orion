@@ -239,6 +239,8 @@ fn the_access_routes_round_trip_every_mode_a_provider_takes() {
     );
     assert_eq!(shape["mode"], "supervised");
     assert_eq!(shape["provider"], "claude");
+    // Nothing is pending: a live pane already runs the mode it was launched with.
+    assert_eq!(shape["applies"], "now");
     let ids = shape["modes"]
         .as_array()
         .unwrap()
@@ -258,11 +260,17 @@ fn the_access_routes_round_trip_every_mode_a_provider_takes() {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["requested"], mode);
         assert_eq!(body["mode"], mode);
-        // A live pane applies the mode on its next launch, not now.
-        assert_eq!(body["applied"], "next_launch");
+        // A live pane applies a new mode on its next launch; picking the mode it
+        // already runs leaves nothing pending.
+        let expected = if mode == "supervised" {
+            "now"
+        } else {
+            "next_launch"
+        };
+        assert_eq!(body["applied"], expected);
         let again = get(&engine, &format!("/api/pane/access?pane_id={pane_id}"));
         assert_eq!(again["mode"], mode, "the mode must stick");
-        assert_eq!(again["applies"], "next_launch");
+        assert_eq!(again["applies"], expected);
     }
 
     // A word Orion does not know is refused instead of guessed.

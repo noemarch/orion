@@ -2642,11 +2642,7 @@ impl RouteTable {
             .broadcast(json!({ "type": "session-changed" }));
         let mut answer = access_shape(&pane);
         answer["requested"] = Value::String(requested.wire().to_string());
-        answer["applied"] = Value::String(if pane.exited().is_none() {
-            "next_launch".to_string()
-        } else {
-            "now".to_string()
-        });
+        answer["applied"] = answer["applies"].clone();
         Ok((200, answer))
     }
 
@@ -3850,6 +3846,18 @@ fn queue_shape(pane: &Pane) -> Value {
     })
 }
 
+/// Where a recorded permission mode lands: `next_launch` while the live process
+/// still runs an older mode, `now` once the running process already has it.
+/// A pane that has exited applies the recorded mode on its next start, which is
+/// as immediate as an exited pane can be.
+fn access_applies(pane: &Pane) -> &'static str {
+    if pane.exited().is_none() && pane.access_mode() != pane.launched_access() {
+        "next_launch"
+    } else {
+        "now"
+    }
+}
+
 /// What a pane's permission mode is, and which modes its provider can enforce.
 /// `modes` is the truth the picker draws: a mode absent from it would only be
 /// promised and then quietly replaced by Supervised.
@@ -3859,7 +3867,7 @@ fn access_shape(pane: &Pane) -> Value {
         "provider": pane.agent.default_command(),
         "mode": pane.access_mode().wire(),
         "label": pane.access_mode().label(),
-        "applies": if pane.exited().is_none() { "next_launch" } else { "now" },
+        "applies": access_applies(pane),
         "modes": AccessMode::ALL
             .iter()
             .filter(|mode| access::supports(pane.agent, **mode))
@@ -4829,6 +4837,12 @@ mod tests {
             restarted.args
         );
         assert_eq!(restarted.access_mode(), AccessMode::AutoAccept);
+
+        // The restart settles the change: nothing is pending any more.
+        let (status, body) = routes.http("GET", "/api/pane/access?pane_id=p-restack", &Value::Null);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["mode"], "auto-accept");
+        assert_eq!(body["applies"], "now");
         restarted.session().kill();
     }
 
