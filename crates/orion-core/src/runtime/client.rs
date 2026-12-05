@@ -778,6 +778,7 @@ mod tests {
                 args: Vec::new(),
                 shell_path: None,
                 launch_command: None,
+                access: crate::access::AccessMode::Supervised,
                 size: TerminalSize {
                     rows: 24,
                     cols: 80,

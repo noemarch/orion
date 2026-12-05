@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::access::AccessMode;
 use crate::agents::LaunchSpec;
 use crate::engine::composer::{QueuedMessage, SentMessage};
 use crate::error::{OrionError, Result};
@@ -41,6 +42,11 @@ pub struct SavedPane {
     pub queue: Vec<QueuedMessage>,
     #[serde(default)]
     pub queue_paused: bool,
+    /// The permission mode the pane was launched under. Absent in an older file,
+    /// which loads as Supervised: a restart of a pane saved before modes existed
+    /// must keep asking.
+    #[serde(default)]
+    pub access: AccessMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +332,7 @@ mod tests {
                 sent: Vec::new(),
                 queue: Vec::new(),
                 queue_paused: false,
+                access: AccessMode::Supervised,
             }],
             focused_pane_id: Some("p1".into()),
             projects: Vec::new(),
@@ -411,6 +418,7 @@ mod tests {
                 sent: vec![sent.clone()],
                 queue: vec![queued.clone()],
                 queue_paused: true,
+                access: AccessMode::Supervised,
             }],
             focused_pane_id: None,
             projects: Vec::new(),
@@ -476,6 +484,7 @@ mod tests {
             sent: Vec::new(),
             queue: Vec::new(),
             queue_paused: false,
+            access: AccessMode::Supervised,
         };
         let spec = spec_for_saved_pane(&pane).expect("shell spec");
         assert!(!spec
@@ -499,6 +508,7 @@ mod tests {
             sent: Vec::new(),
             queue: Vec::new(),
             queue_paused: false,
+            access: AccessMode::Supervised,
         };
         let spec = spec_for_saved_pane(&pane).expect("custom shell spec");
         assert_eq!(spec.program, exe);
@@ -517,6 +527,7 @@ mod tests {
             sent: Vec::new(),
             queue: Vec::new(),
             queue_paused: false,
+            access: AccessMode::Supervised,
         };
         assert!(spec_for_saved_pane(&pane).is_err());
     }

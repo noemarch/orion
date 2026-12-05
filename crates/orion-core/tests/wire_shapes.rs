@@ -178,6 +178,7 @@ fn the_model_routes_are_the_provider_contract() {
             args: Vec::new(),
             shell_path: None,
             launch_command: None,
+            access: orion_core::access::AccessMode::Supervised,
             size: TerminalSize::default(),
         })
         .expect("the shell pane starts");
@@ -197,6 +198,85 @@ fn the_model_routes_are_the_provider_contract() {
         &json!({ "pane_id": "nope", "model": "sonnet" }),
     );
     assert_eq!(status, 404, "{body:?}");
+}
+
+#[test]
+fn the_access_routes_round_trip_every_mode_a_provider_takes() {
+    let dir = std::env::temp_dir().join(format!("orion-access-{}", uuid::Uuid::new_v4()));
+    let store = orion_core::engine::store::Store::at(dir.clone());
+    let engine = Engine::with_store(store);
+    std::fs::remove_dir_all(&dir).ok();
+
+    let shell = if cfg!(windows) {
+        ShellKind::Cmd
+    } else {
+        ShellKind::Bash
+    };
+    let spec = LaunchSpec::for_shell(shell, &[]).expect("a shell on PATH");
+    let pane_id = uuid::Uuid::new_v4().to_string();
+    engine
+        .spawn_pane(PaneConfig {
+            id: pane_id.clone(),
+            workspace_id: uuid::Uuid::new_v4().to_string(),
+            tab_id: uuid::Uuid::new_v4().to_string(),
+            agent: AgentKind::Claude,
+            label: "Claude".into(),
+            cwd: std::env::temp_dir(),
+            spec,
+            args: Vec::new(),
+            shell_path: None,
+            launch_command: None,
+            access: orion_core::access::AccessMode::Supervised,
+            size: TerminalSize::default(),
+        })
+        .expect("the pane starts");
+
+    let shape = get(&engine, &format!("/api/pane/access?pane_id={pane_id}"));
+    assert_fields(
+        &shape,
+        &["pane_id", "provider", "mode", "label", "applies", "modes"],
+        "access",
+    );
+    assert_eq!(shape["mode"], "supervised");
+    assert_eq!(shape["provider"], "claude");
+    let ids = shape["modes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|mode| mode["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    // Claude Code has no `auto` value, so the contract does not name it.
+    assert_eq!(ids, vec!["supervised", "auto-accept", "full-access"]);
+
+    // Each accepted mode is echoed, saved, and readable again.
+    for mode in ["auto-accept", "full-access", "supervised"] {
+        let (status, body) = engine.http(
+            "POST",
+            "/api/pane/access",
+            &json!({ "pane_id": pane_id, "mode": mode }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["requested"], mode);
+        assert_eq!(body["mode"], mode);
+        // A live pane applies the mode on its next launch, not now.
+        assert_eq!(body["applied"], "next_launch");
+        let again = get(&engine, &format!("/api/pane/access?pane_id={pane_id}"));
+        assert_eq!(again["mode"], mode, "the mode must stick");
+        assert_eq!(again["applies"], "next_launch");
+    }
+
+    // A word Orion does not know is refused instead of guessed.
+    let (status, body) = engine.http(
+        "POST",
+        "/api/pane/access",
+        &json!({ "pane_id": pane_id, "mode": "yolo" }),
+    );
+    assert_eq!(status, 400, "{body:?}");
+    assert_eq!(body["error"]["code"], "unknown_access_mode");
+
+    let missing = engine.http("GET", "/api/pane/access?pane_id=nope", &Value::Null);
+    assert_eq!(missing.0, 404, "{missing:?}");
+    engine.http("POST", "/api/pane/close", &json!({ "pane_id": pane_id }));
 }
 
 #[test]

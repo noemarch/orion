@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::access::{self, AccessMode};
 use crate::agents::{find_in_path, AgentRegistry, LaunchSpec};
 use crate::engine::composer::{self, Attachment, AttachmentKind, Delivery};
 use crate::engine::connection_registry::ConnectionRegistry;
@@ -162,6 +163,8 @@ impl RouteTable {
             ("POST", "/api/pane/clear") => self.clear_pane(body),
             ("GET", "/api/pane/model") => self.model_options(&query),
             ("POST", "/api/pane/model") => self.select_model(body),
+            ("GET", "/api/pane/access") => self.access_mode(&query),
+            ("POST", "/api/pane/access") => self.select_access_mode(body),
             ("POST", "/api/pane/message") => self.send_message(body),
             ("GET", "/api/pane/queue") => self.queue(&query),
             ("POST", "/api/pane/queue/resume") => self.queue_resume(body),
@@ -450,6 +453,7 @@ impl RouteTable {
             .map(str::to_string)
             .or_else(|| folder_name(&cwd));
         let agent = agent_request(body)?;
+        let access = access_request(body)?;
         let workspace_id = Uuid::new_v4().to_string();
         let tab_id = Uuid::new_v4().to_string();
         let pane_id = Uuid::new_v4().to_string();
@@ -466,6 +470,7 @@ impl RouteTable {
                 args: agent.args,
                 session: None,
                 resume_last: false,
+                access,
             })
             .map_err(|error| {
                 api_error(
@@ -717,6 +722,7 @@ impl RouteTable {
     /// thread's single agent pane under a workspace whose id is the thread's.
     fn thread_create(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
         let agent = agent_request(body)?;
+        let access = access_request(body)?;
         let project_path = self.thread_project_path(body)?;
         let project_is_git = is_git_repo(&project_path);
         let thread_id = Uuid::new_v4().to_string();
@@ -849,6 +855,7 @@ impl RouteTable {
                 args: agent.args,
                 session: None,
                 resume_last: false,
+                access,
             })
             .map_err(|error| {
                 api_error(
@@ -1504,6 +1511,7 @@ impl RouteTable {
             .map(str::to_string)
             .unwrap_or_else(|| label.clone());
         let agent = agent_request(body)?;
+        let access = access_request(body)?;
         let tab_id = Uuid::new_v4().to_string();
         let pane_id = Uuid::new_v4().to_string();
         let pane_label = agent.name.clone().unwrap_or_else(|| label.clone());
@@ -1518,6 +1526,7 @@ impl RouteTable {
                 args: agent.args,
                 session: None,
                 resume_last: false,
+                access,
             })
             .map_err(|error| {
                 api_error(
@@ -1689,6 +1698,7 @@ impl RouteTable {
             args: Vec::new(),
             shell_path,
             launch_command: None,
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 rows: DEFAULT_SIZE.rows,
                 cols: DEFAULT_SIZE.cols,
@@ -1830,7 +1840,7 @@ impl RouteTable {
         };
 
         // Take the source pane's identity out of the session before we mutate it.
-        let (agent, workspace_id, tab_id, cwd, args, source_shell_path) = {
+        let (agent, workspace_id, tab_id, cwd, args, source_shell_path, access) = {
             let session = self.session.read();
             let pane = session
                 .panes
@@ -1843,6 +1853,7 @@ impl RouteTable {
                 pane.cwd.clone(),
                 pane.args.clone(),
                 pane.shell_path.clone(),
+                pane.access_mode(),
             )
         };
 
@@ -1878,6 +1889,7 @@ impl RouteTable {
                 args,
                 shell_path,
                 launch_command,
+                access,
                 size: DEFAULT_SIZE,
             },
             on_event,
@@ -2588,6 +2600,54 @@ impl RouteTable {
                 "switch": profile.switch.wire(),
             }),
         ))
+    }
+
+    /// `GET /api/pane/access`: the pane's permission mode, the modes this
+    /// provider can actually enforce, and whether a change waits for the next
+    /// launch. A shell pane answers Supervised and nothing else.
+    fn access_mode(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        let pane = self.pane(pane_id)?;
+        Ok((200, access_shape(&pane)))
+    }
+
+    /// `POST /api/pane/access`: record the mode a launch should use. The choice
+    /// is saved and composed onto the command line the next time the pane
+    /// starts; a live agent keeps the mode it was launched with, because a
+    /// permission flag is a launch argument and not something typed at a prompt.
+    fn select_access_mode(&self, body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = body
+            .get("pane_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_error(400, "invalid_request", "pane_id is required."))?;
+        let pane = self.pane(pane_id)?;
+        let requested = body
+            .get("mode")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api_error(400, "invalid_request", "mode is required."))?;
+        let requested = AccessMode::from_wire(requested).ok_or_else(|| {
+            api_error(
+                400,
+                "unknown_access_mode",
+                "mode must be supervised, auto-accept, auto, or full-access.",
+            )
+        })?;
+        let mode = access::effective(pane.agent, requested);
+        pane.set_access_mode(mode);
+        self.save();
+        self.connections
+            .broadcast(json!({ "type": "session-changed" }));
+        let mut answer = access_shape(&pane);
+        answer["requested"] = Value::String(requested.wire().to_string());
+        answer["applied"] = Value::String(if pane.exited().is_none() {
+            "next_launch".to_string()
+        } else {
+            "now".to_string()
+        });
+        Ok((200, answer))
     }
 
     /// `POST /api/pane/message`: the composer's send. Validates the text and its chips, expands
@@ -3316,10 +3376,14 @@ impl RouteTable {
             let _ = (&request.session, request.resume_last);
             Self::test_agent_spec(request.agent)
         };
+        // The mode is a launch argument, in the provider's own dialect. It is
+        // composed here, once, so every route that starts an agent agrees and
+        // the pane keeps the exact command line a restart rebuilds.
+        let args = access::apply(request.agent, &request.args, request.access);
         #[cfg(not(test))]
         let agent_spec = LaunchSpec::for_agent(
             request.agent,
-            &request.args,
+            &args,
             request.session.as_deref(),
             request.session.is_none() && request.resume_last,
         )?;
@@ -3340,9 +3404,10 @@ impl RouteTable {
                 label: request.label,
                 cwd: request.cwd,
                 spec,
-                args: request.args,
+                args,
                 shell_path,
                 launch_command: Some(launch_command),
+                access: request.access,
                 size,
             },
             on_event,
@@ -3373,6 +3438,11 @@ impl RouteTable {
                 }
             }
         }
+        // The mode the pane already runs under is a launch argument too, and the
+        // stored args still carry the previous flag; applying it strips and
+        // re-adds, so a restarted pane never stacks two permission flags.
+        let access = old.access_mode();
+        let args = access::apply(old.agent, &args, access);
         let (workspace_id, tab_id, label, cwd, agent, shell_path, launch_command) = (
             old.workspace_id.clone(),
             old.tab_id.clone(),
@@ -3414,6 +3484,7 @@ impl RouteTable {
                     args,
                     shell_path,
                     launch_command,
+                    access,
                     size: DEFAULT_SIZE,
                 },
                 self.on_event(),
@@ -3512,6 +3583,7 @@ impl RouteTable {
                     args: pane.args.clone(),
                     shell_path,
                     launch_command,
+                    access: pane.access,
                     size: DEFAULT_SIZE,
                 },
                 on_event,
@@ -3778,6 +3850,28 @@ fn queue_shape(pane: &Pane) -> Value {
     })
 }
 
+/// What a pane's permission mode is, and which modes its provider can enforce.
+/// `modes` is the truth the picker draws: a mode absent from it would only be
+/// promised and then quietly replaced by Supervised.
+fn access_shape(pane: &Pane) -> Value {
+    json!({
+        "pane_id": pane.id,
+        "provider": pane.agent.default_command(),
+        "mode": pane.access_mode().wire(),
+        "label": pane.access_mode().label(),
+        "applies": if pane.exited().is_none() { "next_launch" } else { "now" },
+        "modes": AccessMode::ALL
+            .iter()
+            .filter(|mode| access::supports(pane.agent, **mode))
+            .map(|mode| json!({
+                "id": mode.wire(),
+                "label": mode.label(),
+                "detail": mode.detail(),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 /// One file or folder the mention walker found: how to show it and what to attach.
 struct MentionPath {
     /// The absolute path, which is what a chip carries.
@@ -3944,6 +4038,23 @@ fn agent_request(body: &Value) -> std::result::Result<AgentRequest, (u16, Value)
     Ok(AgentRequest { kind, name, args })
 }
 
+/// Reads the permission mode a caller asked for. An absent `access_mode` is
+/// Supervised, the safe answer; a word Orion does not know is refused rather
+/// than guessed, so a typo cannot quietly widen what an agent may do.
+fn access_request(body: &Value) -> std::result::Result<AccessMode, (u16, Value)> {
+    let raw = body
+        .get("access_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("supervised");
+    AccessMode::from_wire(raw).ok_or_else(|| {
+        api_error(
+            400,
+            "unknown_access_mode",
+            "access_mode must be supervised, auto-accept, auto, or full-access.",
+        )
+    })
+}
+
 fn resolve_cwd(cwd: Option<&str>) -> std::result::Result<PathBuf, (u16, Value)> {
     let home = home_dir().unwrap_or_else(|| PathBuf::from("."));
     let path = match cwd {
@@ -4031,6 +4142,8 @@ struct PaneRequest {
     args: Vec<String>,
     session: Option<String>,
     resume_last: bool,
+    /// When the agent asks before it acts. Composed onto rgs before launch.
+    access: AccessMode,
 }
 
 #[cfg(test)]
@@ -4500,6 +4613,7 @@ mod tests {
                 args: vec!["--resume".to_string(), "abc".to_string()],
                 shell_path: None,
                 launch_command: Some("fake-agent --resume abc".into()),
+                access: AccessMode::Supervised,
                 size: DEFAULT_SIZE,
             })
             .expect("the pane starts");
@@ -4534,6 +4648,191 @@ mod tests {
     }
 
     #[test]
+    fn the_access_route_names_the_modes_claude_can_enforce() {
+        let routes = test_routes();
+        let pane = routes
+            .spawn_pane(PaneConfig {
+                id: "p-access".into(),
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                agent: AgentKind::Claude,
+                label: "Claude".into(),
+                cwd: std::env::temp_dir(),
+                spec: exiting_spec(),
+                args: Vec::new(),
+                shell_path: None,
+                launch_command: None,
+                access: AccessMode::Supervised,
+                size: DEFAULT_SIZE,
+            })
+            .expect("the pane starts");
+        wait_for_exit(&pane);
+
+        let (status, body) = routes.http("GET", "/api/pane/access?pane_id=p-access", &Value::Null);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["mode"], "supervised");
+        assert_eq!(body["provider"], "claude");
+        let modes = body["modes"].as_array().expect("a list of modes");
+        let ids: Vec<&str> = modes
+            .iter()
+            .filter_map(|mode| mode["id"].as_str())
+            .collect();
+        // No `auto` flag exists in Claude Code, so the route must not offer it.
+        assert_eq!(ids, vec!["supervised", "auto-accept", "full-access"]);
+    }
+
+    #[test]
+    fn choosing_a_mode_is_saved_and_says_when_it_applies() {
+        let routes = test_routes();
+        let pane = routes
+            .spawn_pane(PaneConfig {
+                id: "p-mode".into(),
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                agent: AgentKind::Claude,
+                label: "Claude".into(),
+                cwd: std::env::temp_dir(),
+                spec: exiting_spec(),
+                args: Vec::new(),
+                shell_path: None,
+                launch_command: None,
+                access: AccessMode::Supervised,
+                size: DEFAULT_SIZE,
+            })
+            .expect("the pane starts");
+
+        // A live pane keeps the mode it started with; the choice is saved.
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/access",
+            &json!({ "pane_id": "p-mode", "mode": "auto-accept" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["requested"], "auto-accept");
+        assert_eq!(body["mode"], "auto-accept");
+        assert_eq!(body["applied"], "next_launch");
+        assert_eq!(pane.access_mode(), AccessMode::AutoAccept);
+
+        // The saved session carries it, so a restart keeps asking the same way.
+        assert_eq!(
+            routes.session.to_saved().panes[0].access,
+            AccessMode::AutoAccept
+        );
+
+        // A mode the provider cannot enforce is answered with the safe one, not
+        // with a promise the CLI will not keep.
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/access",
+            &json!({ "pane_id": "p-mode", "mode": "auto" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["requested"], "auto");
+        assert_eq!(body["mode"], "supervised");
+        assert_eq!(pane.access_mode(), AccessMode::Supervised);
+
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/access",
+            &json!({ "pane_id": "p-mode", "mode": "yolo" }),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["code"], "unknown_access_mode");
+    }
+
+    #[test]
+    fn a_new_agent_pane_composes_its_mode_onto_the_command_line() {
+        let routes = test_routes();
+        let pane = routes
+            .spawn_pane_request(PaneRequest {
+                id: "p-compose".into(),
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                agent: AgentKind::Claude,
+                label: "Claude".into(),
+                cwd: std::env::temp_dir(),
+                args: vec!["--resume".to_string(), "abc".to_string()],
+                session: None,
+                resume_last: false,
+                access: AccessMode::FullAccess,
+            })
+            .expect("the pane starts");
+        assert_eq!(
+            pane.args,
+            vec![
+                "--resume".to_string(),
+                "abc".to_string(),
+                "--permission-mode".to_string(),
+                "bypassPermissions".to_string(),
+            ]
+        );
+        assert_eq!(pane.access_mode(), AccessMode::FullAccess);
+        pane.session().kill();
+    }
+
+    #[test]
+    fn a_restart_replaces_the_mode_flag_instead_of_stacking_it() {
+        let routes = test_routes();
+        let shell = harmless_executable();
+        *routes.preferences.lock() = json!({
+            "settings": {
+                "defaultShell": "cmd",
+                "shellPath": shell.to_string_lossy().to_string()
+            }
+        });
+        let pane = routes
+            .spawn_pane(PaneConfig {
+                id: "p-restack".into(),
+                workspace_id: "w1".into(),
+                tab_id: "t1".into(),
+                agent: AgentKind::Claude,
+                label: "Claude".into(),
+                cwd: std::env::temp_dir(),
+                spec: exiting_spec(),
+                args: vec![
+                    "--resume".to_string(),
+                    "abc".to_string(),
+                    "--permission-mode".to_string(),
+                    "bypassPermissions".to_string(),
+                ],
+                shell_path: None,
+                launch_command: Some("fake-agent --resume abc".into()),
+                access: AccessMode::FullAccess,
+                size: DEFAULT_SIZE,
+            })
+            .expect("the pane starts");
+        wait_for_exit(&pane);
+
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/access",
+            &json!({ "pane_id": "p-restack", "mode": "auto-accept" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = routes.http(
+            "POST",
+            "/api/pane/restart",
+            &json!({ "pane_id": "p-restack" }),
+        );
+        assert_eq!(status, 200, "restart failed: {body}");
+
+        let restarted = routes.session.pane("p-restack").expect("still open");
+        let flags = restarted
+            .args
+            .iter()
+            .filter(|arg| arg.as_str() == "--permission-mode")
+            .count();
+        assert_eq!(flags, 1, "one flag, not two: {:?}", restarted.args);
+        assert!(
+            restarted.args.iter().any(|arg| arg == "acceptEdits"),
+            "the new mode is the one on the line: {:?}",
+            restarted.args
+        );
+        assert_eq!(restarted.access_mode(), AccessMode::AutoAccept);
+        restarted.session().kill();
+    }
+
+    #[test]
     fn restart_refuses_a_live_pane() {
         let routes = test_routes();
         let pane = routes
@@ -4551,6 +4850,7 @@ mod tests {
                 args: Vec::new(),
                 shell_path: None,
                 launch_command: None,
+                access: AccessMode::Supervised,
                 size: DEFAULT_SIZE,
             })
             .expect("the pane starts");

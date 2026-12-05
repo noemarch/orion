@@ -343,6 +343,7 @@ impl SessionState {
                 sent: pane.sent_messages(),
                 queue: pane.queued(),
                 queue_paused: pane.queue_paused(),
+                access: pane.access_mode(),
             });
         }
         for project in &session.projects {
@@ -620,6 +621,7 @@ mod tests {
                     args: Vec::new(),
                     shell_path: None,
                     launch_command: None,
+                    access: crate::access::AccessMode::Supervised,
                     size: crate::TerminalSize {
                         rows: 32,
                         cols: 120,

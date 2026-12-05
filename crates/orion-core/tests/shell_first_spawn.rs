@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use orion_core::access::AccessMode;
 use orion_core::agents::{find_in_path, LaunchSpec};
 use orion_core::engine::store::Store;
 use orion_core::engine::Engine;
@@ -80,6 +81,7 @@ fn a_wrapped_agent_pane_keeps_the_shell_root_and_the_inner_command() {
             args: Vec::new(),
             shell_path: Some(shell.to_string_lossy().to_string()),
             launch_command: Some(inner.clone()),
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 rows: 32,
                 cols: 120,
@@ -140,6 +142,7 @@ fn restart_returns_an_exited_pane_under_the_same_id() {
             args: Vec::new(),
             shell_path: None,
             launch_command: Some("fake-claude --resume abc".into()),
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 rows: 32,
                 cols: 120,
@@ -188,6 +191,7 @@ fn restart_refuses_a_pane_that_is_still_running() {
             args: Vec::new(),
             shell_path: None,
             launch_command: None,
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 rows: 32,
                 cols: 120,
@@ -241,6 +245,7 @@ fn an_inner_command_exit_returns_to_the_shell_prompt_in_the_same_pane() {
             args: Vec::new(),
             shell_path: Some(shell.to_string_lossy().to_string()),
             launch_command: Some(inner.clone()),
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 rows: 32,
                 cols: 120,

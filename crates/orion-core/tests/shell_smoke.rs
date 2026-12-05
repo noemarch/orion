@@ -74,6 +74,7 @@ fn a_shell_pane_runs_a_real_shell_and_reads_its_grid() {
             args: Vec::new(),
             shell_path: None,
             launch_command: None,
+            access: orion_core::access::AccessMode::Supervised,
             size: TerminalSize {
                 cols: 120,
                 rows: 32,
