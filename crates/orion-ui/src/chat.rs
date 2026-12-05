@@ -26,7 +26,7 @@ use crate::chat_entities::{
     ConversationResponse, QueueResponse,
 };
 use crate::chat_model::{at_bottom, format_timestamp, ChatModel};
-use crate::composer::{Composer, ComposerEvent, ModelOption};
+use crate::composer::{CommandOption, Composer, ComposerEvent, MentionOption, ModelOption};
 use crate::markdown::{
     block_style, list_item_parts, opens_in_browser, parse_markdown, spans, BlockKind, MarkdownLine,
     TextSpan,
@@ -292,6 +292,8 @@ struct RefreshFetch {
     model_body: Value,
     queue_status: u16,
     queue_body: Value,
+    commands_body: Value,
+    mentions_body: Value,
 }
 
 /// The pane's own snapshot fields the chat draws from: the agent's name for
@@ -361,6 +363,67 @@ fn parse_model_answer(body: &Value) -> (Vec<ModelOption>, Option<String>, String
         .unwrap_or("none")
         .to_string();
     (options, current, switch)
+}
+
+/// The `@` sources from one `GET /api/workspace/mentions` answer.
+fn parse_mentions(body: &Value) -> Vec<MentionOption> {
+    body.get("mentions")
+        .and_then(Value::as_array)
+        .map(|mentions| {
+            mentions
+                .iter()
+                .filter_map(|mention| {
+                    let kind = mention.get("kind").and_then(Value::as_str)?;
+                    let label = mention.get("label").and_then(Value::as_str)?;
+                    Some(MentionOption {
+                        kind: kind.to_string(),
+                        label: label.to_string(),
+                        path: mention
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        id: mention
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        detail: mention
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+/// The provider's slash commands from one `GET /api/pane/commands` answer.
+fn parse_commands(body: &Value) -> Vec<CommandOption> {
+    body.get("commands")
+        .and_then(Value::as_array)
+        .map(|commands| {
+            commands
+                .iter()
+                .filter_map(|command| {
+                    let name = command.get("name").and_then(Value::as_str)?;
+                    Some(CommandOption {
+                        name: name.to_string(),
+                        description: command
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        action: command
+                            .get("action")
+                            .and_then(Value::as_str)
+                            .unwrap_or("insert")
+                            .to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 impl ChatView {
@@ -575,6 +638,13 @@ impl ChatView {
                     // shows what waits behind the turn and whether it holds.
                     let queue_path = format!("/api/pane/queue?pane_id={pane_id}");
                     let (queue_status, queue_body) = engine.http("GET", &queue_path, &Value::Null);
+                    // The two pickers' sources share the poll: the provider's
+                    // slash commands, and the files, folders, threads, projects
+                    // and models the reader can reference.
+                    let commands_path = format!("/api/pane/commands?pane_id={pane_id}");
+                    let (_, commands_body) = engine.http("GET", &commands_path, &Value::Null);
+                    let mentions_path = format!("/api/workspace/mentions?pane_id={pane_id}");
+                    let (_, mentions_body) = engine.http("GET", &mentions_path, &Value::Null);
                     RefreshFetch {
                         agent_name,
                         started_at,
@@ -585,6 +655,8 @@ impl ChatView {
                         model_body,
                         queue_status,
                         queue_body,
+                        commands_body,
+                        mentions_body,
                     }
                 })
                 .await;
@@ -636,6 +708,12 @@ impl ChatView {
             };
             cx.notify();
         }
+        let commands = parse_commands(&fetched.commands_body);
+        let mentions = parse_mentions(&fetched.mentions_body);
+        self.composer.update(cx, |composer, _cx| {
+            composer.set_command_options(commands);
+            composer.set_mention_options(mentions);
+        });
         if fetched.status != 200 {
             // Forget the last good answer: the next good answer must show again
             // even when it is the same body as before.
@@ -3901,4 +3979,31 @@ let x = 1;
             assert_eq!(options, 0, "a stale answer never reaches the picker");
         }
     );
+
+    #[::core::prelude::v1::test]
+    fn the_mention_and_command_routes_become_picker_options() {
+        let mentions = json!({
+            "mentions": [
+                {"kind": "file", "label": "main.rs", "path": "src/main.rs", "detail": "src"},
+                {"kind": "thread", "label": "fix login", "id": "th-1", "detail": "orion"}
+            ]
+        });
+        let parsed = parse_mentions(&mentions);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].kind, "file");
+        assert_eq!(parsed[0].path.as_deref(), Some("src/main.rs"));
+        assert_eq!(parsed[1].id.as_deref(), Some("th-1"));
+        assert!(parse_mentions(&json!({})).is_empty());
+
+        let commands = json!({
+            "commands": [
+                {"name": "clear", "description": "Start a new session", "action": "insert"},
+                {"name": "model", "description": "Pick a model", "action": "pick_model"}
+            ]
+        });
+        let parsed = parse_commands(&commands);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].action, "pick_model");
+        assert!(parse_commands(&json!({})).is_empty());
+    }
 }

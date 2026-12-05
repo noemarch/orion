@@ -82,6 +82,33 @@ pub struct ModelOption {
     pub default: bool,
 }
 
+/// One `@` source the pane can reference: a file, folder, thread, project or
+/// model. The label is inserted; a path becomes a chip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionOption {
+    /// `file`, `folder`, `thread`, `project` or `model`.
+    pub kind: String,
+    /// The name the reader sees and the draft carries.
+    pub label: String,
+    /// The local path, for file and folder mentions.
+    pub path: Option<String>,
+    /// The durable id, for thread, project and model mentions.
+    pub id: Option<String>,
+    /// A secondary line (the directory, the project's label).
+    pub detail: String,
+}
+
+/// One slash command the pane's provider offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOption {
+    /// The name without the slash.
+    pub name: String,
+    /// What it does, in the provider's words.
+    pub description: String,
+    /// `insert` writes text; `pick_model` opens the model picker.
+    pub action: String,
+}
+
 /// The composer's state: the draft, the send on its way, the failure that
 /// keeps the words for a retry, and the local-only affordance state.
 #[derive(Debug, Clone)]
@@ -111,6 +138,10 @@ pub struct ComposerModel {
     /// What Enter does while the agent is working: queue behind the turn, or
     /// steer into it.
     delivery: Delivery,
+    /// The `@` sources the pane can reference, empty when none were read.
+    mention_options: Vec<MentionOption>,
+    /// The `/` commands the pane's provider names, empty when none.
+    command_options: Vec<CommandOption>,
 }
 
 impl Default for ComposerModel {
@@ -134,6 +165,8 @@ impl ComposerModel {
             model_switch: "none".to_string(),
             attachments: Vec::new(),
             delivery: Delivery::Queue,
+            mention_options: Vec::new(),
+            command_options: Vec::new(),
         }
     }
 
@@ -203,6 +236,26 @@ impl ComposerModel {
             Delivery::Queue => Delivery::Steer,
             Delivery::Steer => Delivery::Queue,
         };
+    }
+
+    /// The `@` sources the picker lists.
+    pub fn mention_options(&self) -> &[MentionOption] {
+        &self.mention_options
+    }
+
+    /// Replace the `@` sources. Local UI state only.
+    pub fn set_mention_options(&mut self, options: Vec<MentionOption>) {
+        self.mention_options = options;
+    }
+
+    /// The `/` commands the picker lists.
+    pub fn command_options(&self) -> &[CommandOption] {
+        &self.command_options
+    }
+
+    /// Replace the `/` commands. Local UI state only.
+    pub fn set_command_options(&mut self, options: Vec<CommandOption>) {
+        self.command_options = options;
     }
 
     /// The draft is the textarea's text: keep the model's copy in step with
@@ -669,6 +722,16 @@ impl Composer {
         self.model.set_model_switch(switch);
     }
 
+    /// Replace the `@` sources the picker lists.
+    pub fn set_mention_options(&mut self, options: Vec<MentionOption>) {
+        self.model.set_mention_options(options);
+    }
+
+    /// Replace the `/` commands the picker lists.
+    pub fn set_command_options(&mut self, options: Vec<CommandOption>) {
+        self.model.set_command_options(options);
+    }
+
     /// The handle the box takes the focus with.
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
@@ -924,6 +987,130 @@ impl Composer {
             .into_any_element()
     }
 
+    /// The `@` affordance: a plain token when no sources were read, otherwise
+    /// the engine's list. A path inserts its label and becomes a chip; a
+    /// thread, project or model is a reference chip and adds no text.
+    fn mention_menu(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let button = Button::new("composer-affordance-mention-button")
+            .label("@")
+            .text()
+            .h(px(TOUCH_TARGET_PX))
+            .min_h(px(TOUCH_TARGET_PX))
+            .min_w(px(TOUCH_TARGET_PX))
+            .accessibility_label("Insert mention")
+            .tooltip("Reference a file, folder, thread, project or model")
+            .disabled(self.blocked);
+        let options = self.model.mention_options().to_vec();
+        if options.is_empty() {
+            return button
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.blocked {
+                        return;
+                    }
+                    this.model.insert_mention("@file");
+                    cx.notify();
+                }))
+                .into_any_element();
+        }
+        let view = cx.entity();
+        button
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for option in &options {
+                    let option = option.clone();
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("@{}", option.label)).on_click(
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.choose_mention(option.clone());
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// The `/` affordance: the provider's commands, or a plain token when the
+    /// provider names none. `pick_model` opens the model picker's list by
+    /// writing `/model`; the reader picks from the model button.
+    fn command_menu(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let button = Button::new("composer-affordance-command-button")
+            .label("/")
+            .text()
+            .h(px(TOUCH_TARGET_PX))
+            .min_h(px(TOUCH_TARGET_PX))
+            .min_w(px(TOUCH_TARGET_PX))
+            .accessibility_label("Insert slash command")
+            .tooltip("Insert slash command")
+            .disabled(self.blocked);
+        let options = self.model.command_options().to_vec();
+        if options.is_empty() {
+            return button
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.blocked {
+                        return;
+                    }
+                    this.model.insert_slash_command("/review");
+                    cx.notify();
+                }))
+                .into_any_element();
+        }
+        let view = cx.entity();
+        button
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for option in &options {
+                    let option = option.clone();
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("/{}", option.name)).on_click(
+                        move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.model
+                                    .insert_slash_command(&format!("/{} ", option.name));
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
+    /// A chosen `@` source: a path becomes a chip, and a reference chip is
+    /// kept without adding text to the prompt.
+    fn choose_mention(&mut self, option: MentionOption) {
+        use orion_core::engine::composer::AttachmentKind;
+        let kind = match option.kind.as_str() {
+            "file" => Some(AttachmentKind::File),
+            "folder" => Some(AttachmentKind::Folder),
+            "thread" => Some(AttachmentKind::Thread),
+            "project" => Some(AttachmentKind::Project),
+            "model" => Some(AttachmentKind::Model),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            self.model.add_attachment(Attachment {
+                kind,
+                path: option.path.clone(),
+                id: option.id.clone(),
+                label: option.label.clone(),
+            });
+        }
+        if let Some(path) = &option.path {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.clone());
+            self.model.type_text(&format!("@{name} "));
+        } else {
+            self.model.type_text(&format!("@{} ", option.label));
+        }
+    }
+
     /// The local-only affordance row: mention, command, access mode and model.
     /// The buttons insert tokens into the draft; the labels only read local
     /// state. Nothing here fetches data, stores a secret, or sends a message.
@@ -946,24 +1133,7 @@ impl Composer {
             .justify_center()
             .h(px(TOUCH_TARGET_PX))
             .min_w(px(TOUCH_TARGET_PX))
-            .child(
-                Button::new("composer-affordance-mention-button")
-                    .label("@")
-                    .text()
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
-                    .min_w(px(TOUCH_TARGET_PX))
-                    .accessibility_label("Insert mention")
-                    .tooltip("Insert mention")
-                    .disabled(self.blocked)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.blocked {
-                            return;
-                        }
-                        this.model.insert_mention("@file");
-                        cx.notify();
-                    })),
-            );
+            .child(self.mention_menu(cx));
 
         let command = div()
             .id("composer-affordance-command")
@@ -975,24 +1145,7 @@ impl Composer {
             .justify_center()
             .h(px(TOUCH_TARGET_PX))
             .min_w(px(TOUCH_TARGET_PX))
-            .child(
-                Button::new("composer-affordance-command-button")
-                    .label("/")
-                    .text()
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
-                    .min_w(px(TOUCH_TARGET_PX))
-                    .accessibility_label("Insert slash command")
-                    .tooltip("Insert slash command")
-                    .disabled(self.blocked)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.blocked {
-                            return;
-                        }
-                        this.model.insert_slash_command("/review");
-                        cx.notify();
-                    })),
-            );
+            .child(self.command_menu(cx));
 
         let attach = div()
             .id("composer-affordance-attach")
