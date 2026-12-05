@@ -20,6 +20,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use tracing::warn;
 
+use crate::access::AccessMode;
 use crate::agents::LaunchSpec;
 use crate::engine::composer::{self, Delivery, QueuedMessage, SentMessage};
 use crate::error::{OrionError, Result};
@@ -82,6 +83,9 @@ pub struct PaneConfig {
     pub shell_path: Option<String>,
     /// The composed inner agent command when the pane runs an agent inside a shell.
     pub launch_command: Option<String>,
+    /// When the agent asks before it acts. The caller composes it onto `args`;
+    /// the pane keeps it so a restart and a snapshot can say what it runs.
+    pub access: AccessMode,
     pub size: TerminalSize,
 }
 
@@ -111,6 +115,8 @@ struct PaneState {
     queue: Vec<QueuedMessage>,
     /// Whether the queue holds until the user resumes it (stop, exit, restart).
     queue_paused: bool,
+    /// The mode this process was launched under; what a restart reuses.
+    access: AccessMode,
 }
 
 /// The model a pane shows: the user's choice when there is one, otherwise what
@@ -161,6 +167,7 @@ impl Pane {
             sent: Vec::new(),
             queue: Vec::new(),
             queue_paused: false,
+            access: config.access,
         }));
 
         // Prompt detection scans the whole visible screen, so it must not run per PTY chunk under
@@ -724,6 +731,8 @@ impl Pane {
             "agent_kind": self.agent.wire_kind(),
             "shell_path": self.shell_path,
             "model": model_label(&state),
+            "access_mode": state.access.wire(),
+            "access_supported": crate::access::supports(self.agent, state.access),
         })
     }
 
@@ -752,6 +761,8 @@ impl Pane {
             "agent_kind": self.agent.wire_kind(),
             "shell_path": self.shell_path,
             "model": model_label(&state),
+            "access_mode": state.access.wire(),
+            "access_supported": crate::access::supports(self.agent, state.access),
         })
     }
 
@@ -767,6 +778,18 @@ impl Pane {
     /// The model the user chose, if any.
     pub fn selected_model(&self) -> Option<String> {
         self.state.lock().selected_model.clone()
+    }
+
+    /// The access mode this pane runs under.
+    pub fn access_mode(&self) -> AccessMode {
+        self.state.lock().access
+    }
+
+    /// Records the mode a launch should use. A live pane keeps running under the
+    /// mode it started with; the next launch reads this one. Returns the previous
+    /// mode.
+    pub fn set_access_mode(&self, mode: AccessMode) -> AccessMode {
+        std::mem::replace(&mut self.state.lock().access, mode)
     }
 
     /// Whether this pane runs a user-invoked shell rather than an AI agent CLI.
@@ -1064,6 +1087,7 @@ mod tests {
             sent: Vec::new(),
             queue: Vec::new(),
             queue_paused: false,
+            access: AccessMode::Supervised,
         }
     }
 
@@ -1086,6 +1110,7 @@ mod tests {
                 args: Vec::new(),
                 shell_path: None,
                 launch_command: None,
+                access: AccessMode::Supervised,
                 size: TerminalSize {
                     rows: 24,
                     cols: 80,
@@ -1133,6 +1158,7 @@ mod tests {
                 args: Vec::new(),
                 shell_path: None,
                 launch_command: None,
+                access: AccessMode::Supervised,
                 size: TerminalSize {
                     rows: 24,
                     cols: 80,
@@ -1183,6 +1209,7 @@ mod tests {
                 args: Vec::new(),
                 shell_path: None,
                 launch_command: None,
+                access: AccessMode::Supervised,
                 size: TerminalSize {
                     rows: 24,
                     cols: 80,
@@ -1276,6 +1303,7 @@ mod tests {
                 args: Vec::new(),
                 shell_path: None,
                 launch_command: None,
+                access: AccessMode::Supervised,
                 size: TerminalSize {
                     rows: 24,
                     cols: 80,

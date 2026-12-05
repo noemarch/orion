@@ -19,6 +19,7 @@ fn real_agent_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+use orion_core::access::AccessMode;
 use orion_core::agents::{find_in_path, LaunchSpec};
 use orion_core::engine::pane::{Pane, PaneConfig, PaneEvent};
 use orion_core::engine::store::Store;
@@ -67,6 +68,32 @@ fn wait_for_screen(pane: &Pane, seconds: u64) -> String {
 }
 
 #[test]
+fn the_launch_command_names_the_chosen_permission_mode() {
+    if find_in_path("claude").is_none() {
+        eprintln!("skipped: claude is not on PATH");
+        return;
+    }
+    // The engine composes the mode onto the stored args and then builds the
+    // launch spec, so this is the exact argv a Claude pane starts with: resume
+    // first, then the mode in Claude Code's own spelling.
+    let args = orion_core::access::apply(AgentKind::Claude, &[], AccessMode::FullAccess);
+    let spec = LaunchSpec::for_agent(AgentKind::Claude, &args, Some("abc"), false)
+        .expect("the claude CLI resolves");
+    assert!(
+        spec.args.windows(2).any(|pair| pair == ["--resume", "abc"]),
+        "a resumed launch keeps its session id: {:?}",
+        spec.args
+    );
+    assert!(
+        spec.args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "bypassPermissions"]),
+        "Full access must reach the CLI as bypassPermissions: {:?}",
+        spec.args
+    );
+}
+
+#[test]
 fn claude_draws_a_grid_and_its_tree_dies_with_the_pane() {
     let Some(spec) = claude_spec() else {
         eprintln!("skipped: claude is not on PATH");
@@ -87,6 +114,7 @@ fn claude_draws_a_grid_and_its_tree_dies_with_the_pane() {
             args: Vec::new(),
             shell_path: None,
             launch_command: None,
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 cols: 120,
                 rows: 32,
@@ -224,6 +252,7 @@ fn opencode_draws_a_grid_and_its_tree_dies_with_the_pane() {
             args: Vec::new(),
             shell_path: None,
             launch_command: None,
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 cols: 120,
                 rows: 32,
@@ -288,6 +317,7 @@ fn omp_draws_a_grid_and_its_tree_dies_with_the_pane() {
             args: Vec::new(),
             shell_path: None,
             launch_command: None,
+            access: AccessMode::Supervised,
             size: TerminalSize {
                 cols: 120,
                 rows: 32,

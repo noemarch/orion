@@ -112,6 +112,7 @@ fn measure(
             args: Vec::new(),
             shell_path: None,
             launch_command: None,
+            access: orion_core::access::AccessMode::Supervised,
             size: TerminalSize {
                 rows: 32,
                 cols: 120,

@@ -26,7 +26,9 @@ use crate::chat_entities::{
     ConversationResponse, QueueResponse,
 };
 use crate::chat_model::{at_bottom, format_timestamp, ChatModel};
-use crate::composer::{CommandOption, Composer, ComposerEvent, MentionOption, ModelOption};
+use crate::composer::{
+    AccessOption, CommandOption, Composer, ComposerEvent, MentionOption, ModelOption,
+};
 use crate::markdown::{
     block_style, list_item_parts, opens_in_browser, parse_markdown, spans, BlockKind, MarkdownLine,
     TextSpan,
@@ -244,6 +246,8 @@ pub struct ChatView {
     /// The same guard for the provider's model list, which is fetched
     /// alongside the transcript.
     model_refresh_generation: u64,
+    /// The same guard again for the permission mode, which shares the poll.
+    access_refresh_generation: u64,
 }
 
 /// The message a failed read shows: one sentence, and the Retry beside it
@@ -290,6 +294,8 @@ struct RefreshFetch {
     body: Value,
     model_status: u16,
     model_body: Value,
+    access_status: u16,
+    access_body: Value,
     queue_status: u16,
     queue_body: Value,
     commands_body: Value,
@@ -365,6 +371,50 @@ fn parse_model_answer(body: &Value) -> (Vec<ModelOption>, Option<String>, String
     (options, current, switch)
 }
 
+/// The modes the pane's provider can enforce, the mode it runs under, and when
+/// a change applies, from one `GET /api/pane/access` answer. A provider with no
+/// verified flag answers with one mode and `applies: "now"`.
+fn parse_access_answer(body: &Value) -> (Vec<AccessOption>, String, String, String) {
+    let options = body
+        .get("modes")
+        .and_then(Value::as_array)
+        .map(|modes| {
+            modes
+                .iter()
+                .filter_map(|mode| {
+                    let id = mode.get("id").and_then(Value::as_str)?;
+                    let label = mode.get("label").and_then(Value::as_str).unwrap_or(id);
+                    Some(AccessOption {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        detail: mode
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mode = body
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let label = body
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let applies = body
+        .get("applies")
+        .and_then(Value::as_str)
+        .unwrap_or("now")
+        .to_string();
+    (options, mode, label, applies)
+}
+
 /// The `@` sources from one `GET /api/workspace/mentions` answer.
 fn parse_mentions(body: &Value) -> Vec<MentionOption> {
     body.get("mentions")
@@ -430,9 +480,9 @@ impl ChatView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let scroll_handle = ScrollHandle::new();
         let composer = cx.new(Composer::new);
-        let _model_subscription = cx.subscribe(&composer, |this, _, event, cx| {
-            let ComposerEvent::ModelSelected(model) = event;
-            this.select_model(model.clone(), cx);
+        let _model_subscription = cx.subscribe(&composer, |this, _, event, cx| match event {
+            ComposerEvent::ModelSelected(model) => this.select_model(model.clone(), cx),
+            ComposerEvent::AccessSelected(mode) => this.select_access_mode(mode.clone(), cx),
         });
         let view = Self {
             engine: None,
@@ -462,6 +512,7 @@ impl ChatView {
             markdown_cache: RefCell::new(MarkdownCache::default()),
             refresh_generation: 0,
             model_refresh_generation: 0,
+            access_refresh_generation: 0,
         };
         view.start_poll(cx);
         view
@@ -610,8 +661,10 @@ impl ChatView {
         self.reads += 1;
         self.refresh_generation += 1;
         self.model_refresh_generation += 1;
+        self.access_refresh_generation += 1;
         let generation = self.refresh_generation;
         let model_generation = self.model_refresh_generation;
+        let access_generation = self.access_refresh_generation;
         cx.spawn(async move |view, cx| {
             let fetched = cx
                 .background_executor()
@@ -634,6 +687,11 @@ impl ChatView {
                     // more question on the same round-trip.
                     let model_path = format!("/api/pane/model?pane_id={pane_id}");
                     let (model_status, model_body) = engine.http("GET", &model_path, &Value::Null);
+                    // When the pane asks before it acts, and which answers its
+                    // provider can actually keep, on the same round-trip.
+                    let access_path = format!("/api/pane/access?pane_id={pane_id}");
+                    let (access_status, access_body) =
+                        engine.http("GET", &access_path, &Value::Null);
                     // The follow-up queue is part of the same poll: the box
                     // shows what waits behind the turn and whether it holds.
                     let queue_path = format!("/api/pane/queue?pane_id={pane_id}");
@@ -653,6 +711,8 @@ impl ChatView {
                         body,
                         model_status,
                         model_body,
+                        access_status,
+                        access_body,
                         queue_status,
                         queue_body,
                         commands_body,
@@ -661,7 +721,7 @@ impl ChatView {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                view.apply_refresh(fetched, generation, model_generation, cx)
+                view.apply_refresh(fetched, generation, model_generation, access_generation, cx)
             });
         })
         .detach();
@@ -674,6 +734,7 @@ impl ChatView {
         fetched: RefreshFetch,
         generation: u64,
         model_generation: u64,
+        access_generation: u64,
         cx: &mut Context<Self>,
     ) {
         if generation != self.refresh_generation {
@@ -685,6 +746,12 @@ impl ChatView {
             fetched.model_status,
             fetched.model_body,
             model_generation,
+            cx,
+        );
+        self.apply_access_options(
+            fetched.access_status,
+            fetched.access_body,
+            access_generation,
             cx,
         );
         if self.agent_name.is_none() {
@@ -786,6 +853,65 @@ impl ChatView {
                     // say so where a developer will see it, and leave the
                     // picker alone.
                     eprintln!("orion: model switch refused with status {status}");
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Apply one `GET /api/pane/access` answer on the frame thread. A stale
+    /// answer is dropped and a failed one leaves the picker as it was: the
+    /// transcript is not worth a failure message over a permission list.
+    fn apply_access_options(
+        &mut self,
+        status: u16,
+        body: Value,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.access_refresh_generation {
+            return;
+        }
+        if status != 200 {
+            return;
+        }
+        let (options, mode, label, applies) = parse_access_answer(&body);
+        self.composer.update(cx, |composer, cx| {
+            composer.set_access_options(options);
+            composer.set_access_mode(mode);
+            // The label is the engine's own name for the mode; the picker
+            // falls back to it when the list has not arrived.
+            composer.set_access_mode_label(label);
+            composer.set_access_applies(applies);
+            cx.notify();
+        });
+    }
+
+    /// The reader picked a mode: ask the pane to record it, and move the picker
+    /// only once the pane accepted. A mode the provider cannot enforce comes
+    /// back as the safe one, so the picker shows what will actually run.
+    fn select_access_mode(&mut self, mode: String, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let pane_id = self.pane_id.clone();
+        cx.spawn(async move |view, cx| {
+            let body = json!({ "pane_id": pane_id, "mode": mode.clone() });
+            let (status, answer) = cx
+                .background_executor()
+                .spawn(async move { engine.http("POST", "/api/pane/access", &body) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                if status == 200 {
+                    let (_, mode, label, applies) = parse_access_answer(&answer);
+                    view.composer.update(cx, |composer, cx| {
+                        composer.set_access_mode(mode);
+                        composer.set_access_mode_label(label);
+                        composer.set_access_applies(applies);
+                        cx.notify();
+                    });
+                } else {
+                    eprintln!("orion: permission mode refused with status {status}");
                 }
             });
         })
@@ -4005,5 +4131,34 @@ let x = 1;
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].action, "pick_model");
         assert!(parse_commands(&json!({})).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_access_route_becomes_a_picker_and_a_place_to_land() {
+        let answer = json!({
+            "mode": "auto-accept",
+            "label": "Auto-accept edits",
+            "applies": "next_launch",
+            "modes": [
+                {"id": "supervised", "label": "Supervised", "detail": "Asks first."},
+                {"id": "auto-accept", "label": "Auto-accept edits", "detail": "Edits only."}
+            ]
+        });
+        let (options, mode, label, applies) = parse_access_answer(&answer);
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[1].id, "auto-accept");
+        assert_eq!(options[1].detail, "Edits only.");
+        assert_eq!(mode, "auto-accept");
+        assert_eq!(label, "Auto-accept edits");
+        assert_eq!(applies, "next_launch");
+
+        // A pane with no answer yet offers nothing and promises nothing.
+        let (options, mode, applies) = {
+            let (options, mode, _, applies) = parse_access_answer(&Value::Null);
+            (options, mode, applies)
+        };
+        assert!(options.is_empty());
+        assert_eq!(mode, "");
+        assert_eq!(applies, "now");
     }
 }

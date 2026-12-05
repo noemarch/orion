@@ -109,6 +109,18 @@ pub struct CommandOption {
     pub action: String,
 }
 
+/// One permission mode the pane's provider can be told to run in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessOption {
+    /// The wire word the pane is asked to run under: `supervised`,
+    /// `auto-accept`, `auto` or `full-access`.
+    pub id: String,
+    /// The name the reader sees.
+    pub label: String,
+    /// One plain sentence about what the mode does, in the provider's terms.
+    pub detail: String,
+}
+
 /// The composer's state: the draft, the send on its way, the failure that
 /// keeps the words for a retry, and the local-only affordance state.
 #[derive(Debug, Clone)]
@@ -126,6 +138,13 @@ pub struct ComposerModel {
     slash_command: Option<String>,
     /// Plain-language label for the current access mode. Local UI state only.
     access_mode_label: String,
+    /// The permission mode the pane runs under, as a wire word.
+    access_mode: String,
+    /// The modes the pane's provider can enforce, in the picker's order.
+    access_options: Vec<AccessOption>,
+    /// When a choice applies: `next_launch` while the agent is live, `now`
+    /// when it has exited.
+    access_applies: String,
     /// Plain-language label for the selected model. Local UI state only.
     model_label: String,
     /// The models the pane's provider names, empty when it names none.
@@ -160,6 +179,9 @@ impl ComposerModel {
             mention: None,
             slash_command: None,
             access_mode_label: String::new(),
+            access_mode: String::new(),
+            access_options: Vec::new(),
+            access_applies: String::new(),
             model_label: String::new(),
             model_options: Vec::new(),
             model_switch: "none".to_string(),
@@ -331,6 +353,54 @@ impl ComposerModel {
     /// Set the access-mode label. Local UI state only: the draft is untouched.
     pub fn set_access_mode_label(&mut self, label: String) {
         self.access_mode_label = label;
+    }
+
+    /// The permission mode the pane runs under, as a wire word.
+    pub fn access_mode(&self) -> &str {
+        &self.access_mode
+    }
+
+    /// Set the permission mode. Local UI state only.
+    pub fn set_access_mode(&mut self, mode: String) {
+        self.access_mode = mode;
+    }
+
+    /// The modes the pane's provider can enforce, in the picker's order.
+    pub fn access_options(&self) -> &[AccessOption] {
+        &self.access_options
+    }
+
+    /// Set the modes the access picker lists. Local UI state only.
+    pub fn set_access_options(&mut self, options: Vec<AccessOption>) {
+        self.access_options = options;
+    }
+
+    /// When a choice applies: `next_launch` while the agent is live, `now`
+    /// when it has exited.
+    pub fn access_applies(&self) -> &str {
+        &self.access_applies
+    }
+
+    /// Set when a choice applies. Local UI state only.
+    pub fn set_access_applies(&mut self, applies: String) {
+        self.access_applies = applies;
+    }
+
+    /// The text the access affordance shows: the selected mode's label, the
+    /// provider's current mode verbatim when the provider does not name it, or
+    /// the fact that the mode is unavailable.
+    pub fn access_button_label(&self) -> String {
+        if let Some(option) = self
+            .access_options
+            .iter()
+            .find(|option| option.id == self.access_mode)
+        {
+            return option.label.clone();
+        }
+        if !self.access_mode_label.is_empty() {
+            return self.access_mode_label.clone();
+        }
+        "Access mode unavailable".to_string()
     }
 
     /// The model-selector label, readable without touching the draft.
@@ -599,12 +669,14 @@ pub struct Composer {
     running: bool,
 }
 
-/// What the composer asks its owner to do: the pane's model picker can only
-/// name a choice, because the chat owns the runtime and the pane id.
+/// What the composer asks its owner to do: the pane's pickers can only name a
+/// choice, because the chat owns the runtime and the pane id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerEvent {
     /// The reader picked this model id in the picker.
     ModelSelected(String),
+    /// The reader picked this permission mode in the picker.
+    AccessSelected(String),
 }
 
 impl gpui_kit::EventEmitter<ComposerEvent> for Composer {}
@@ -730,6 +802,27 @@ impl Composer {
     /// Replace the `/` commands the picker lists.
     pub fn set_command_options(&mut self, options: Vec<CommandOption>) {
         self.model.set_command_options(options);
+    }
+
+    /// Set the permission mode the picker points at, by wire word.
+    pub fn set_access_mode(&mut self, mode: String) {
+        self.model.set_access_mode(mode);
+    }
+
+    /// Replace the modes the access picker lists.
+    pub fn set_access_options(&mut self, options: Vec<AccessOption>) {
+        self.model.set_access_options(options);
+    }
+
+    /// Set when an access choice applies. Local UI state only.
+    pub fn set_access_applies(&mut self, applies: String) {
+        self.model.set_access_applies(applies);
+    }
+
+    /// Set the mode's plain-language name, which the picker shows when the
+    /// provider's list has not arrived yet.
+    pub fn set_access_mode_label(&mut self, label: String) {
+        self.model.set_access_mode_label(label);
     }
 
     /// The handle the box takes the focus with.
@@ -987,6 +1080,71 @@ impl Composer {
             .into_any_element()
     }
 
+    /// The access affordance: a picker over the modes the pane's provider can
+    /// enforce, and a plain label when it names none. Picking a mode asks the
+    /// owner to record it; the label moves only once the pane accepts it. A
+    /// live agent keeps the mode it was launched with, so a choice made while
+    /// it runs lands on the next launch and the control says so.
+    fn access_picker(&self, cx: &mut Context<Self>, text: String) -> gpui_kit::AnyElement {
+        let options = self.model.access_options().to_vec();
+        let current = self.model.access_mode().to_string();
+        let suffix = if self.model.access_applies() == "next_launch" {
+            " (on restart)"
+        } else {
+            ""
+        };
+        let button_text = format!("{text}{suffix}");
+        let picker = Button::new("composer-affordance-access-button")
+            .label(button_text.clone())
+            .ghost()
+            .xsmall()
+            .h(px(TOUCH_TARGET_PX))
+            .min_h(px(TOUCH_TARGET_PX))
+            .accessibility_label(format!("Permissions: {button_text}"))
+            .tooltip("Choose when the agent asks before it acts")
+            .disabled(options.is_empty());
+        if options.is_empty() {
+            // A provider with no verified flag offers nothing to pick.
+            return picker.into_any_element();
+        }
+        let view = cx.entity();
+        picker
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.min_w(px(300.0));
+                for option in &options {
+                    let id = option.id.clone();
+                    let label = option.label.clone();
+                    let detail = option.detail.clone();
+                    let checked = option.id == current;
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            let theme = Theme::current();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(div().child(label.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.font_ui_secondary()))
+                                        .text_color(theme.token_text_muted())
+                                        .child(detail.clone()),
+                                )
+                        })
+                        .checked(checked)
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |_this, cx| {
+                                cx.emit(ComposerEvent::AccessSelected(id.clone()));
+                            });
+                        }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+
     /// The `@` affordance: a plain token when no sources were read, otherwise
     /// the engine's list. A path inserts its label and becomes a chip; a
     /// thread, project or model is a reference chip and adds no text.
@@ -1116,11 +1274,7 @@ impl Composer {
     /// state. Nothing here fetches data, stores a secret, or sends a message.
     fn render_affordances(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let theme = Theme::current();
-        let access = if self.model.access_mode_label().is_empty() {
-            "Access mode unavailable".to_string()
-        } else {
-            self.model.access_mode_label().to_string()
-        };
+        let access_text = self.model.access_button_label();
         let model_text = self.model.model_button_label();
 
         let mention = div()
@@ -1216,7 +1370,6 @@ impl Composer {
             .debug_selector(|| "composer-affordance-access".to_string())
             .test_support()
             .track_focus(&self.access_mode_focus)
-            .aria_label(format!("Access mode: {access}"))
             .flex()
             .items_center()
             .h(px(TOUCH_TARGET_PX))
@@ -1225,7 +1378,7 @@ impl Composer {
             .bg(theme.panel_bg())
             .text_size(px(theme.font_ui_secondary()))
             .text_color(theme.token_text_muted())
-            .child(access);
+            .child(self.access_picker(cx, access_text));
 
         let model = div()
             .id("composer-affordance-model")
@@ -1978,6 +2131,59 @@ mod tests {
                 disabled,
                 Some(true),
                 "a provider with no known models offers nothing to pick"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_access_picker_names_the_mode_and_where_it_lands(cx: &mut gpui_kit::TestAppContext) {
+            let (root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            cx.update(|_, app| {
+                root.update(app, |view, _| {
+                    view.model.set_access_options(vec![
+                        AccessOption {
+                            id: "supervised".to_string(),
+                            label: "Supervised".to_string(),
+                            detail: "Asks before commands and file edits.".to_string(),
+                        },
+                        AccessOption {
+                            id: "full-access".to_string(),
+                            label: "Full access".to_string(),
+                            detail: "Runs commands and edits without approval prompts.".to_string(),
+                        },
+                    ]);
+                    view.model.set_access_mode("full-access".to_string());
+                    view.model.set_access_applies("next_launch".to_string());
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label("Permissions: Full access (on restart)")
+                    .is_some()),
+                "a live pane says the choice lands on the next launch"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_access_picker_is_disabled_without_a_verified_flag(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (_root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            let disabled = cx.update(|window, _| {
+                window
+                    .try_find("composer-affordance-access-button")
+                    .unwrap_or_else(|| panic!("the access affordance is rendered"))
+                    .disabled()
+            });
+            assert_eq!(
+                disabled,
+                Some(true),
+                "a provider with no verified permission flag offers nothing to pick"
             );
         }
     );
