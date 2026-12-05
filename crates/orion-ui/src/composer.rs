@@ -19,6 +19,9 @@ use gpui_kit::*;
 use gpui_kit::{
     div, px, App, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render, Window,
 };
+use orion_core::engine::composer::{Attachment, Delivery};
+use orion_core::runtime::Runtime;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 // Spacing tokens (DESIGN.md §4), as in chat.rs and sidebar.rs.
@@ -102,6 +105,12 @@ pub struct ComposerModel {
     model_options: Vec<ModelOption>,
     /// How a choice reaches the pane: `in_place`, `relaunch` or `none`.
     model_switch: String,
+    /// The chips the reader attached: local paths and references, never file
+    /// bytes. A chip is sent with the next message, not on its own.
+    attachments: Vec<Attachment>,
+    /// What Enter does while the agent is working: queue behind the turn, or
+    /// steer into it.
+    delivery: Delivery,
 }
 
 impl Default for ComposerModel {
@@ -123,6 +132,8 @@ impl ComposerModel {
             model_label: String::new(),
             model_options: Vec::new(),
             model_switch: "none".to_string(),
+            attachments: Vec::new(),
+            delivery: Delivery::Queue,
         }
     }
 
@@ -141,9 +152,69 @@ impl ComposerModel {
         self.sending.as_deref()
     }
 
-    /// Whether the reader may send: there are words, and no send is on its way.
+    /// The chips attached to the next message, in the order they were added.
+    pub fn attachments(&self) -> &[Attachment] {
+        &self.attachments
+    }
+
+    /// Attach one chip. A path already attached is not attached twice: the
+    /// reader sees one chip per file, folder, thread, project or model.
+    pub fn add_attachment(&mut self, attachment: Attachment) {
+        let duplicate = self.attachments.iter().any(|existing| {
+            existing.kind == attachment.kind
+                && existing.path == attachment.path
+                && existing.id == attachment.id
+        });
+        if !duplicate {
+            self.attachments.push(attachment);
+        }
+    }
+
+    /// Detach the chip at `index`, when there is one.
+    pub fn remove_attachment(&mut self, index: usize) {
+        if index < self.attachments.len() {
+            self.attachments.remove(index);
+        }
+    }
+
+    /// Detach every chip.
+    pub fn clear_attachments(&mut self) {
+        self.attachments.clear();
+    }
+
+    /// Replace the chips, e.g. after a token was deleted from the draft.
+    pub fn set_attachments(&mut self, attachments: Vec<Attachment>) {
+        self.attachments = attachments;
+    }
+
+    /// What Enter does while the agent is working.
+    pub fn delivery(&self) -> Delivery {
+        self.delivery
+    }
+
+    /// Set what Enter does while the agent is working.
+    pub fn set_delivery(&mut self, delivery: Delivery) {
+        self.delivery = delivery;
+    }
+
+    /// Swap queue and steer: the opposite action follows on Ctrl/Cmd+Enter.
+    pub fn toggle_delivery(&mut self) {
+        self.delivery = match self.delivery {
+            Delivery::Queue => Delivery::Steer,
+            Delivery::Steer => Delivery::Queue,
+        };
+    }
+
+    /// The draft is the textarea's text: keep the model's copy in step with
+    /// the widget, which owns the cursor and the tokens.
+    pub fn set_draft(&mut self, draft: String) {
+        self.draft = draft;
+    }
+
+    /// Whether the reader may send: there are words or a chip, and no send is
+    /// on its way.
     pub fn can_send(&self) -> bool {
-        !self.draft.trim().is_empty() && !self.state.is_pending()
+        (!self.draft.trim().is_empty() || !self.attachments.is_empty()) && !self.state.is_pending()
     }
 
     /// Whether the agent may be stopped right now.
@@ -285,14 +356,23 @@ impl ComposerModel {
     /// way. `None` when there is nothing to send, or a send is already on its
     /// way.
     pub fn begin_send(&mut self) -> Option<String> {
+        self.begin_send_request().map(|(text, _, _)| text)
+    }
+
+    /// The draft becomes a send, carrying the chips and the delivery the
+    /// reader chose. The text, chips and delivery come back so the caller can
+    /// POST them; a retry only carries the text, because chips live in the
+    /// ledger with the sent message.
+    pub fn begin_send_request(&mut self) -> Option<(String, Vec<Attachment>, Delivery)> {
         if !self.can_send() {
             return None;
         }
         let message = self.draft.trim().to_string();
+        let attachments = std::mem::take(&mut self.attachments);
         self.draft.clear();
         self.sending = Some(message.clone());
         self.state = SendState::Pending;
-        Some(message)
+        Some((message, attachments, self.delivery))
     }
 
     /// The send reached the agent, or the stop went through.
@@ -425,6 +505,20 @@ pub fn settle_stop(model: &mut ComposerModel, result: Result<(), String>) {
     }
 }
 
+/// What the wire's answer to a send means: a success settles it; an error
+/// carries the engine's plain-language message, never a bare status code.
+fn message_result(result: (u16, Value)) -> Result<(), String> {
+    let (status, body) = result;
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    let message = body
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("The message did not reach the agent.");
+    Err(message.to_string())
+}
+
 /// The Chat Lens composer: the reader's message box.
 ///
 /// The box is the only way the reader drives the conversation from the Chat
@@ -434,6 +528,11 @@ pub fn settle_stop(model: &mut ComposerModel, result: Result<(), String>) {
 pub struct Composer {
     model: ComposerModel,
     seam: Option<Arc<dyn PaneSeam>>,
+    /// The wire, when the box sends through the engine's message route: the
+    /// ledger and the queue live behind it, not behind the raw PTY write.
+    engine: Option<Arc<dyn Runtime>>,
+    /// The pane the wire talks about.
+    pane_id: String,
     focus_handle: FocusHandle,
     /// The two read-only affordance labels are tab stops so a keyboard or
     /// screen reader can reach them in the same order as the two buttons.
@@ -463,6 +562,8 @@ impl Composer {
         Self {
             model: ComposerModel::new(),
             seam: None,
+            engine: None,
+            pane_id: String::new(),
             focus_handle: cx.focus_handle().tab_stop(true),
             access_mode_focus: cx.focus_handle().tab_stop(true),
             model_focus: cx.focus_handle().tab_stop(true),
@@ -475,6 +576,56 @@ impl Composer {
     /// The agent this composer talks to.
     pub fn attach(&mut self, seam: Arc<dyn PaneSeam>) {
         self.seam = Some(seam);
+    }
+
+    /// The wire the composer sends through: the engine records the message and
+    /// its chips, and queues it behind the agent's turn when asked.
+    pub fn attach_wire(&mut self, engine: Arc<dyn Runtime>, pane_id: String) {
+        self.engine = Some(engine);
+        self.pane_id = pane_id;
+    }
+
+    /// Attach the paths the reader picked or dropped. A directory becomes a
+    /// folder chip; anything else a file chip. Nothing is read or copied: the
+    /// chip is the path, and the agent opens it.
+    fn add_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        use orion_core::engine::composer::AttachmentKind;
+        for path in paths {
+            let label = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            let kind = if path.is_dir() {
+                AttachmentKind::Folder
+            } else {
+                AttachmentKind::File
+            };
+            self.model.add_attachment(Attachment {
+                kind,
+                path: Some(path.display().to_string()),
+                id: None,
+                label,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Open the platform's path picker and attach what the reader chose.
+    fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some("Attach files or folders".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match receiver.await {
+                Ok(Ok(Some(paths))) => paths,
+                _ => return,
+            };
+            let _ = this.update(cx, |this, cx| this.add_paths(&paths, cx));
+        })
+        .detach();
     }
 
     /// Whether the agent is working: the stop control is live while it is,
@@ -540,12 +691,24 @@ impl Composer {
             return false;
         }
         let keystroke = &ev.keystroke;
-        // Ctrl+V pastes what the reader copied.
+        // Ctrl+V pastes what the reader copied: text lands in the draft, files
+        // and folders become chips. An image has no path on this host, so it is
+        // not attached this slice.
         if (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.key.eq_ignore_ascii_case("v")
         {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.model.type_text(&text);
+            if let Some(item) = cx.read_from_clipboard() {
+                for entry in item.entries {
+                    match entry {
+                        ClipboardEntry::String(string) => {
+                            self.model.type_text(string.text());
+                        }
+                        ClipboardEntry::ExternalPaths(paths) => {
+                            self.add_paths(&paths.0, cx);
+                        }
+                        ClipboardEntry::Image(_) => {}
+                    }
+                }
                 cx.notify();
             }
             return true;
@@ -581,26 +744,64 @@ impl Composer {
 
     /// Send the draft to the agent.
     fn send(&mut self, cx: &mut Context<Self>) {
-        let Some(message) = self.model.begin_send() else {
+        let Some((message, attachments, delivery)) = self.model.begin_send_request() else {
             return;
         };
-        self.deliver(message, cx);
+        self.deliver_with(message, attachments, delivery, cx);
     }
 
-    /// Send the failed message again.
+    /// Send the failed message again. The chips went with the first attempt:
+    /// the ledger kept them.
     fn retry(&mut self, cx: &mut Context<Self>) {
         let Some(message) = self.model.retry() else {
             return;
         };
-        self.deliver(message, cx);
+        let delivery = self.model.delivery();
+        self.deliver_with(message, Vec::new(), delivery, cx);
     }
 
     /// Deliver a message to the agent.
     ///
-    /// The write happens off the UI thread, so the box shows that the message
-    /// is on its way, and a pane that has gone says so when the answer comes
-    /// back.
-    fn deliver(&mut self, message: String, cx: &mut Context<Self>) {
+    /// Through the wire, the engine writes the prompt, records the ledger row
+    /// and the chips, and queues it behind the turn when asked. Without a
+    /// wire, the seam writes the prompt straight to the pane. Either way the
+    /// write happens off the UI thread, so the box shows the message on its
+    /// way and a pane that has gone says so when the answer comes back.
+    fn deliver_with(
+        &mut self,
+        message: String,
+        attachments: Vec<Attachment>,
+        delivery: Delivery,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(engine), false) = (self.engine.clone(), self.pane_id.is_empty()) {
+            self.running = true;
+            let pane_id = self.pane_id.clone();
+            let body = json!({
+                "pane_id": pane_id,
+                "text": message,
+                "attachments": attachments,
+                "delivery": match delivery {
+                    Delivery::Queue => "queue",
+                    Delivery::Steer => "steer",
+                },
+            });
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { engine.http("POST", "/api/pane/message", &body) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.pane_id != pane_id {
+                        return;
+                    }
+                    settle_send(&mut this.model, message_result(result));
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(seam) = self.seam.clone() else {
             self.model
                 .failed("This agent is no longer running.".to_string());
@@ -793,6 +994,70 @@ impl Composer {
                     })),
             );
 
+        let attach = div()
+            .id("composer-affordance-attach")
+            .debug_selector(|| "composer-affordance-attach".to_string())
+            .test_support()
+            .aria_label("Attach files or folders")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(TOUCH_TARGET_PX))
+            .min_w(px(TOUCH_TARGET_PX))
+            .child(
+                Button::new("composer-affordance-attach-button")
+                    .label("Attach")
+                    .ghost()
+                    .xsmall()
+                    .h(px(TOUCH_TARGET_PX))
+                    .min_h(px(TOUCH_TARGET_PX))
+                    .accessibility_label("Attach files or folders")
+                    .tooltip("Attach files or folders")
+                    .disabled(self.blocked)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.blocked {
+                            return;
+                        }
+                        this.pick_attachments(cx);
+                    })),
+            );
+
+        let delivery = self.model.delivery();
+        let delivery_label = match delivery {
+            Delivery::Queue => "Queue",
+            Delivery::Steer => "Steer",
+        };
+        let delivery_hint = match delivery {
+            Delivery::Queue => "Enter queues behind the turn; Ctrl+Enter steers into it",
+            Delivery::Steer => "Enter steers into the turn; Ctrl+Enter queues behind it",
+        };
+        let delivery_button = div()
+            .id("composer-affordance-delivery")
+            .debug_selector(|| "composer-affordance-delivery".to_string())
+            .test_support()
+            .flex()
+            .items_center()
+            .h(px(TOUCH_TARGET_PX))
+            .min_w(px(TOUCH_TARGET_PX))
+            .child(
+                Button::new("composer-affordance-delivery-button")
+                    .label(delivery_label)
+                    .ghost()
+                    .xsmall()
+                    .h(px(TOUCH_TARGET_PX))
+                    .min_h(px(TOUCH_TARGET_PX))
+                    .accessibility_label(format!("Delivery: {delivery_hint}"))
+                    .tooltip(delivery_hint)
+                    .disabled(self.blocked)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.blocked {
+                            return;
+                        }
+                        this.model.toggle_delivery();
+                        cx.notify();
+                    })),
+            );
+
         let access_label = div()
             .id("composer-affordance-access")
             .debug_selector(|| "composer-affordance-access".to_string())
@@ -839,7 +1104,9 @@ impl Composer {
                     .items_center()
                     .gap(px(theme.space_2()))
                     .child(mention)
-                    .child(command),
+                    .child(command)
+                    .child(attach)
+                    .child(delivery_button),
             )
             .child(
                 div()
@@ -851,6 +1118,82 @@ impl Composer {
                     .child(model),
             )
             .into_any_element()
+    }
+
+    /// The chip shelf above the box: one pill per attached path or reference.
+    /// Removing a pill detaches it; nothing is read or copied.
+    fn render_chips(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        if self.model.attachments().is_empty() {
+            return None;
+        }
+        let theme = Theme::current();
+        let mut row = div()
+            .id("composer-chips")
+            .debug_selector(|| "composer-chips".to_string())
+            .test_support()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme.space_1()))
+            .w_full();
+        for (index, chip) in self.model.attachments().iter().enumerate() {
+            let label = if chip.label.is_empty() {
+                chip.path
+                    .as_deref()
+                    .map(|path| {
+                        std::path::Path::new(path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.to_string())
+                    })
+                    .unwrap_or_else(|| "reference".to_string())
+            } else {
+                chip.label.clone()
+            };
+            row = row.child(
+                div()
+                    .id(("composer-chip", index))
+                    .debug_selector(|| "composer-chip".to_string())
+                    .test_support()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme.space_1()))
+                    .h(px(28.0))
+                    .px(px(theme.space_2()))
+                    .rounded(px(theme.radius_control()))
+                    .bg(theme.panel_bg())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_color(theme.token_text_muted())
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .max_w(px(220.0))
+                            .truncate()
+                            .child(label),
+                    )
+                    .child(
+                        Button::new(("composer-chip-remove", index))
+                            .label("×")
+                            .text()
+                            .xsmall()
+                            .h(px(24.0))
+                            .min_h(px(24.0))
+                            .min_w(px(24.0))
+                            .accessibility_label("Remove attachment")
+                            .tooltip("Remove attachment")
+                            .disabled(self.blocked)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.model.remove_attachment(index);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
     }
 
     /// The note under the box: why a send failed, or what the box is waiting
@@ -1044,8 +1387,16 @@ impl Render for Composer {
             .max_w(px(CONTENT_W))
             .px(px(theme.space_3()))
             .pb(px(theme.space_2()))
-            .mb_3();
+            .mb_3()
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if !this.blocked {
+                    this.add_paths(&paths.0, cx);
+                }
+            }));
 
+        if let Some(chips) = self.render_chips(cx) {
+            column = column.child(chips);
+        }
         column = column.child(div().w_full().h(px(1.0)).bg(theme.border_subtle()));
         column = column.child(input);
         column = column.child(self.render_affordances(cx));
@@ -1477,4 +1828,97 @@ mod tests {
             );
         }
     );
+
+    fn chip(path: &str) -> Attachment {
+        Attachment {
+            kind: orion_core::engine::composer::AttachmentKind::File,
+            path: Some(path.to_string()),
+            id: None,
+            label: String::new(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_chip_alone_is_a_sendable_message() {
+        let mut model = ComposerModel::new();
+        assert!(!model.can_send(), "an empty composer sends nothing");
+        model.add_attachment(chip("README.md"));
+        assert!(
+            model.can_send(),
+            "a chip is a message: the prompt may carry it alone"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn one_path_is_attached_only_once() {
+        let mut model = ComposerModel::new();
+        model.add_attachment(chip("src/main.rs"));
+        model.add_attachment(chip("src/main.rs"));
+        assert_eq!(
+            model.attachments().len(),
+            1,
+            "the same path is one chip, not two"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn chips_can_be_removed_and_cleared() {
+        let mut model = ComposerModel::new();
+        model.add_attachment(chip("a.rs"));
+        model.add_attachment(chip("b.rs"));
+        model.remove_attachment(0);
+        assert_eq!(model.attachments().len(), 1);
+        assert_eq!(
+            model.attachments()[0].path.as_deref(),
+            Some("b.rs"),
+            "removing a chip keeps the others in order"
+        );
+        model.clear_attachments();
+        assert!(model.attachments().is_empty());
+        assert!(
+            !model.can_send(),
+            "with no text and no chips there is nothing to send"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn delivery_starts_queued_and_toggles() {
+        let mut model = ComposerModel::new();
+        assert_eq!(model.delivery(), Delivery::Queue);
+        model.toggle_delivery();
+        assert_eq!(model.delivery(), Delivery::Steer);
+        model.toggle_delivery();
+        assert_eq!(model.delivery(), Delivery::Queue);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_send_request_carries_the_text_chips_and_delivery() {
+        let mut model = ComposerModel::new();
+        model.type_text("please review");
+        model.add_attachment(chip("Cargo.toml"));
+        model.toggle_delivery();
+
+        let (text, attachments, delivery) = model
+            .begin_send_request()
+            .expect("text and a chip are sendable");
+        assert_eq!(text, "please review");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].path.as_deref(), Some("Cargo.toml"));
+        assert_eq!(delivery, Delivery::Steer);
+        assert_eq!(model.state(), &SendState::Pending);
+        assert!(
+            model.attachments().is_empty(),
+            "the chips left with the send, not duplicated on the next one"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn reset_clears_chips_and_restores_queue_delivery() {
+        let mut model = ComposerModel::new();
+        model.add_attachment(chip("a.rs"));
+        model.toggle_delivery();
+        model.reset();
+        assert!(model.attachments().is_empty());
+        assert_eq!(model.delivery(), Delivery::Queue);
+    }
 }

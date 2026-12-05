@@ -8,7 +8,8 @@
 //! bottom. Keeping it here means the rules are testable without a window and
 //! the view only draws.
 
-use crate::chat_entities::{ChatTurn, ConversationResponse};
+use crate::chat_entities::{attachments_for_turn, ChatTurn, ConversationResponse};
+use orion_core::engine::composer::{Attachment, SentMessage};
 
 /// What the chat column shows right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,8 @@ pub struct ChatModel {
     phase: ChatPhase,
     source: String,
     turns: Vec<ChatTurn>,
+    /// The prompts this window sent, with their attachment chips.
+    sent: Vec<SentMessage>,
     /// The reasoning rows the reader opened (they start folded away).
     thinking_rows: OpenRows,
     /// The tool rows the reader folded away (they start open).
@@ -57,6 +60,7 @@ impl ChatModel {
             phase: ChatPhase::Loading,
             source: String::new(),
             turns: Vec::new(),
+            sent: Vec::new(),
             thinking_rows: OpenRows::new(false),
             tool_rows: OpenRows::new(true),
             follow: FollowBottom::default(),
@@ -78,6 +82,17 @@ impl ChatModel {
         &self.turns
     }
 
+    /// The prompts this window sent, oldest first: the ledger the chip rows
+    /// are read from.
+    pub fn sent(&self) -> &[SentMessage] {
+        &self.sent
+    }
+
+    /// The chips a user turn carried, joined to the ledger by the prompt text.
+    pub fn attachment_row(&self, text: &str) -> Option<Vec<Attachment>> {
+        attachments_for_turn(&self.sent, text).map(|chips| chips.to_vec())
+    }
+
     /// A new pane: the column starts empty, with nothing open and following
     /// the bottom again.
     pub fn reset(&mut self) {
@@ -88,6 +103,7 @@ impl ChatModel {
     pub fn apply(&mut self, response: ConversationResponse) {
         self.source = response.source;
         self.turns = response.turns;
+        self.sent = response.sent;
         self.phase = if self.turns.is_empty() {
             ChatPhase::Empty
         } else {

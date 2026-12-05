@@ -23,7 +23,7 @@
 
 use crate::chat_entities::{
     delegated_terminals, recent_turns, ChatPart, ChatPrompt, ChatRole, ChatTurn,
-    ConversationResponse,
+    ConversationResponse, QueueResponse,
 };
 use crate::chat_model::{at_bottom, format_timestamp, ChatModel};
 use crate::composer::{Composer, ComposerEvent, ModelOption};
@@ -48,11 +48,13 @@ use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitl
 use gpui_kit::component::link::Link;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::Icon;
+use gpui_kit::component::Sizable;
 use gpui_kit::*;
 use gpui_kit::{
     div, px, App, Context, Entity, FocusHandle, FontStyle, FontWeight, IntoElement, Render,
     ScrollEvent, ScrollHandle, StyledText, Subscription, TextStyle, Window,
 };
+use orion_core::engine::composer::Attachment;
 use orion_core::protocol::AgentStatus;
 use orion_core::runtime::Runtime;
 use serde_json::{json, Value};
@@ -212,6 +214,10 @@ pub struct ChatView {
     terminals: Option<Value>,
     /// The body that was last read, so an unchanged list is not drawn again.
     last_terminals: Option<String>,
+    /// The follow-up queue behind the running turn, and whether it is holding.
+    queue: Option<QueueResponse>,
+    /// The queue body that was last applied.
+    last_queue: Option<String>,
     /// What takes the focus on the next draw.
     focus_wanted: FocusWanted,
     /// Whether this lens is the one on screen. A hidden transcript is not
@@ -284,6 +290,8 @@ struct RefreshFetch {
     body: Value,
     model_status: u16,
     model_body: Value,
+    queue_status: u16,
+    queue_body: Value,
 }
 
 /// The pane's own snapshot fields the chat draws from: the agent's name for
@@ -379,6 +387,8 @@ impl ChatView {
             answered_prompt: None,
             terminals: None,
             last_terminals: None,
+            queue: None,
+            last_queue: None,
             focus_wanted: FocusWanted::None,
             visible: true,
             read_only: false,
@@ -436,6 +446,14 @@ impl ChatView {
         });
         // The reader's box is where the conversation starts.
         self.focus_wanted = FocusWanted::Composer;
+        // The box sends through the message route when the shell has a wire:
+        // the engine records the ledger row and the chips, and queues behind a
+        // turn when asked. Without a wire it keeps writing the pane directly.
+        if let Some(engine) = self.engine.clone() {
+            let pane_id = self.pane_id.clone();
+            self.composer
+                .update(cx, |composer, _cx| composer.attach_wire(engine, pane_id));
+        }
         self.refresh(cx);
     }
 
@@ -553,6 +571,10 @@ impl ChatView {
                     // more question on the same round-trip.
                     let model_path = format!("/api/pane/model?pane_id={pane_id}");
                     let (model_status, model_body) = engine.http("GET", &model_path, &Value::Null);
+                    // The follow-up queue is part of the same poll: the box
+                    // shows what waits behind the turn and whether it holds.
+                    let queue_path = format!("/api/pane/queue?pane_id={pane_id}");
+                    let (queue_status, queue_body) = engine.http("GET", &queue_path, &Value::Null);
                     RefreshFetch {
                         agent_name,
                         started_at,
@@ -561,6 +583,8 @@ impl ChatView {
                         body,
                         model_status,
                         model_body,
+                        queue_status,
+                        queue_body,
                     }
                 })
                 .await;
@@ -601,6 +625,16 @@ impl ChatView {
         if self.last_terminals != encoded {
             self.last_terminals = encoded;
             self.terminals = fetched.terminals;
+        }
+        let queue_encoded = fetched.queue_body.to_string();
+        if self.last_queue.as_deref() != Some(queue_encoded.as_str()) {
+            self.last_queue = Some(queue_encoded);
+            self.queue = if fetched.queue_status == 200 {
+                QueueResponse::parse(&fetched.queue_body).ok()
+            } else {
+                None
+            };
+            cx.notify();
         }
         if fetched.status != 200 {
             // Forget the last good answer: the next good answer must show again
@@ -1192,6 +1226,9 @@ impl Render for ChatView {
         // A transcript column reads the conversation but cannot drive it: no
         // composer, and therefore no stop control. The center chat keeps both.
         if !self.read_only {
+            if let Some(panel) = self.render_queue(cx) {
+                root = root.child(panel);
+            }
             root = root.child(
                 div()
                     .id("chat-composer-slot")
@@ -1352,6 +1389,207 @@ impl ChatView {
         column.into_any_element()
     }
 
+    /// The text of a user turn: the prompt the agent received. The ledger
+    /// joins its row to the turn by this text.
+    fn turn_text(turn: &ChatTurn) -> String {
+        let mut text = String::new();
+        for part in &turn.parts {
+            if let ChatPart::Text {
+                text: part_text, ..
+            } = part
+            {
+                text.push_str(part_text);
+            }
+        }
+        text
+    }
+
+    /// The follow-up queue above the box: what waits behind the running turn,
+    /// with Send now and Remove, and the held banner with Resume.
+    fn render_queue(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let queue = self.queue.as_ref()?;
+        if queue.is_empty() {
+            return None;
+        }
+        let theme = Theme::current();
+        let mut panel = div()
+            .id("chat-queue")
+            .debug_selector(|| "chat-queue".to_string())
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_1))
+            .w_full()
+            .max_w(px(820.0))
+            .px(px(theme.space_3()))
+            .pb(px(theme.space_1()));
+        let header = if queue.paused {
+            "Queue paused · Resume to keep sending".to_string()
+        } else {
+            format!("{} waiting behind the turn", queue.queue.len())
+        };
+        let mut header_row = div()
+            .id(self.next_row_id())
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(SPACE_2))
+            .text_size(px(11.0 * theme.density_scale()))
+            .text_color(theme.token_text_dim())
+            .child(header);
+        if queue.paused {
+            header_row = header_row.child(
+                Button::new("chat-queue-resume")
+                    .label("Resume")
+                    .ghost()
+                    .xsmall()
+                    .h(px(28.0))
+                    .accessibility_label("Resume the queue")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.queue_resume(cx);
+                    })),
+            );
+        }
+        panel = panel.child(header_row);
+        for item in &queue.queue {
+            let text = item.text.clone();
+            let id = item.id.clone();
+            let send_id = id.clone();
+            let remove_id = id.clone();
+            panel = panel.child(
+                div()
+                    .id(self.next_row_id())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_2))
+                    .min_h(px(32.0))
+                    .text_size(px(12.0 * theme.density_scale()))
+                    .text_color(theme.token_text_muted())
+                    .child(div().min_w(px(0.0)).truncate().child(text))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SPACE_1))
+                            .child(
+                                Button::new(format!("chat-queue-send-{id}"))
+                                    .label("Send now")
+                                    .ghost()
+                                    .xsmall()
+                                    .h(px(28.0))
+                                    .accessibility_label("Send this follow-up now")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.queue_send(send_id.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("chat-queue-remove-{id}"))
+                                    .label("Remove")
+                                    .ghost()
+                                    .xsmall()
+                                    .h(px(28.0))
+                                    .accessibility_label("Remove this follow-up")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.queue_remove(remove_id.clone(), cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        Some(panel.into_any_element())
+    }
+
+    /// Send one queued follow-up now: an explicit steer past the running turn.
+    fn queue_send(&mut self, id: String, cx: &mut Context<Self>) {
+        self.queue_post("/api/pane/queue/send", Some(id), cx);
+    }
+
+    /// Drop one queued follow-up.
+    fn queue_remove(&mut self, id: String, cx: &mut Context<Self>) {
+        self.queue_post("/api/pane/queue/remove", Some(id), cx);
+    }
+
+    /// Let a held queue move again.
+    fn queue_resume(&mut self, cx: &mut Context<Self>) {
+        self.queue_post("/api/pane/queue/resume", None, cx);
+    }
+
+    /// Ask the engine to change the queue, then re-read it. The answer carries
+    /// the new queue, but one poll is simpler than trusting a partial shape.
+    fn queue_post(&mut self, path: &'static str, id: Option<String>, cx: &mut Context<Self>) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let pane_id = self.pane_id.clone();
+        cx.spawn(async move |view, cx| {
+            let mut body = json!({ "pane_id": pane_id });
+            if let Some(id) = id {
+                body["id"] = Value::String(id);
+            }
+            let (status, _body) = cx
+                .background_executor()
+                .spawn(async move { engine.http("POST", path, &body) })
+                .await;
+            if status == 200 {
+                let _ = view.update(cx, |view, cx| {
+                    view.last_queue = None;
+                    view.refresh(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The chips a user turn carried, drawn as one quiet row under the role
+    /// line. Files and folders are paths; thread, project and model chips are
+    /// references. Nothing here is fetched or uploaded.
+    fn render_chip_row(&self, chips: &[Attachment], theme: Theme) -> gpui_kit::AnyElement {
+        let mut row = div()
+            .id(self.next_row_id())
+            .debug_selector(|| "chat-chips".to_string())
+            .test_support()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_2));
+        for chip in chips {
+            let label = if chip.label.is_empty() {
+                chip.path
+                    .as_deref()
+                    .map(|path| {
+                        std::path::Path::new(path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.to_string())
+                    })
+                    .unwrap_or_else(|| "reference".to_string())
+            } else {
+                chip.label.clone()
+            };
+            row = row.child(
+                div()
+                    .id(self.next_row_id())
+                    .flex()
+                    .items_center()
+                    .h(px(24.0))
+                    .px(px(SPACE_2))
+                    .rounded(px(theme.radius_card()))
+                    .bg(theme.block_output_bg())
+                    .border_1()
+                    .border_color(theme.border_subtle())
+                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_color(theme.token_text_muted())
+                    .child(label),
+            );
+        }
+        row.into_any_element()
+    }
+
     fn render_turn(
         &self,
         index: usize,
@@ -1398,6 +1636,17 @@ impl ChatView {
                 .child(div().min_w(px(0.0)).truncate().child(role_label))
                 .child(stamp),
         );
+
+        // A user turn keeps the chips it carried: the ledger row is joined by
+        // the prompt text, so an older turn still shows them after a restart.
+        if is_user {
+            let text = Self::turn_text(turn);
+            if let Some(chips) = self.model.attachment_row(&text) {
+                if !chips.is_empty() {
+                    card = card.child(self.render_chip_row(&chips, theme));
+                }
+            }
+        }
 
         // The time the pane has worked, from the pane's own start: the one
         // line that says how long the agent's work has run. It sits under the

@@ -9,6 +9,7 @@
 //! blanks a turn.
 
 use crate::terminal_tree::{terminal_rows, TerminalRow};
+use orion_core::engine::composer::{Attachment, QueuedMessage, SentMessage};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -20,6 +21,11 @@ pub struct ConversationResponse {
     pub history_id: Option<String>,
     #[serde(default)]
     pub turns: Vec<ChatTurn>,
+    /// The composer's ledger: what the shell sent, with the chips it carried.
+    /// A transcript written by the agent itself does not carry chips, so the
+    /// ledger, not the turn, is where a user turn's attachments come from.
+    #[serde(default)]
+    pub sent: Vec<SentMessage>,
 }
 
 impl ConversationResponse {
@@ -33,6 +39,45 @@ impl ConversationResponse {
     pub fn recent(&self, cap: usize) -> Vec<&ChatTurn> {
         recent_turns(&self.turns, cap)
     }
+}
+
+/// `GET /api/pane/queue` wire shape, and the shape the queue routes answer
+/// with: the follow-up queue and whether it is holding.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct QueueResponse {
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub queue: Vec<QueuedMessage>,
+    /// The message a resume, send-now or edit answer delivered, when one did.
+    #[serde(default)]
+    pub message: Option<SentMessage>,
+}
+
+impl QueueResponse {
+    /// Parse the route's JSON body.
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+    }
+
+    /// Whether there is nothing to show: no rows and no held banner.
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty() && !self.paused
+    }
+}
+
+/// The chips a user turn carried, when the ledger has a row for it.
+///
+/// The agent's transcript records the text that was typed into the pane, and
+/// the ledger's `prompt` is that same string, so the prompt is the join key —
+/// no extra field and no timestamp parsing. The newest matching row wins (the
+/// reader may send the same words twice).
+pub fn attachments_for_turn<'a>(sent: &'a [SentMessage], text: &str) -> Option<&'a [Attachment]> {
+    let text = text.trim();
+    sent.iter()
+        .rev()
+        .find(|message| message.prompt.trim() == text && !message.attachments.is_empty())
+        .map(|message| message.attachments.as_slice())
 }
 
 /// Borrow only the most recent `cap` turns from a turn slice, newest last.
@@ -305,6 +350,7 @@ mod tests {
                     parts: vec![],
                 })
                 .collect(),
+            sent: Vec::new(),
         };
         let recent = response.recent(3);
         assert_eq!(recent.len(), 3);
@@ -361,6 +407,100 @@ mod tests {
             crate::terminal_tree::status_token(rows[0].status.as_deref()),
             None,
             "the projection does not invent a status"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_conversation_carries_the_sent_ledger() {
+        let value = json!({
+            "source": "claude-transcript",
+            "turns": [
+                {"role": "user", "ts": "2026-01-01T00:00:00Z", "parts": [
+                    {"kind": "text", "text": "look at main.rs"},
+                ]},
+            ],
+            "sent": [
+                {
+                    "id": "s1",
+                    "text": "look at main.rs",
+                    "prompt": "look at main.rs\\n\\nAttached paths:\\n- C:\\\\repo\\\\src\\\\main.rs",
+                    "attachments": [
+                        {"kind": "file", "path": "C:\\\\repo\\\\src\\\\main.rs", "id": null,
+                         "label": "main.rs"},
+                    ],
+                    "ts": 1000,
+                    "delivery": "steer",
+                },
+            ],
+        });
+        let response = ConversationResponse::parse(&value).expect("parse");
+        assert_eq!(response.sent.len(), 1);
+        assert_eq!(
+            response.sent[0].delivery,
+            orion_core::engine::composer::Delivery::Steer
+        );
+        assert_eq!(response.sent[0].attachments[0].label, "main.rs");
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_user_turn_finds_its_chips_by_prompt() {
+        let sent = vec![SentMessage {
+            id: "s1".into(),
+            text: "look at main.rs".into(),
+            prompt: "look at main.rs\n\nAttached paths:\n- C:\\repo\\src\\main.rs".into(),
+            attachments: vec![Attachment {
+                kind: orion_core::engine::composer::AttachmentKind::File,
+                path: Some("C:\\repo\\src\\main.rs".into()),
+                id: None,
+                label: "main.rs".into(),
+            }],
+            ts: 1,
+            delivery: orion_core::engine::composer::Delivery::Steer,
+        }];
+        let prompt = "look at main.rs\n\nAttached paths:\n- C:\\repo\\src\\main.rs";
+        assert_eq!(
+            attachments_for_turn(&sent, prompt).map(|chips| chips.len()),
+            Some(1),
+            "the ledger row whose prompt is the turn's text names the chips"
+        );
+        assert_eq!(attachments_for_turn(&sent, "something else"), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_chip_less_message_is_not_a_chip_row() {
+        let sent = vec![SentMessage {
+            id: "s1".into(),
+            text: "hello".into(),
+            prompt: "hello".into(),
+            attachments: Vec::new(),
+            ts: 1,
+            delivery: orion_core::engine::composer::Delivery::Queue,
+        }];
+        assert_eq!(
+            attachments_for_turn(&sent, "hello"),
+            None,
+            "a message without chips draws no chip row"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_queue_wire_parses_rows_and_the_held_banner() {
+        let value = json!({
+            "paused": true,
+            "queue": [
+                {"id": "q1", "text": "then run the tests", "attachments": [], "ts": 5},
+            ],
+        });
+        let queue = QueueResponse::parse(&value).expect("parse");
+        assert!(queue.paused);
+        assert_eq!(queue.queue.len(), 1);
+        assert_eq!(queue.queue[0].text, "then run the tests");
+        assert!(!queue.is_empty());
+
+        assert!(
+            QueueResponse::parse(&json!({ "paused": false, "queue": [] }))
+                .expect("parse")
+                .is_empty()
         );
     }
 }
