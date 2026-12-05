@@ -3133,6 +3133,7 @@ mod tests {
                 shell_path: None,
                 args: Vec::new(),
                 launch_command: None,
+                access: orion_core::access::AccessMode::Supervised,
                 size: TerminalSize {
                     cols: 120,
                     rows: 32,
