@@ -60,9 +60,11 @@ impl QueueResponse {
         serde_json::from_value(value.clone()).map_err(|error| error.to_string())
     }
 
-    /// Whether there is nothing to show: no rows and no held banner.
+    /// Whether there is nothing to show. A held queue with no rows has nothing
+    /// to resume, so it is empty too: the banner follows the work waiting
+    /// behind the turn, not the flag on its own.
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty() && !self.paused
+        self.queue.is_empty()
     }
 }
 
@@ -501,6 +503,12 @@ mod tests {
             QueueResponse::parse(&json!({ "paused": false, "queue": [] }))
                 .expect("parse")
                 .is_empty()
+        );
+        assert!(
+            QueueResponse::parse(&json!({ "paused": true, "queue": [] }))
+                .expect("parse")
+                .is_empty(),
+            "a held queue with nothing in it has nothing to resume"
         );
     }
 }

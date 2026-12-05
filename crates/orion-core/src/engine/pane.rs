@@ -628,7 +628,9 @@ impl Pane {
     }
 
     /// Installs a ledger saved by a previous run: the sent messages come back as they were, and
-    /// the queue comes back paused — a restart never dispatches work the user has not resumed.
+    /// a follow-up that never ran comes back held — a restart never dispatches work the user has
+    /// not resumed. An empty queue is not held: nothing is waiting, so there is nothing to resume
+    /// and the shell must not show a pause banner over it.
     pub fn restore_ledger(&self, sent: Vec<SentMessage>, queue: Vec<QueuedMessage>) {
         let mut state = self.state.lock();
         state.sent = sent;
@@ -637,7 +639,7 @@ impl Pane {
             state.sent.drain(0..overflow);
         }
         state.queue = queue;
-        state.queue_paused = true;
+        state.queue_paused = !state.queue.is_empty();
     }
 
     /// Applies the turn state the agent's own transcript reports, returning the transition to
@@ -1253,6 +1255,54 @@ mod tests {
         assert_eq!(idle.status, AgentStatus::Done);
         assert_eq!(idle.completion_seq, 1);
         assert_eq!(apply_transcript_status(&mut idle, AgentStatus::Idle), None);
+    }
+
+    #[test]
+    fn a_restored_ledger_holds_only_a_queue_with_work_in_it() {
+        let spec = LaunchSpec {
+            program: std::env::current_exe().expect("the test binary's path"),
+            args: vec!["--list".to_string()],
+        };
+        let events: Arc<dyn Fn(PaneEvent) + Send + Sync> = Arc::new(|_| {});
+        let pane = Pane::spawn(
+            PaneConfig {
+                id: "p1".to_string(),
+                workspace_id: "ws-1".to_string(),
+                tab_id: "t1".to_string(),
+                agent: AgentKind::Claude,
+                label: "Build".to_string(),
+                cwd: std::env::current_dir().expect("a working directory"),
+                spec,
+                args: Vec::new(),
+                shell_path: None,
+                launch_command: None,
+                size: TerminalSize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            },
+            events,
+        )
+        .expect("a stand-in pane spawns");
+
+        // A restart with nothing waiting is not held: there is no follow-up to
+        // resume, so the restored pane must not raise a pause banner.
+        pane.restore_ledger(Vec::new(), Vec::new());
+        assert!(!pane.queue_paused());
+
+        // A follow-up that never ran comes back held.
+        pane.restore_ledger(
+            Vec::new(),
+            vec![QueuedMessage {
+                id: "q1".to_string(),
+                text: "then run the tests".to_string(),
+                attachments: Vec::new(),
+                ts: 0,
+            }],
+        );
+        assert!(pane.queue_paused());
     }
 
     #[test]
