@@ -299,6 +299,14 @@ impl Engine {
     pub fn restore(&self) {
         self.routes.restore();
     }
+
+    /// Writes the newest scrollback of every open pane, skipping panes whose screen has not moved.
+    ///
+    /// The daemon calls this on a timer: it is how a restart keeps the words even when the
+    /// process was killed rather than asked to stop.
+    pub fn save_histories(&self) {
+        self.routes.save_histories();
+    }
 }
 
 /// Fans one pane event out to clients and evaluates push predicates.

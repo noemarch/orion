@@ -41,6 +41,8 @@ pub struct RouteTable {
     push: Arc<PushService>,
     watchers: Arc<Mutex<HashMap<String, Watcher>>>,
     preferences: Arc<Mutex<Value>>,
+    /// The grid revision last written for each pane, so a flush only writes what changed.
+    histories: Mutex<HashMap<String, u64>>,
     version: String,
 }
 
@@ -66,6 +68,7 @@ impl RouteTable {
             push,
             watchers,
             preferences,
+            histories: Mutex::new(HashMap::new()),
             version,
         }
     }
@@ -1376,6 +1379,9 @@ impl RouteTable {
         }
         for pane_id in &gone {
             self.transcripts.remove_pane(pane_id);
+            // A closed pane has no words to come back to.
+            self.store.forget_pane_history(pane_id);
+            self.histories.lock().remove(pane_id);
         }
         if let Some(watcher) = self.watchers.lock().remove(workspace_id) {
             watcher.stop();
@@ -1453,6 +1459,8 @@ impl RouteTable {
         }
         for pane_id in &gone {
             self.transcripts.remove_pane(pane_id);
+            self.store.forget_pane_history(pane_id);
+            self.histories.lock().remove(pane_id);
         }
         self.save();
         Ok((200, json!({ "ok": true })))
@@ -1782,6 +1790,9 @@ impl RouteTable {
             refocus_after_close(&mut session);
         }
         self.transcripts.remove_pane(pane_id);
+        // The pane is gone, so the scrollback kept for it goes too.
+        self.store.forget_pane_history(pane_id);
+        self.histories.lock().remove(pane_id);
         self.save();
         Ok((200, json!({ "ok": true })))
     }
@@ -3289,6 +3300,36 @@ impl RouteTable {
         if let Err(error) = self.store.save_session(&self.session.to_saved()) {
             warn!("session not saved: {error}");
         }
+        self.save_histories();
+    }
+
+    /// Writes the newest scrollback of every open pane, skipping panes whose screen has not moved
+    /// since the last write.
+    ///
+    /// The session document says what to open; this keeps the words a reopened pane shows before
+    /// its agent prints anything new. It gives up rather than waiting behind a structural change
+    /// (a handler that holds the session write lock while it saves); the periodic flush retries.
+    pub fn save_histories(&self) {
+        let Some(session) = self.session.try_read() else {
+            return;
+        };
+        let panes: Vec<Arc<Pane>> = session.panes.values().cloned().collect();
+        drop(session);
+
+        let mut saved = self.histories.lock();
+        saved.retain(|id, _| panes.iter().any(|pane| pane.id == *id));
+        for pane in panes {
+            let revision = pane.revision();
+            if saved.get(&pane.id) == Some(&revision) {
+                continue;
+            }
+            match self.store.save_pane_history(&pane.id, &pane.history_text()) {
+                Ok(()) => {
+                    saved.insert(pane.id.clone(), revision);
+                }
+                Err(error) => warn!("history not saved for {}: {error}", pane.id),
+            }
+        }
     }
 
     fn platform_default_shell() -> ShellKind {
@@ -3422,6 +3463,9 @@ impl RouteTable {
         if old.exited().is_none() {
             return Err(api_error(409, "pane_alive", "The pane is still running."));
         }
+        // A restart replaces the process, not the conversation: the scrollback the pane had is
+        // carried onto the fresh pane so the user keeps the context they restarted in.
+        let previous = old.history_text();
         // A model the user chose for a provider that only reads it at launch
         // goes on the command line; the spec is built from the stored args plus
         // that flag. In-place providers keep their choice in the pane instead.
@@ -3487,6 +3531,7 @@ impl RouteTable {
             )
             .map_err(|error| api_error(400, "restart_failed", &format!("{error}")))?,
         );
+        new_pane.seed_history(&previous);
         {
             let mut session = self.session.write();
             session
@@ -3585,6 +3630,11 @@ impl RouteTable {
                 on_event,
             ) {
                 Ok(spawned) => {
+                    // A restored pane shows what it said last time before its agent says anything
+                    // new: the grid is gone, the words are kept.
+                    if let Some(history) = self.store.load_pane_history(&pane.id) {
+                        spawned.seed_history(&history);
+                    }
                     // The composer ledger comes back with the pane: what was sent stays, and any
                     // follow-up that had not run waits behind the pause a restart sets.
                     spawned.restore_ledger(pane.sent.clone(), pane.queue.clone());
@@ -4159,6 +4209,7 @@ mod tests {
     use super::*;
     use crate::engine::connection_registry::ConnectionRegistry;
     use crate::engine::devices::DeviceStore;
+    use crate::engine::pane::{FrameSink, Role};
     use crate::engine::push::PushService;
     use crate::engine::session::{SessionState, Tab, Workspace};
     use crate::engine::transcript_manager::TranscriptManager;
@@ -4166,6 +4217,11 @@ mod tests {
 
     fn test_routes() -> RouteTable {
         let dir = std::env::temp_dir().join(format!("orion-routes-{}", Uuid::new_v4()));
+        test_routes_in(dir)
+    }
+
+    /// Routes on a named directory, so a test can close and reopen the same store.
+    fn test_routes_in(dir: PathBuf) -> RouteTable {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let store = Store::at(dir);
         let devices = DeviceStore::new(&store);
@@ -5801,5 +5857,73 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn a_restart_restores_the_scrollback_a_shell_pane_had() {
+        let dir = std::env::temp_dir().join(format!("orion-history-route-{}", Uuid::new_v4()));
+        let routes = test_routes_in(dir.clone());
+        let pane_id = shell_pane(&routes);
+        let pane = pane_of(&routes, &pane_id);
+
+        pane.write("echo orion-history\r")
+            .expect("type into the shell");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline && !pane.history_text().contains("orion-history")
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            pane.history_text().contains("orion-history"),
+            "the shell answered: {:?}",
+            pane.history_text()
+        );
+        // What the daemon's timer does; the session file alone does not carry the screen.
+        routes.save_histories();
+
+        drop(pane);
+        drop(routes);
+
+        let reopened = test_routes_in(dir.clone());
+        reopened.restore();
+        let restored = reopened.session.pane(&pane_id).expect("the pane came back");
+        // The restarted shell paints its banner after a full-screen erase. The kept rows have to
+        // outlive that erase: wait until the second banner is on screen, then look for them.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline
+            && restored.history_text().matches("Microsoft Windows").count() < 2
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let text = restored.history_text();
+        assert!(
+            text.contains("orion-history"),
+            "the restored pane kept its scrollback: {text:?}"
+        );
+        assert!(
+            text.matches("Microsoft Windows").count() >= 2,
+            "the new shell started: {text:?}"
+        );
+
+        // A fresh client gets the kept rows before the repaint, so it can scroll back to them.
+        let frames = Arc::new(Mutex::new(Vec::<String>::new()));
+        let collected = Arc::clone(&frames);
+        let sink: FrameSink = Arc::new(move |frame: Value| {
+            if let Some(data) = frame.get("data").and_then(Value::as_str) {
+                collected.lock().push(data.to_string());
+            }
+        });
+        restored
+            .attach("history-probe", sink, Role::Observe, 0, 0, true)
+            .expect("attach");
+        let replayed = frames.lock().join("");
+        assert!(
+            replayed.contains("orion-history"),
+            "attach replays the kept rows: {replayed:?}"
+        );
+
+        drop(restored);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
