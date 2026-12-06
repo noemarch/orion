@@ -74,6 +74,7 @@ pub struct RuntimeDaemon {
     _conn_ids: Arc<Mutex<Vec<String>>>,
     _registry_watcher: Box<dyn FnOnce() + Send>,
     accept_task: tokio::task::JoinHandle<()>,
+    history_task: tokio::task::JoinHandle<()>,
 }
 
 impl RuntimeDaemon {
@@ -184,6 +185,17 @@ impl RuntimeDaemon {
         });
 
         tokio::task::yield_now().await;
+        // Scrollback is flushed on a timer rather than only on a clean stop: the desktop app
+        // starts the daemon detached, so a rebuild or a kill must not take the last few seconds
+        // of output with it.
+        let history_engine = engine.clone();
+        let history_task = tokio::task::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                ticker.tick().await;
+                history_engine.save_histories();
+            }
+        });
         std::thread::sleep(std::time::Duration::from_millis(500));
         Ok(Self {
             session: session.to_string(),
@@ -194,6 +206,7 @@ impl RuntimeDaemon {
             _conn_ids: conn_ids,
             _registry_watcher: watcher_stop,
             accept_task,
+            history_task,
         })
     }
 
@@ -205,6 +218,7 @@ impl RuntimeDaemon {
     /// Stops serving. The terminals keep running.
     pub async fn shutdown(self) {
         self.accept_task.abort();
+        self.history_task.abort();
     }
 }
 
@@ -609,10 +623,15 @@ fn handle_request(
         "terminal-read" => {
             let pane_id = request.get("pane_id").and_then(Value::as_str).unwrap_or("");
             let lines = request.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
-            let text = registry
-                .get(pane_id)
-                .map(|t| t.read(lines))
-                .unwrap_or_default();
+            let text = match registry.get(pane_id) {
+                Some(terminal) => terminal.read(lines),
+                // The terminal has ended, or belonged to a previous daemon: the scrollback it left
+                // is still the answer to what it said.
+                None => registry
+                    .saved_history(pane_id)
+                    .map(|history| crate::history::tail(&history, lines).to_string())
+                    .unwrap_or_default(),
+            };
             Some(json!({ "text": text }))
         }
         "terminal-kill" => {
