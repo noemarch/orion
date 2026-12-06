@@ -247,6 +247,19 @@ impl Terminal {
         self.state.lock().screen.read_recent(lines, true).0
     }
 
+    /// The whole retained scrollback as plain text, oldest row first.
+    ///
+    /// This is what is saved when the daemon stops: the ring itself, not the visible window, so a
+    /// reader after a restart can go back further than the screen was tall. One row per line; the
+    /// wrap stays with the program's own width, as in [`Terminal::read`].
+    pub fn history(&self) -> String {
+        let mut state = self.state.lock();
+        state
+            .screen
+            .read_recent(crate::screen::SCROLLBACK_ROWS, false)
+            .0
+    }
+
     /// The program's own report of what it is doing, if it has reported.
     pub fn reported_status(&self) -> Option<ReportedStatus> {
         self.state.lock().reported
