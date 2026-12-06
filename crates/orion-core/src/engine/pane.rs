@@ -336,6 +336,35 @@ impl Pane {
         }
     }
 
+    /// The newest scrollback this pane holds, as plain text, oldest first.
+    ///
+    /// The grid is a rendering; this is what a reader wants when the pane is not on screen: what
+    /// the agent said, in order, without cursor moves or colours.
+    pub fn history_text(&self) -> String {
+        let mut state = self.state.lock();
+        state.screen.read_recent(crate::history::MAX_LINES, false).0
+    }
+
+    /// Puts text this pane said in an earlier life back into its scrollback.
+    ///
+    /// Called once, right after a spawn, before the new process writes: a restored pane shows
+    /// what it had said before it was closed. `\n` is widened to `\r\n` so each row starts at
+    /// column one, the way the program originally wrote it to a terminal.
+    ///
+    /// The new process starts with a full-screen erase, so the words cannot sit on the visible
+    /// grid: the last screenful would be gone before anyone read it. A blank screen's worth of
+    /// lines below them pushes every kept row into scrollback, where an erase cannot reach.
+    pub fn seed_history(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock();
+        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        state.screen.process(&text);
+        let rows = usize::from(state.screen.size().0).max(1);
+        state.screen.process(&"\r\n".repeat(rows));
+    }
+
     pub fn revision(&self) -> u64 {
         self.state.lock().screen.revision()
     }
@@ -396,6 +425,14 @@ impl Pane {
             }
         }
 
+        let history = state.screen.attach_history();
+        if !history.is_empty() {
+            (sink)(json!({
+                "type": "pty-data",
+                "pane_id": self.id,
+                "data": history,
+            }));
+        }
         let replay = state.screen.replay();
         (sink)(json!({
             "type": "pty-data",

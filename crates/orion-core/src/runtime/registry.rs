@@ -8,7 +8,7 @@
 //! or a refusal: there is no way to ask that skips the checks, because the checks live in the one
 //! place that starts a program.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -36,6 +36,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a status change waits before the records are written back. Bursts of agent status
 /// flips collapse into one write instead of one full serialize each.
 const PERSIST_DEBOUNCE: Duration = Duration::from_millis(1000);
+
+/// How many terminals from earlier runs the registry keeps on the table.
+///
+/// A record is small, but it is not free: it holds a screen and a scrollback beside it. The cap
+/// keeps a daemon that is restarted for months from growing a table of every terminal it ever ran.
+/// A record carries no time, so which ones survive is the id order the file was written in.
+const MAX_REMEMBERED: usize = 32;
 
 /// What the registry says about a terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +101,10 @@ struct Inner {
     limits: RuntimeLimits,
     /// Where the records and screens are written, if this registry keeps any.
     store: Option<RuntimeStore>,
+    /// The records the last run left that no live terminal answers to. They are memories, not
+    /// processes: [`Registry::list`] shows them and their scrollback can still be read, and the
+    /// next write keeps them for the run after this one.
+    restored: Mutex<Vec<TerminalInfo>>,
     terminals: Mutex<HashMap<String, Record>>,
     watchers: Mutex<Vec<(u64, Watcher)>>,
     next_watcher: AtomicU64,
@@ -129,8 +140,15 @@ impl Inner {
             return;
         };
         let _writing = self.writes.lock();
-        let infos = self.records();
-        let _ = store.save_terminals(&infos);
+        // The scrollback goes with the records: a terminal that has moved on has nothing left to
+        // write, and the one write here is what a restart reads back.
+        {
+            let terminals = self.terminals.lock();
+            for record in terminals.values() {
+                let _ = store.save_history(&record.info.id, &record.terminal.history());
+            }
+        }
+        let _ = store.save_terminals(&self.records());
     }
 
     /// Asks the background writer to persist after the debounce window, coalescing bursts of
@@ -143,17 +161,43 @@ impl Inner {
         }
     }
 
-    /// Every record in the table, in id order.
+    /// Every record on the table, live ones and remembered ones, in id order.
     fn records(&self) -> Vec<TerminalInfo> {
-        let mut infos = self
-            .terminals
-            .lock()
-            .values()
-            .map(|record| record.info.clone())
-            .collect::<Vec<_>>();
+        let mut infos = {
+            let terminals = self.terminals.lock();
+            terminals
+                .values()
+                .map(|record| record.info.clone())
+                .collect::<Vec<_>>()
+        };
+        let live: HashSet<String> = infos.iter().map(|info| info.id.clone()).collect();
+        infos.extend(
+            self.restored
+                .lock()
+                .iter()
+                .filter(|info| !live.contains(&info.id))
+                .cloned(),
+        );
         infos.sort_by(|left, right| left.id.cmp(&right.id));
         infos
     }
+}
+
+/// Reads the records the last run wrote onto the table.
+///
+/// At most [`MAX_REMEMBERED`] survive, and the files of the ones that do not are removed: a bounded
+/// table should not leave unbounded screens and scrollbacks behind. A record carries no time, so
+/// the cut is the id order the file was written in.
+fn remember_last_run(store: &RuntimeStore) -> Vec<TerminalInfo> {
+    let mut records = store.load_terminals();
+    records.sort_by(|left, right| left.id.cmp(&right.id));
+    if records.len() > MAX_REMEMBERED {
+        let excess = records.len() - MAX_REMEMBERED;
+        for forgotten in records.drain(..excess) {
+            let _ = store.forget(&forgotten.id);
+        }
+    }
+    records
 }
 
 /// Writes the records once changes stop for a debounce window, so a burst of status flips costs
@@ -185,13 +229,22 @@ impl Drop for Inner {
         let terminals = self.terminals.get_mut();
         for record in terminals.values() {
             let _ = store.save_screen(&record.info.id, &record.terminal.replay());
+            let _ = store.save_history(&record.info.id, &record.terminal.history());
         }
-        let mut infos = terminals
+        let mut terminals: Vec<TerminalInfo> = terminals
             .values()
             .map(|record| record.info.clone())
-            .collect::<Vec<_>>();
-        infos.sort_by(|left, right| left.id.cmp(&right.id));
-        let _ = store.save_terminals(&infos);
+            .collect();
+        let live: HashSet<String> = terminals.iter().map(|info| info.id.clone()).collect();
+        terminals.extend(
+            self.restored
+                .get_mut()
+                .iter()
+                .filter(|info| !live.contains(&info.id))
+                .cloned(),
+        );
+        terminals.sort_by(|left, right| left.id.cmp(&right.id));
+        let _ = store.save_terminals(&terminals);
     }
 }
 
@@ -239,9 +292,13 @@ impl Registry {
     /// The registry behind every constructor.
     fn build(limits: RuntimeLimits, store: Option<RuntimeStore>) -> Self {
         let (persist_wake, persist_rx) = mpsc::sync_channel::<()>(1);
+        // What the last run left comes onto the table before the first connection is served, so a
+        // reader that asks about a terminal that has ended finds its record and its scrollback.
+        let restored = store.as_ref().map(remember_last_run).unwrap_or_default();
         let inner = Arc::new(Inner {
             limits,
             store,
+            restored: Mutex::new(restored),
             terminals: Mutex::new(HashMap::new()),
             watchers: Mutex::new(Vec::new()),
             next_watcher: AtomicU64::new(0),
@@ -426,27 +483,40 @@ impl Registry {
     }
 
     /// What the registry says about the terminal with this id.
+    ///
+    /// A terminal that has ended is still on the table as a record, so its saved screen and
+    /// scrollback are reachable by the same id a reader used when it was running.
     pub fn info(&self, id: &str) -> Option<TerminalInfo> {
-        self.inner
+        if let Some(info) = self
+            .inner
             .terminals
             .lock()
             .get(id)
             .map(|record| record.info.clone())
+        {
+            return Some(info);
+        }
+        self.inner
+            .restored
+            .lock()
+            .iter()
+            .find(|info| info.id == id)
+            .cloned()
     }
 
-    /// Every terminal the registry holds.
+    /// Every terminal the table holds: the live ones and the records of the last run.
     ///
     /// Ordered by id, which is the order they started in: ids are handed out by a counter.
     pub fn list(&self) -> Vec<TerminalInfo> {
-        let mut infos = self
-            .inner
-            .terminals
-            .lock()
-            .values()
-            .map(|record| record.info.clone())
-            .collect::<Vec<_>>();
-        infos.sort_by(|left, right| left.id.cmp(&right.id));
-        infos
+        self.inner.records()
+    }
+
+    /// The scrollback of a terminal that is no longer running, if a previous daemon kept it.
+    ///
+    /// This is the memory behind a record: [`Registry::get`] is for a process, this is for what the
+    /// process printed before it went.
+    pub fn saved_history(&self, id: &str) -> Option<String> {
+        self.inner.store.as_ref()?.load_history(id)
     }
 
     /// The terminals started by the terminal with this id.
@@ -538,11 +608,13 @@ impl Registry {
             }
             doomed
         };
-        // The screen is saved while the terminal is still alive and still holds what the program
-        // last drew; killing it first would leave the reader with a screen nobody saw.
+        // The screen and the scrollback are saved while the terminal is still alive and still holds
+        // what the program last drew; killing it first would leave the reader with a screen nobody
+        // saw.
         for (id, terminal) in &doomed {
             if let Some(store) = self.inner.store.as_ref() {
                 let _ = store.save_screen(id, &terminal.replay());
+                let _ = store.save_history(id, &terminal.history());
             }
         }
         for (id, terminal) in doomed {
@@ -561,10 +633,11 @@ impl Registry {
         let Some(record) = self.inner.terminals.lock().remove(id) else {
             return Err(OrionError::Internal(format!("no such terminal: {id}")));
         };
-        // The last screen is kept before the record goes: a removed terminal is exactly the one a
-        // later reader can no longer ask about.
+        // The last screen and scrollback are kept before the record goes: a removed terminal is
+        // exactly the one a later reader can no longer ask about.
         if let Some(store) = self.inner.store.as_ref() {
             let _ = store.save_screen(&record.info.id, &record.terminal.replay());
+            let _ = store.save_history(&record.info.id, &record.terminal.history());
         }
         self.inner.persist();
         self.inner
@@ -1083,6 +1156,45 @@ mod tests {
 
         // Drop the registry before the directory: its shutdown writes the final records.
         drop(registry);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_restart_remembers_what_an_ended_terminal_said() {
+        let dir = temp_dir("history");
+        let store = RuntimeStore::at(dir.join("state"));
+        let registry = Registry::with_store(store.clone());
+        let info = create_in(&registry, &dir);
+
+        assert!(
+            wait_until(|| registry
+                .info(&info.id)
+                .is_some_and(|terminal| terminal.exited.is_some())),
+            "the printer ended"
+        );
+        drop(registry);
+
+        let history = store.load_history(&info.id).expect("the output was kept");
+        assert!(history.contains("ok"), "the kept history was {history:?}");
+
+        // The next registry has no process for this id, only its words: the record still lists,
+        // and the history is readable through the same path the daemon's `terminal-read` uses.
+        let reopened = Registry::with_store(store.clone());
+        assert!(
+            reopened
+                .list()
+                .iter()
+                .any(|terminal| terminal.id == info.id),
+            "the last run is listed: {:?}",
+            reopened.list()
+        );
+        assert_eq!(
+            reopened.saved_history(&info.id).as_deref(),
+            Some(history.as_str())
+        );
+        assert!(reopened.get(&info.id).is_none(), "there is no process");
+
+        drop(reopened);
         let _ = std::fs::remove_dir_all(dir);
     }
 

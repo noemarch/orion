@@ -1,9 +1,11 @@
 //! Where Orion keeps what must survive a restart.
 //!
-//! Three documents, one directory: `workspaces.json` (what was open and which agent ran where),
-//! `preferences.json` (the settings every window shares) and `devices.json` (paired phones, M3).
-//! Every write goes to a sibling temp file and is renamed over the old one, so a crash mid-write
-//! leaves the previous document intact instead of a half-written file the next start cannot read.
+//! Three documents and one directory, all under one data directory: `workspaces.json` (what was
+//! open and which agent ran where), `preferences.json` (the settings every window shares),
+//! `devices.json` (paired phones, M3), and `history/` (the newest scrollback of each pane, so a
+//! reopened pane still shows what its agent said). Every write goes to a sibling temp file and is
+//! renamed over the old one, so a crash mid-write leaves the previous document intact instead of a
+//! half-written file the next start cannot read.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -152,6 +154,9 @@ pub struct Store {
     dir: PathBuf,
 }
 
+/// The subdirectory that holds each pane's newest scrollback.
+const PANE_HISTORY: &str = "history";
+
 impl Default for Store {
     fn default() -> Self {
         Self::at(default_data_dir())
@@ -210,6 +215,44 @@ impl Store {
 
     pub fn save_preferences(&self, value: &Value) -> Result<()> {
         self.write("preferences.json", value)
+    }
+
+    /// Writes the scrollback a pane had, trimmed to the retained history.
+    ///
+    /// Trimming happens in [`crate::history::bounded`], the one place the cap lives, so no writer
+    /// can keep more than the reference does.
+    pub fn save_pane_history(&self, id: &str, history: &str) -> Result<()> {
+        let dir = self.dir.join(PANE_HISTORY);
+        fs::create_dir_all(&dir).map_err(|error| {
+            OrionError::Store(format!("failed to create {}: {error}", dir.display()))
+        })?;
+        let path = self.pane_history_path(id);
+        let temp = dir.join(format!("{}.tmp", crate::runtime::transport::sanitize(id)));
+        let kept = crate::history::bounded(history);
+        fs::write(&temp, kept.as_bytes()).map_err(|error| {
+            OrionError::Store(format!("failed to write {}: {error}", temp.display()))
+        })?;
+        fs::rename(&temp, &path).map_err(|error| {
+            OrionError::Store(format!("failed to replace {}: {error}", path.display()))
+        })?;
+        Ok(())
+    }
+
+    /// Reads the scrollback kept for a pane, trimmed again in case an older build kept more.
+    pub fn load_pane_history(&self, id: &str) -> Option<String> {
+        let text = fs::read_to_string(self.pane_history_path(id)).ok()?;
+        Some(crate::history::bounded(&text).to_string())
+    }
+
+    /// Drops the scrollback kept for a pane. A pane that is gone has no words to come back to.
+    pub fn forget_pane_history(&self, id: &str) {
+        let _ = fs::remove_file(self.pane_history_path(id));
+    }
+
+    fn pane_history_path(&self, id: &str) -> PathBuf {
+        self.dir
+            .join(PANE_HISTORY)
+            .join(format!("{}.txt", crate::runtime::transport::sanitize(id)))
     }
 
     /// One-shot import of predecessor client preferences into this store.
@@ -565,5 +608,60 @@ mod tests {
         }
         let _ = fs::remove_dir_all(home);
         let _ = fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn a_pane_history_survives_a_write_and_read() {
+        let dir = std::env::temp_dir().join(format!("orion-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let text = "first line\r\nsecond line\r\n";
+
+        store
+            .save_pane_history("pane-1", text)
+            .expect("the history is written");
+
+        assert_eq!(store.load_pane_history("pane-1").as_deref(), Some(text));
+        assert_eq!(store.load_pane_history("pane-missing"), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pane_history_is_trimmed_and_can_be_forgotten() {
+        let dir = std::env::temp_dir().join(format!("orion-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+        let text = (0..crate::history::MAX_LINES + 3)
+            .map(|row| format!("row {row}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        store
+            .save_pane_history("pane-2", &text)
+            .expect("the history is written");
+        let kept = store
+            .load_pane_history("pane-2")
+            .expect("the history reads");
+        assert_eq!(kept.lines().count(), crate::history::MAX_LINES);
+        assert_eq!(kept.lines().next(), Some("row 3"));
+
+        store.forget_pane_history("pane-2");
+        assert_eq!(store.load_pane_history("pane-2"), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_pane_id_cannot_escape_the_history_directory() {
+        let dir = std::env::temp_dir().join(format!("orion-store-{}", uuid::Uuid::new_v4()));
+        let store = Store::at(dir.clone());
+
+        store
+            .save_pane_history("../../escape", "words")
+            .expect("the history is written");
+
+        assert!(!dir.parent().expect("parent").join("escape.txt").exists());
+        assert_eq!(
+            store.load_pane_history("../../escape").as_deref(),
+            Some("words")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

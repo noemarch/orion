@@ -121,6 +121,12 @@ impl SessionState {
         self.session.read()
     }
 
+    /// A read that gives up instead of waiting, for work that must never stall behind a
+    /// structural change (a history flush, for one).
+    pub fn try_read(&self) -> Option<parking_lot::RwLockReadGuard<'_, Session>> {
+        self.session.try_read()
+    }
+
     /// Write access to the session (structural mutations inside handlers).
     pub fn write(&self) -> parking_lot::RwLockWriteGuard<'_, Session> {
         self.session.write()

@@ -450,6 +450,20 @@ async fn attach_verb(args: &[String]) -> Result<ExitCode, String> {
     let client = connect().await?;
     let info = terminal_info(&client, id)?;
     if let Some(code) = info.get("exited").and_then(Value::as_i64) {
+        // The scrollback outlives the process. Replay it before the notice, so a reader after a
+        // restart sees what the terminal said, exactly as a live attach would have shown it.
+        let answer = ask(
+            &client,
+            json!({
+                "type": "terminal-read",
+                "pane_id": id,
+                "lines": u64::try_from(orion_core::history::MAX_LINES).unwrap_or(u64::MAX),
+            }),
+        )?;
+        let text = answer.get("text").and_then(Value::as_str).unwrap_or("");
+        if !text.is_empty() {
+            println!("{text}");
+        }
         println!(
             "the terminal has already ended (exit {code}); use `orion-rt read {id} --lines 200` \
              to see what it said."

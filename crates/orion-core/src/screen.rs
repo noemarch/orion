@@ -379,6 +379,31 @@ impl ScreenState {
         repaint(&window, self.cursor_position(), offset)
     }
 
+    /// The scrollback a fresh client does not have yet, as bytes to feed before [`replay`](Self::replay).
+    ///
+    /// The rows are written oldest first, then a blank screen's worth of line breaks pushes them
+    /// past the client's own grid and into its scrollback, where scrolling can reach them. Only
+    /// what the pane keeps is sent, so an attach is bounded by the same caps as the history file.
+    pub fn attach_history(&self) -> String {
+        let screen_rows = usize::from(self.render.frame().size().0).max(1);
+        let scrollback = self.rows.len().saturating_sub(screen_rows);
+        if scrollback == 0 {
+            return String::new();
+        }
+        let mut rows = String::new();
+        for row in &self.rows[..scrollback] {
+            rows.push_str(&row.text);
+            rows.push_str("\r\n");
+        }
+        let rows = crate::history::bounded(&rows);
+        if rows.is_empty() {
+            return String::new();
+        }
+        let mut out = rows.to_string();
+        out.push_str(&"\r\n".repeat(screen_rows));
+        out
+    }
+
     /// Whether the live screen or history contains `needle` (case-insensitive).
     // PERF: full-ring clone, O(scrollback)
     pub fn contains(&self, needle: &str) -> bool {
