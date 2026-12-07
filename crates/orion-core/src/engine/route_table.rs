@@ -402,20 +402,70 @@ impl RouteTable {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             + 1;
-        let mut settings = preferences
-            .get("settings")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        // Keep every section the document already has: this request changes
+        // what it names (settings, a project override, keybindings, pins) and
+        // leaves the rest alone.
+        let mut next = preferences.as_object().cloned().unwrap_or_default();
+        next.insert("revision".to_string(), json!(revision));
         if let Some(change) = body.get("settings").and_then(Value::as_object) {
-            for (key, value) in change {
-                settings.insert(key.clone(), value.clone());
+            match body.get("project") {
+                Some(project) => {
+                    let Some(project) = project.as_str() else {
+                        return Err(api_error(
+                            400,
+                            "invalid_project",
+                            "The project must be a path string.",
+                        ));
+                    };
+                    let mut document = Value::Object(next.clone());
+                    let replace = body
+                        .get("replace")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let stored = if replace {
+                        crate::preferences::replace_override(&mut document, project, change)
+                    } else {
+                        crate::preferences::put_override(&mut document, project, change)
+                    };
+                    if !stored {
+                        return Err(api_error(
+                            400,
+                            "invalid_project",
+                            "The project path is empty or has control characters.",
+                        ));
+                    }
+                    next = document.as_object().cloned().unwrap_or_default();
+                }
+                None => {
+                    let settings = next
+                        .entry("settings".to_string())
+                        .or_insert_with(|| json!({}));
+                    if !settings.is_object() {
+                        *settings = json!({});
+                    }
+                    let settings = settings
+                        .as_object_mut()
+                        .expect("an object was just ensured");
+                    for (key, value) in change {
+                        settings.insert(key.clone(), value.clone());
+                    }
+                }
             }
         }
-        let mut next = json!({ "revision": revision, "settings": settings });
-        if let Some(pins) = body.get("pins") {
-            next["pins"] = pins.clone();
+        if let Some(keybindings) = body.get("keybindings") {
+            let Some(rules) = crate::preferences::sanitize_keybindings(keybindings) else {
+                return Err(api_error(
+                    400,
+                    "invalid_keybindings",
+                    "Keybindings must be an array of { key, command } rules.",
+                ));
+            };
+            next.insert("keybindings".to_string(), rules);
         }
+        if let Some(pins) = body.get("pins") {
+            next.insert("pins".to_string(), pins.clone());
+        }
+        let next = Value::Object(next);
         if let Err(error) = self.store.save_preferences(&next) {
             warn!("preferences not saved: {error}");
         }

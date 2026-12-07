@@ -682,7 +682,15 @@ impl OrionApp {
                 }
                 SidebarEvent::OpenSettings(opener) => {
                     let opener = opener.clone();
+                    let project = this
+                        .workspace_sidebar
+                        .read(cx)
+                        .workspaces()
+                        .iter()
+                        .find(|workspace| workspace.focused)
+                        .and_then(|workspace| workspace.cwd.clone());
                     this.settings.update(cx, |view, cx| {
+                        view.set_project(project, cx);
                         view.open_with_focus(opener);
                         cx.notify();
                     });
@@ -2656,20 +2664,87 @@ impl gpui_kit::AssetSource for ShellAssets {
 }
 
 pub fn register_search_shortcuts(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("/", FocusSidebarSearch, None),
-        KeyBinding::new("ctrl-k", FocusSidebarSearch, None),
-    ]);
+    bind_search_keys(cx, &[]);
+}
+
+/// The saved keybinding rules on top of the defaults. A rule naming the search
+/// command replaces both default keys; other commands are left to their own
+/// registration.
+pub fn register_saved_shortcuts(cx: &mut App, document: &Value) {
+    let rules = document
+        .get("keybindings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    bind_search_keys(cx, &rules);
+}
+
+/// The command id the search shortcut rules name.
+pub const FOCUS_SEARCH_COMMAND: &str = "sidebar.focusSearch";
+
+/// The keys the search command is bound to when nothing overrode it.
+pub const DEFAULT_SEARCH_KEYS: [&str; 2] = ["/", "ctrl-k"];
+
+/// Parse the settings field's comma-separated keys: trimmed, non-empty,
+/// de-duplicated, and capped so a pasted novel cannot flood the keymap.
+pub fn parse_search_keys(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in text.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+        if !keys.iter().any(|kept| kept == key) {
+            keys.push(key.to_string());
+        }
+        if keys.len() == MAX_SEARCH_KEYS {
+            break;
+        }
+    }
+    keys
+}
+
+const MAX_SEARCH_KEYS: usize = 8;
+
+/// The saved search keys, or the defaults when nothing overrode them.
+pub fn saved_search_keys(document: &Value) -> Vec<String> {
+    let rules: Vec<&Value> = document
+        .get("keybindings")
+        .and_then(Value::as_array)
+        .map(|rules| {
+            rules
+                .iter()
+                .filter(|rule| {
+                    rule.get("command").and_then(Value::as_str) == Some(FOCUS_SEARCH_COMMAND)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if rules.is_empty() {
+        return DEFAULT_SEARCH_KEYS
+            .iter()
+            .map(|key| key.to_string())
+            .collect();
+    }
+    rules
+        .iter()
+        .filter_map(|rule| rule.get("key").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+fn bind_search_keys(cx: &mut App, rules: &[Value]) {
+    for key in saved_search_keys(&json!({ "keybindings": rules })) {
+        // `KeyBinding` keeps its key for the process lifetime, and this runs
+        // once at startup with at most a handful of short keys.
+        let key: &'static str = Box::leak(key.into_boxed_str());
+        cx.bind_keys([KeyBinding::new(key, FocusSidebarSearch, None)]);
+    }
 }
 
 pub fn run() {
     gpui_kit::application().with_assets(ShellAssets).run(|cx| {
         gpui_kit::init(cx);
+        let document = Store::at(default_data_dir()).load_preferences();
+        let saved = document.get("settings").cloned();
         register_search_shortcuts(cx);
-        let saved = Store::at(default_data_dir())
-            .load_preferences()
-            .get("settings")
-            .cloned();
+        register_saved_shortcuts(cx, &document);
         let prefs = saved
             .as_ref()
             .map(crate::settings::Preferences::from_settings)
@@ -2726,6 +2801,24 @@ mod tests {
     use orion_core::runtime::{FrameConnection, PROTOCOL_VERSION};
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
+
+    #[::core::prelude::v1::test]
+    fn saved_search_keys_override_the_defaults() {
+        assert_eq!(
+            parse_search_keys(" / , ctrl-k ,, / "),
+            vec!["/".to_string(), "ctrl-k".to_string()]
+        );
+        let document = json!({ "keybindings": [
+            { "key": "ctrl-p", "command": FOCUS_SEARCH_COMMAND },
+            { "key": "ctrl-j", "command": "other.command" }
+        ]});
+        assert_eq!(saved_search_keys(&document), vec!["ctrl-p".to_string()]);
+        assert_eq!(
+            saved_search_keys(&json!({})),
+            vec!["/".to_string(), "ctrl-k".to_string()]
+        );
+        println!("QA keybindings: saved rules replace the default search keys");
+    }
 
     crate::orion_test!(
         fn the_pump_feeds_chunks_and_notifies_only_on_revision_change(

@@ -111,6 +111,75 @@ fn rest_responses_keep_the_field_names_the_client_reads() {
     let fetched = get(&engine, "/api/preferences");
     assert_eq!(fetched["settings"]["theme"], "dark");
 
+    // A project-scoped change lands in projectOverrides and leaves the
+    // environment setting alone; a reader resolves project > environment.
+    let (status, scoped) = engine.http(
+        "PUT",
+        "/api/preferences",
+        &json!({
+            "project": "C:/work/example",
+            "settings": { "theme": "light", "density": "compact" }
+        }),
+    );
+    assert_eq!(status, 200, "project preferences put failed: {scoped}");
+    assert_eq!(scoped["settings"]["theme"], "dark");
+    assert_eq!(
+        scoped["projectOverrides"]["C:/work/example"]["theme"],
+        "light"
+    );
+    let effective = orion_core::preferences::effective(&scoped, Some("C:/work/example"));
+    assert_eq!(effective["theme"], "light", "the project override wins");
+    assert_eq!(effective["density"], "compact");
+    let (status, refused) = engine.http(
+        "PUT",
+        "/api/preferences",
+        &json!({ "project": " ", "settings": { "theme": "light" } }),
+    );
+    assert_eq!(status, 400, "an unusable project key is refused: {refused}");
+    let (status, bound) = engine.http(
+        "PUT",
+        "/api/preferences",
+        &json!({ "keybindings": [
+            { "key": "mod+g", "command": "terminal.toggle" },
+            { "key": "", "command": "junk" }
+        ] }),
+    );
+    assert_eq!(status, 200, "keybindings put failed: {bound}");
+    assert_eq!(
+        bound["keybindings"],
+        json!([ { "key": "mod+g", "command": "terminal.toggle" } ])
+    );
+    let fetched = get(&engine, "/api/preferences");
+    assert_eq!(
+        fetched["settings"]["theme"], "dark",
+        "the environment setting is untouched by a project override"
+    );
+    assert_eq!(
+        fetched["projectOverrides"]["C:/work/example"]["theme"],
+        "light"
+    );
+    // A replace keeps only what the project scope wrote: the theme override
+    // goes away and the project inherits the environment's dark again.
+    let (status, replaced) = engine.http(
+        "PUT",
+        "/api/preferences",
+        &json!({
+            "project": "C:/work/example",
+            "replace": true,
+            "settings": { "density": "comfortable" }
+        }),
+    );
+    assert_eq!(status, 200, "project replace failed: {replaced}");
+    assert_eq!(
+        replaced["projectOverrides"]["C:/work/example"],
+        json!({ "density": "comfortable" })
+    );
+    let effective = orion_core::preferences::effective(&replaced, Some("C:/work/example"));
+    assert_eq!(
+        effective["theme"], "dark",
+        "the replaced key inherits again"
+    );
+
     let access = get(&engine, "/api/access");
     assert_fields(
         &access,
