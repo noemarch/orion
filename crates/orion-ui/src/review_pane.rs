@@ -12,7 +12,9 @@
 //! function decides, so the row geometry is testable without a window.
 
 use crate::diff_view::{diff_line_numbers, no_counts_label, ChangesView, DiffLine, PatchKind};
-use crate::files_entities::{RepoDiffFile, RepoDiffFileList, RepoDiffFilePatch, RepoDiffStatus};
+use crate::files_entities::{
+    RepoDiffFile, RepoDiffFileList, RepoDiffFilePatch, RepoDiffScope, RepoDiffStatus,
+};
 use crate::theme::Theme;
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -625,12 +627,13 @@ impl ReviewPane {
     fn render_body(
         &self,
         list: Option<&RepoDiffFileList>,
-        files: &[RepoDiffFile],
         patch: Option<&RepoDiffFilePatch>,
+        scope: RepoDiffScope,
         load: PatchLoad<'_>,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let files: &[RepoDiffFile] = list.map(|list| list.files.as_slice()).unwrap_or(&[]);
         let scale = theme.density_scale();
         let active = active_index(patch, files, self.selected);
         let mut content = div()
@@ -659,13 +662,18 @@ impl ReviewPane {
                 );
             }
             (None, Some(_)) => {
+                let copy = match scope {
+                    RepoDiffScope::Commit => "Nothing changed between these commits.",
+                    RepoDiffScope::Staged => "Nothing staged — the index matches HEAD.",
+                    RepoDiffScope::Workspace => "Nothing changed — the working tree is clean.",
+                };
                 content = content.child(
                     div()
                         .id("review-empty")
                         .debug_selector(|| "review-empty".to_string())
                         .text_size(px(theme.font_ui_body()))
                         .text_color(theme.token_text_muted())
-                        .child("Nothing changed — the working tree is clean."),
+                        .child(copy),
                 );
                 return content;
             }
@@ -924,6 +932,7 @@ impl Render for ReviewPane {
         let error = changes.patch_error();
         let base = changes.base();
         let head = changes.head();
+        let scope = changes.scope();
         let files: &[RepoDiffFile] = list.map(|list| list.files.as_slice()).unwrap_or(&[]);
         let active = active_index(patch, files, self.selected);
         let label = header_label(list, base, head);
@@ -952,8 +961,8 @@ impl Render for ReviewPane {
                     .track_scroll(&self.scroll)
                     .child(self.render_body(
                         list,
-                        files,
                         patch,
+                        scope,
                         PatchLoad { pending, error },
                         &theme,
                         cx,
@@ -1301,8 +1310,8 @@ mod tests {
                 pane.update(cx, |p, cx| {
                     p.render_body(
                         Some(&list),
-                        &list.files,
                         None,
+                        RepoDiffScope::Workspace,
                         PatchLoad {
                             pending: false,
                             error: None,

@@ -14,8 +14,8 @@
 use crate::diff_view::ChangesView;
 use crate::files_entities::{url_encode, RepoDiffRepository, RepoDiffScope};
 use crate::source_control_entities::{
-    count_label, primary_action, PrimaryAction, SourceControlArea, SourceControlState,
-    SourceControlStatus,
+    count_label, primary_action, BranchCompare, CommitHistory, PrimaryAction, PullRequestView,
+    SourceControlArea, SourceControlState, SourceControlStatus,
 };
 use crate::theme::{Theme, TOUCH_TARGET_PX};
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -68,6 +68,11 @@ fn header_identity(repo: &RepoDiffRepository) -> String {
     }
 }
 
+/// A commit hash shortened for the narrow column; never splits a character.
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
 /// The unavailable sentence. Raw git stderr is accurate but reads like a crash,
 /// so a tool-shaped failure is replaced with one plain sentence; copy that is
 /// already plain, such as `No repository`, passes through untouched.
@@ -98,6 +103,12 @@ fn header_identity_or_none(status: &SourceControlStatus) -> Option<String> {
 }
 const ACTION_ERROR: &str = "That change could not be made.";
 const PR_DRAFT_ERROR: &str = "Add a base branch, a title and a body first.";
+const HISTORY_ERROR: &str = "Couldn't read the commit history.";
+const COMPARE_ERROR: &str = "Couldn't compare with that base branch.";
+const PR_ERROR: &str = "Couldn't load the pull request.";
+/// How many commits the panel asks for. The server caps at 100; the panel
+/// shows the newest 20, enough to orient without turning the column into a log.
+const HISTORY_LIMIT: usize = 20;
 
 /// The explicit Create PR values the reader typed. No field is derived from
 /// the repository, so `gh pr create` only ever receives words the reader wrote.
@@ -179,6 +190,32 @@ pub struct SourceControl {
     base: Entity<InputState>,
     pr_title: Entity<InputState>,
     pr_body: Entity<InputState>,
+    /// The base branch named for a branch comparison. It is a read, never a
+    /// mutation, and only the Compare click reads it.
+    compare_base: Entity<InputState>,
+    /// The newest commits the server returned, for the commit list.
+    history: Option<CommitHistory>,
+    history_error: Option<String>,
+    history_pending: bool,
+    history_loading: bool,
+    last_history_body: Option<String>,
+    /// How the checked-out branch sits against the base the reader named.
+    compare: Option<BranchCompare>,
+    compare_error: Option<String>,
+    compare_pending: bool,
+    compare_loading: bool,
+    /// Set by the Compare click so a successful answer also shows its diff;
+    /// a background refresh of an existing compare does not steal the column.
+    compare_apply: bool,
+    last_compare_body: Option<String>,
+    /// The read-only PR view. `pr_url` is a link the Create PR answer named
+    /// before the full view arrived, so the link is visible either way.
+    pr: Option<PullRequestView>,
+    pr_url: Option<String>,
+    pr_error: Option<String>,
+    pr_pending: bool,
+    pr_loading: bool,
+    last_pr_body: Option<String>,
     _message_subscription: Subscription,
     _changes_subscription: Subscription,
     _pr_subscriptions: Vec<Subscription>,
@@ -199,8 +236,18 @@ impl SourceControl {
         let base = cx.new(|cx| InputState::new(window, cx).placeholder("Base branch"));
         let pr_title = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
         let pr_body = cx.new(|cx| InputState::new(window, cx).placeholder("PR body"));
+        let compare_base =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Compare with base"));
         let base_subscription = cx.subscribe(
             &base,
+            |_this, _input: Entity<InputState>, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let compare_subscription = cx.subscribe(
+            &compare_base,
             |_this, _input: Entity<InputState>, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -236,9 +283,32 @@ impl SourceControl {
             base,
             pr_title,
             pr_body,
+            compare_base,
+            history: None,
+            history_error: None,
+            history_pending: false,
+            history_loading: false,
+            last_history_body: None,
+            compare: None,
+            compare_error: None,
+            compare_pending: false,
+            compare_loading: false,
+            compare_apply: false,
+            last_compare_body: None,
+            pr: None,
+            pr_url: None,
+            pr_error: None,
+            pr_pending: false,
+            pr_loading: false,
+            last_pr_body: None,
             _message_subscription: message_subscription,
             _changes_subscription: changes_subscription,
-            _pr_subscriptions: vec![base_subscription, title_subscription, body_subscription],
+            _pr_subscriptions: vec![
+                base_subscription,
+                title_subscription,
+                body_subscription,
+                compare_subscription,
+            ],
         }
     }
 
@@ -250,11 +320,13 @@ impl SourceControl {
         self.refresh(cx);
     }
 
-    /// Ask for fresh status. A GET only; the draft stays where the reader put
-    /// it and no git action runs.
+    /// Ask for fresh status and commit history. Two GETs only; the draft stays
+    /// where the reader put it and no git action runs.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.pending = true;
+        self.history_pending = true;
         self.pump_refresh(cx);
+        self.pump_history(cx);
     }
 
     /// A socket came back. It is the same non-mutating refresh as `refresh`.
@@ -308,10 +380,166 @@ impl SourceControl {
         .detach();
     }
 
-    /// Clear a failure and ask again. Still a GET only.
+    /// Spawn the commit-history GET. It is a local `git log`; the panel asks
+    /// for it on attach and after an action, never on a timer.
+    fn pump_history(&mut self, cx: &mut Context<Self>) {
+        if !self.history_pending || self.history_loading {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.history_pending = false;
+        self.history_loading = true;
+        let path = format!(
+            "/api/git/history?pane_id={}&limit={HISTORY_LIMIT}",
+            url_encode(&self.pane_id)
+        );
+        cx.spawn(async move |view, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { engine.http("GET", &path, &Value::Null) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.history_loading = false;
+                let (code, body) = answer;
+                if code != 200 {
+                    view.history_error = Some(HISTORY_ERROR.to_string());
+                    cx.notify();
+                    return;
+                }
+                let encoded = body.to_string();
+                if view.last_history_body.as_deref() == Some(encoded.as_str()) {
+                    view.history_error = None;
+                    cx.notify();
+                    return;
+                }
+                view.last_history_body = Some(encoded);
+                match CommitHistory::parse(&body) {
+                    Ok(history) => {
+                        view.history = Some(history);
+                        view.history_error = None;
+                    }
+                    Err(_) => view.history_error = Some(HISTORY_ERROR.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Spawn the branch-comparison GET. The answer is applied to the diff only
+    /// when the reader clicked Compare; a refresh keeps the current view.
+    fn pump_compare(&mut self, cx: &mut Context<Self>) {
+        if !self.compare_pending || self.compare_loading {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.compare_pending = false;
+        self.compare_loading = true;
+        let base = self.compare_base.read(cx).value().trim().to_string();
+        let mut path = format!("/api/git/compare?pane_id={}", url_encode(&self.pane_id));
+        if !base.is_empty() {
+            path.push_str(&format!("&base={}", url_encode(&base)));
+        }
+        cx.spawn(async move |view, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { engine.http("GET", &path, &Value::Null) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.compare_loading = false;
+                let (code, body) = answer;
+                if code != 200 {
+                    view.compare_error = Some(COMPARE_ERROR.to_string());
+                    view.compare_apply = false;
+                    cx.notify();
+                    return;
+                }
+                let encoded = body.to_string();
+                if view.last_compare_body.as_deref() == Some(encoded.as_str()) {
+                    view.compare_error = None;
+                    cx.notify();
+                    return;
+                }
+                view.last_compare_body = Some(encoded);
+                match BranchCompare::parse(&body) {
+                    Ok(compare) => {
+                        view.compare_error = compare.unavailable.clone();
+                        if view.compare_apply {
+                            view.compare_apply = false;
+                            if let (Some(merge_base), Some(head)) =
+                                (compare.merge_base.clone(), compare.head_sha.clone())
+                            {
+                                view.changes.update(cx, |changes, cx| {
+                                    changes.show_commit_range(&merge_base, &head, cx);
+                                });
+                                cx.emit(SourceControlEvent::RevealDiff);
+                            }
+                        }
+                        view.compare = Some(compare);
+                    }
+                    Err(_) => view.compare_error = Some(COMPARE_ERROR.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Spawn the read-only PR GET. This reaches GitHub through `gh`, so it only
+    /// runs when the reader clicked Load PR (or Create PR just succeeded).
+    fn pump_pr(&mut self, cx: &mut Context<Self>) {
+        if !self.pr_pending || self.pr_loading {
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        self.pr_pending = false;
+        self.pr_loading = true;
+        let path = format!("/api/git/pr?pane_id={}", url_encode(&self.pane_id));
+        cx.spawn(async move |view, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { engine.http("GET", &path, &Value::Null) })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.pr_loading = false;
+                let (code, body) = answer;
+                if code != 200 {
+                    view.pr_error = Some(PR_ERROR.to_string());
+                    cx.notify();
+                    return;
+                }
+                let encoded = body.to_string();
+                if view.last_pr_body.as_deref() == Some(encoded.as_str()) {
+                    view.pr_error = None;
+                    cx.notify();
+                    return;
+                }
+                view.last_pr_body = Some(encoded);
+                match PullRequestView::parse(&body) {
+                    Ok(pr) => {
+                        if !pr.url.is_empty() {
+                            view.pr_url = Some(pr.url.clone());
+                        }
+                        view.pr = Some(pr);
+                        view.pr_error = None;
+                    }
+                    Err(_) => view.pr_error = Some(PR_ERROR.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn retry(&mut self, cx: &mut Context<Self>) {
         self.error = None;
-        self.refresh(cx);
+        self.pending = true;
+        self.pump_refresh(cx);
     }
 
     /// The only mutation seam. Called from click handlers and nowhere else.
@@ -319,14 +547,24 @@ impl SourceControl {
         let Some(engine) = self.engine.clone() else {
             return;
         };
+        let creates_pr = path == "/api/git/create-pr";
         cx.spawn(async move |view, cx| {
             let answer = cx
                 .background_executor()
                 .spawn(async move { engine.http("POST", path, &body) })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                let (code, _) = answer;
+                let (code, body) = answer;
                 if code == 200 {
+                    if creates_pr {
+                        if let Some(url) = body.get("url").and_then(Value::as_str) {
+                            view.pr_url = Some(url.to_string());
+                            // The reader already asked GitHub to create it; reading
+                            // it back is the same explicit action, not a timer.
+                            view.pr_pending = true;
+                            view.pump_pr(cx);
+                        }
+                    }
                     view.error = None;
                     view.refresh(cx);
                 } else {
@@ -354,6 +592,44 @@ impl SourceControl {
             cx.notify();
         });
         cx.emit(SourceControlEvent::RevealDiff);
+        cx.notify();
+    }
+
+    /// Show one commit as a two-commit diff. `sha^` names its first parent;
+    /// the history list has already resolved the hash, so no ref is parsed here.
+    fn select_commit(&mut self, sha: String, cx: &mut Context<Self>) {
+        if sha.is_empty() {
+            return;
+        }
+        let base = format!("{sha}^");
+        self.changes.update(cx, |view, cx| {
+            view.show_commit_range(&base, &sha, cx);
+        });
+        cx.emit(SourceControlEvent::RevealDiff);
+        cx.notify();
+    }
+
+    /// Ask for the branch comparison the reader named and, on success, show its
+    /// diff. An empty base is an explicit local error, never a guessed branch.
+    fn compare_now(&mut self, cx: &mut Context<Self>) {
+        if self.compare_base.read(cx).value().trim().is_empty() {
+            self.compare_error = Some("Type a base branch first.".to_string());
+            cx.notify();
+            return;
+        }
+        self.compare_error = None;
+        self.compare_pending = true;
+        self.compare_apply = true;
+        self.pump_compare(cx);
+        cx.notify();
+    }
+
+    /// Read the current branch's pull request. This is the only PR read, and it
+    /// is always an explicit click; no lifecycle event reaches GitHub.
+    fn load_pr(&mut self, cx: &mut Context<Self>) {
+        self.pr_error = None;
+        self.pr_pending = true;
+        self.pump_pr(cx);
         cx.notify();
     }
 
@@ -631,6 +907,399 @@ impl SourceControl {
             )
     }
 
+    fn render_pr(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+        let pr = self.pr.clone();
+        let link = pr
+            .as_ref()
+            .map(|pr| pr.url.clone())
+            .filter(|url| !url.is_empty())
+            .or_else(|| self.pr_url.clone());
+        let error = self.pr_error.clone();
+        let loading = self.pr_loading;
+        let has_pr = pr.is_some();
+        let mut section = div()
+            .id("source-control-pr-section")
+            .debug_selector(|| "source-control-pr-section".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(theme.space_1()))
+            .px(px(theme.space_4()))
+            .pt(px(theme.space_3()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0 * theme.density_scale()))
+                            .text_color(theme.token_text_dim())
+                            .child("PULL REQUEST"),
+                    )
+                    .child(
+                        Button::new("source-control-load-pr")
+                            .debug_selector(|| "source-control-load-pr".to_string())
+                            .secondary()
+                            .label(if has_pr { "Reload PR" } else { "Load PR" })
+                            .disabled(loading)
+                            .h(px(TOUCH_TARGET_PX))
+                            .min_h(px(TOUCH_TARGET_PX))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_pr(cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if loading {
+            section = section.child(
+                div()
+                    .id("source-control-pr-pending")
+                    .debug_selector(|| "source-control-pr-pending".to_string())
+                    .text_size(px(theme.font_ui_secondary()))
+                    .text_color(theme.token_text_muted())
+                    .child("Reading the pull request…"),
+            );
+        }
+        if let Some(url) = link {
+            let target = url.clone();
+            section = section.child(
+                Button::new("source-control-pr-link")
+                    .debug_selector(|| "source-control-pr-link".to_string())
+                    .text()
+                    .w_full()
+                    .min_h(px(TOUCH_TARGET_PX))
+                    .px(px(theme.space_2()))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme.font_ui_secondary()))
+                            .text_color(theme.token_accent())
+                            .child(url),
+                    )
+                    .on_click(move |_, _window, app| app.open_url(&target)),
+            );
+        }
+        if let Some(pr) = pr {
+            section = section
+                .child(
+                    div()
+                        .id("source-control-pr-state")
+                        .debug_selector(|| "source-control-pr-state".to_string())
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(if pr.state.eq_ignore_ascii_case("open") {
+                            theme.token_accent()
+                        } else {
+                            theme.token_text_muted()
+                        })
+                        .child(pr.state_label()),
+                )
+                .child(
+                    div()
+                        .id("source-control-pr-title")
+                        .debug_selector(|| "source-control-pr-title".to_string())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(theme.font_ui_body()))
+                        .text_color(theme.text_primary())
+                        .child(if pr.title.is_empty() {
+                            "(untitled pull request)".to_string()
+                        } else {
+                            pr.title.clone()
+                        }),
+                )
+                .child(
+                    div()
+                        .id("source-control-pr-branches")
+                        .debug_selector(|| "source-control-pr-branches".to_string())
+                        .w_full()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_muted())
+                        .child(format!("{} · by {}", pr.branches(), pr.author)),
+                )
+                .child(
+                    div()
+                        .id("source-control-pr-checks")
+                        .debug_selector(|| "source-control-pr-checks".to_string())
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_muted())
+                        .child(format!(
+                            "{} · {} comments",
+                            pr.checks_label(),
+                            pr.comments.len()
+                        )),
+                );
+            if !pr.body.is_empty() {
+                let body = if pr.body.chars().count() > 600 {
+                    format!("{}…", pr.body.chars().take(600).collect::<String>())
+                } else {
+                    pr.body.clone()
+                };
+                section = section.child(
+                    div()
+                        .id("source-control-pr-body")
+                        .debug_selector(|| "source-control-pr-body".to_string())
+                        .w_full()
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_muted())
+                        .child(body),
+                );
+            }
+        }
+        if let Some(message) = error {
+            section = section.child(
+                div()
+                    .id("source-control-pr-error")
+                    .debug_selector(|| "source-control-pr-error".to_string())
+                    .text_size(px(theme.font_ui_secondary()))
+                    .text_color(theme.diff_remove_text())
+                    .child(message),
+            );
+        }
+        section
+    }
+
+    fn render_compare(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+        let compare = self.compare.clone();
+        let error = self.compare_error.clone();
+        let loading = self.compare_loading;
+        let mut section = div()
+            .id("source-control-compare")
+            .debug_selector(|| "source-control-compare".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(theme.space_1()))
+            .px(px(theme.space_4()))
+            .pt(px(theme.space_3()))
+            .child(
+                div()
+                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_color(theme.token_text_dim())
+                    .child("COMPARE WITH BASE"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(theme.space_2()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Input::new(&self.compare_base)),
+                    )
+                    .child(
+                        Button::new("source-control-compare-button")
+                            .debug_selector(|| "source-control-compare-button".to_string())
+                            .secondary()
+                            .label("Compare")
+                            .disabled(loading)
+                            .h(px(TOUCH_TARGET_PX))
+                            .min_h(px(TOUCH_TARGET_PX))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.compare_now(cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if loading {
+            section = section.child(
+                div()
+                    .id("source-control-compare-pending")
+                    .debug_selector(|| "source-control-compare-pending".to_string())
+                    .text_size(px(theme.font_ui_secondary()))
+                    .text_color(theme.token_text_muted())
+                    .child("Comparing branches…"),
+            );
+        }
+        if let Some(compare) = compare {
+            let base = compare.base.clone().unwrap_or_else(|| "base".to_string());
+            let merge = compare
+                .merge_base
+                .as_deref()
+                .map(short_hash)
+                .unwrap_or_else(|| "no merge base".to_string());
+            section = section.child(
+                div()
+                    .id("source-control-compare-summary")
+                    .debug_selector(|| "source-control-compare-summary".to_string())
+                    .flex()
+                    .flex_col()
+                    .gap(px(theme.space_1()))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(theme.font_ui_secondary()))
+                            .text_color(theme.text_primary())
+                            .child(format!("{base} ← {}", compare.summary())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(theme.font_ui_secondary()))
+                            .text_color(theme.token_text_muted())
+                            .child(format!("merge base {merge}")),
+                    ),
+            );
+        }
+        if let Some(message) = error {
+            section = section.child(
+                div()
+                    .id("source-control-compare-error")
+                    .debug_selector(|| "source-control-compare-error".to_string())
+                    .text_size(px(theme.font_ui_secondary()))
+                    .text_color(theme.diff_remove_text())
+                    .child(message),
+            );
+        }
+        section
+    }
+
+    fn render_commits(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+        let history = self.history.clone();
+        let error = self.history_error.clone();
+        let mut section = div()
+            .id("source-control-commits")
+            .debug_selector(|| "source-control-commits".to_string())
+            .flex()
+            .flex_col()
+            .gap(px(theme.space_1()))
+            .px(px(theme.space_3()))
+            .pt(px(theme.space_3()))
+            .child(
+                div()
+                    .px(px(theme.space_1()))
+                    .pb(px(theme.space_1()))
+                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_color(theme.token_text_dim())
+                    .child("COMMITS"),
+            );
+        if let Some(history) = history {
+            if let Some(reason) = history.unavailable_copy() {
+                section = section.child(
+                    div()
+                        .px(px(theme.space_1()))
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_muted())
+                        .child(reason.to_string()),
+                );
+            } else if history.commits.is_empty() {
+                section = section.child(
+                    div()
+                        .id("source-control-commits-empty")
+                        .debug_selector(|| "source-control-commits-empty".to_string())
+                        .px(px(theme.space_1()))
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_muted())
+                        .child("No commits yet."),
+                );
+            } else {
+                for commit in history.commits.iter().take(10) {
+                    let sha = commit.sha.clone();
+                    let short = commit.short_sha().to_string();
+                    let debug = format!("source-control-commit:{sha}");
+                    let subject = if commit.subject.is_empty() {
+                        "(no subject)".to_string()
+                    } else {
+                        commit.subject.clone()
+                    };
+                    let date = commit.date.chars().take(10).collect::<String>();
+                    let meta = if date.is_empty() {
+                        commit.author.clone()
+                    } else {
+                        format!("{} · {date}", commit.author)
+                    };
+                    section = section.child(
+                        Button::new(ElementId::Name(
+                            format!("source-control-commit:{sha}").into(),
+                        ))
+                        .debug_selector(move || debug.clone())
+                        .text()
+                        .w_full()
+                        .min_h(px(TOUCH_TARGET_PX))
+                        .px(px(theme.space_2()))
+                        .rounded_md()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .w_full()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(theme.space_2()))
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_size(px(theme.font_mono()))
+                                                .text_color(theme.token_text_muted())
+                                                .child(short),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(theme.font_ui_secondary()))
+                                                .text_color(theme.text_primary())
+                                                .child(subject),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(theme.font_ui_secondary()))
+                                        .text_color(theme.token_text_muted())
+                                        .child(meta),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_commit(sha.clone(), cx);
+                            cx.notify();
+                        })),
+                    );
+                }
+                if history.truncated {
+                    section = section.child(
+                        div()
+                            .px(px(theme.space_1()))
+                            .text_size(px(theme.font_ui_secondary()))
+                            .text_color(theme.token_text_muted())
+                            .child(format!(
+                                "Newest {} of {}",
+                                history.commits.len(),
+                                history.total.unwrap_or(history.commits.len() as u64)
+                            )),
+                    );
+                }
+            }
+        }
+        if let Some(message) = error {
+            section = section.child(
+                div()
+                    .id("source-control-commits-error")
+                    .debug_selector(|| "source-control-commits-error".to_string())
+                    .px(px(theme.space_1()))
+                    .text_size(px(theme.font_ui_secondary()))
+                    .text_color(theme.diff_remove_text())
+                    .child(message),
+            );
+        }
+        section
+    }
+
     fn render_rows(
         &self,
         status: &SourceControlStatus,
@@ -724,6 +1393,9 @@ impl SourceControl {
 impl Render for SourceControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.pump_refresh(cx);
+        self.pump_history(cx);
+        self.pump_compare(cx);
+        self.pump_pr(cx);
         let theme = Theme::current();
         let status = self.status.clone().unwrap_or_default();
         let identity = header_identity_or_none(&status);
@@ -822,6 +1494,14 @@ impl Render for SourceControl {
                         },
                     )
                     .when(
+                        error.is_none() && !pending && status.has_repository(),
+                        |body| {
+                            body.child(self.render_pr(&theme, cx))
+                                .child(self.render_compare(&theme, cx))
+                                .child(self.render_commits(&theme, cx))
+                        },
+                    )
+                    .when(
                         error.is_none()
                             && !pending
                             && status.unavailable_copy().is_none()
@@ -868,8 +1548,67 @@ mod tests {
     struct FixtureRuntime {
         status_code: u16,
         status_body: Value,
+        history_body: Value,
+        compare_body: Value,
+        pr_body: Value,
         post_code: u16,
         calls: Arc<Mutex<Vec<FixtureCall>>>,
+    }
+
+    /// The terminal surface the fixture never uses: the diff reads only need a
+    /// runtime, not a live pane.
+    struct FixturePane;
+
+    impl PaneHandle for FixturePane {
+        fn id(&self) -> &str {
+            "p1"
+        }
+
+        fn cwd(&self) -> &std::path::Path {
+            std::path::Path::new(".")
+        }
+
+        fn write(&self, _data: &str) -> orion_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn keys(&self, _keys: &[String]) -> orion_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn interrupt(&self) -> orion_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn resize(&self, _cols: u16, _rows: u16) -> orion_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn clear(&self) {}
+
+        fn status(&self) -> orion_core::protocol::AgentStatus {
+            orion_core::protocol::AgentStatus::Idle
+        }
+
+        fn prompt(&self) -> Option<orion_core::prompt::DetectedPrompt> {
+            None
+        }
+
+        fn attach(
+            &self,
+            _connection: &str,
+            _sink: FrameSink,
+            _role: orion_core::engine::pane::Role,
+            _cols: u16,
+            _rows: u16,
+            _keep_size: bool,
+        ) -> orion_core::error::Result<()> {
+            Ok(())
+        }
+
+        fn detach(&self, _connection: &str) {}
+
+        fn detach_all(&self, _connection: &str) {}
     }
 
     impl Runtime for FixtureRuntime {
@@ -889,6 +1628,15 @@ mod tests {
                 } else {
                     (self.status_code, Value::Null)
                 };
+            }
+            if method == "GET" && path.starts_with("/api/git/history") {
+                return (200, self.history_body.clone());
+            }
+            if method == "GET" && path.starts_with("/api/git/compare") {
+                return (200, self.compare_body.clone());
+            }
+            if method == "GET" && path.starts_with("/api/git/pr") {
+                return (200, self.pr_body.clone());
             }
             if method == "POST" && path.starts_with("/api/git/") {
                 return (self.post_code, json!({ "ok": self.post_code == 200 }));
@@ -984,15 +1732,58 @@ mod tests {
         status_body: Value,
         post_code: u16,
     ) -> Fixture<'_> {
+        let repository = status_body
+            .get("repository")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let history_body = json!({
+            "repository": repository,
+            "commits": [],
+            "total": 0,
+            "truncated": false,
+            "unavailable": null,
+            "limits": { "max_commits": 100 },
+        });
+        fixture_with_git(
+            cx,
+            status_code,
+            status_body,
+            post_code,
+            history_body,
+            Value::Null,
+            Value::Null,
+        )
+    }
+
+    fn fixture_with_git(
+        cx: &mut gpui_kit::TestAppContext,
+        status_code: u16,
+        status_body: Value,
+        post_code: u16,
+        history_body: Value,
+        compare_body: Value,
+        pr_body: Value,
+    ) -> Fixture<'_> {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runtime: Arc<dyn Runtime> = Arc::new(FixtureRuntime {
             status_code,
             status_body,
+            history_body,
+            compare_body,
+            pr_body,
             post_code,
             calls: calls.clone(),
         });
+        let changes_runtime = runtime.clone();
         let (root, cx) = cx.add_window_view(|window, cx| {
             let changes = cx.new(ChangesView::new);
+            changes.update(cx, |view, _cx| {
+                view.attach(
+                    changes_runtime.clone(),
+                    Arc::new(FixturePane),
+                    "p1".to_string(),
+                );
+            });
             let view = cx.new(|panel_cx| SourceControl::new(changes.clone(), window, panel_cx));
             SourceControlRoot { view }
         });
@@ -1011,6 +1802,16 @@ mod tests {
             .expect("calls lock")
             .iter()
             .filter(|(method, _, _)| method == "POST")
+            .map(|(_, path, _)| path.clone())
+            .collect()
+    }
+
+    fn gets(calls: &Arc<Mutex<Vec<FixtureCall>>>) -> Vec<String> {
+        calls
+            .lock()
+            .expect("calls lock")
+            .iter()
+            .filter(|(method, _, _)| method == "GET")
             .map(|(_, path, _)| path.clone())
             .collect()
     }
@@ -1879,4 +2680,221 @@ mod tests {
         assert!(action_request(PrimaryAction::None, "p1", "", PrDraft::default()).is_none());
         println!("QA action mapping: seven states, None and a blank PR draft send nothing");
     }
+
+    crate::orion_test!(
+        fn commit_history_and_branch_compare_open_the_review_diff(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let repository = json!({
+                "root": "/repo",
+                "branch": "feature",
+                "head": "abc1234",
+                "detached": false,
+                "unborn": false,
+            });
+            let history = json!({
+                "repository": repository,
+                "commits": [
+                    {
+                        "sha": "2222222222222222222222222222222222222222",
+                        "short": "2222222",
+                        "author": "Grace",
+                        "date": "2026-12-02T10:00:00Z",
+                        "subject": "Second change",
+                    },
+                    {
+                        "sha": "1111111111111111111111111111111111111111",
+                        "short": "1111111",
+                        "author": "Ada",
+                        "date": "2026-12-01T10:00:00Z",
+                        "subject": "First change",
+                    }
+                ],
+                "total": 2,
+                "truncated": false,
+                "unavailable": null,
+                "limits": { "max_commits": 100 },
+            });
+            let compare = json!({
+                "repository": repository,
+                "base": "main",
+                "base_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "merge_base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "head": "feature",
+                "head_sha": "cccccccccccccccccccccccccccccccccccccccc",
+                "ahead": 2,
+                "behind": 1,
+                "commits": [],
+                "total": 2,
+                "truncated": false,
+                "unavailable": null,
+                "limits": { "max_commits": 100 },
+            });
+            let staged = json!([entry("src/a.rs", "staged", "M", json!(1), json!(0))]);
+            let (cx, root, calls) = fixture_with_git(
+                cx,
+                200,
+                status_payload(staged),
+                200,
+                history,
+                compare,
+                Value::Null,
+            );
+
+            for selector in [
+                "source-control-commits",
+                "source-control-commit:2222222222222222222222222222222222222222",
+                "source-control-compare",
+                "source-control-compare-button",
+                "source-control-pr-section",
+            ] {
+                assert!(
+                    cx.debug_bounds(selector).is_some(),
+                    "missing stable selector {selector}"
+                );
+            }
+
+            let commit = cx
+                .debug_bounds("source-control-commit:2222222222222222222222222222222222222222")
+                .expect("the newest commit row");
+            cx.simulate_click(commit.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, app| window.render_frame(app));
+            let changes = cx.update(|_window, app| root.read(app).view.read(app).changes.clone());
+            cx.update(|_window, app| {
+                assert_eq!(
+                    changes.read(app).scope(),
+                    RepoDiffScope::Commit,
+                    "a commit opens a two-commit diff"
+                );
+                assert_eq!(
+                    changes.read(app).base(),
+                    Some("2222222222222222222222222222222222222222^")
+                );
+                assert_eq!(
+                    changes.read(app).head(),
+                    Some("2222222222222222222222222222222222222222")
+                );
+            });
+            let files_gets = gets(&calls);
+            assert!(
+                files_gets.iter().any(|path| {
+                    path.starts_with("/api/workspace/diff/files")
+                        && path.contains("scope=commit")
+                        && path.contains("base=2222222222222222222222222222222222222222%5E")
+                }),
+                "the commit row asks for its own file list at once, not on the next poll: {files_gets:?}"
+            );
+
+            cx.update(|window, app| {
+                let panel = root.read(app).view.clone();
+                panel.update(app, |panel, cx| {
+                    panel
+                        .compare_base
+                        .update(cx, |input, cx| input.set_value("main", window, cx));
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|window, app| window.render_frame(app));
+            let button = cx
+                .debug_bounds("source-control-compare-button")
+                .expect("the Compare control");
+            cx.simulate_click(button.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, app| window.render_frame(app));
+            assert!(
+                gets(&calls)
+                    .iter()
+                    .any(|path| path.starts_with("/api/git/compare") && path.contains("base=main")),
+                "Compare asks for the named base: {:?}",
+                gets(&calls)
+            );
+            cx.update(|_window, app| {
+                assert_eq!(
+                    changes.read(app).base(),
+                    Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                    "the branch diff starts at the merge base"
+                );
+                assert_eq!(
+                    changes.read(app).head(),
+                    Some("cccccccccccccccccccccccccccccccccccccccc"),
+                    "the branch diff ends at the checked-out head"
+                );
+            });
+            assert_eq!(posts(&calls).len(), 0, "history and compare are reads");
+            println!("QA source control: commit and base comparison open the Review diff");
+        }
+    );
+
+    crate::orion_test!(
+        fn pull_request_link_appears_only_after_an_explicit_load(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let pr = json!({
+                "number": 42,
+                "title": "Source control parity",
+                "state": "OPEN",
+                "url": "https://github.com/noemarch/orion/pull/42",
+                "draft": false,
+                "author": "hamzrahraihan",
+                "base": "main",
+                "head": "feat/source-control",
+                "body": "A read-only view.",
+                "comments": [
+                    {"author": "ada", "body": "Looks good.", "created_at": "2026-12-06T09:00:00Z"}
+                ],
+                "reviews": [],
+                "checks": [
+                    {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}
+                ],
+                "mergeable": "MERGEABLE",
+                "merge_state": "CLEAN",
+                "updated_at": "2026-12-06T10:00:00Z",
+            });
+            let staged = json!([entry("src/a.rs", "staged", "M", json!(1), json!(0))]);
+            let (cx, _root, calls) = fixture_with_git(
+                cx,
+                200,
+                status_payload(staged),
+                200,
+                json!({"commits": [], "total": 0, "unavailable": null}),
+                Value::Null,
+                pr,
+            );
+
+            assert!(
+                !gets(&calls)
+                    .iter()
+                    .any(|path| path.starts_with("/api/git/pr")),
+                "attaching never reaches GitHub: {:?}",
+                gets(&calls)
+            );
+            assert!(
+                cx.debug_bounds("source-control-pr-link").is_none(),
+                "no PR link is shown before the reader asks"
+            );
+            let load = cx
+                .debug_bounds("source-control-load-pr")
+                .expect("the Load PR control");
+            cx.simulate_click(load.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, app| window.render_frame(app));
+            assert!(
+                gets(&calls)
+                    .iter()
+                    .any(|path| path.starts_with("/api/git/pr")),
+                "Load PR reads the current branch's pull request"
+            );
+            assert!(
+                cx.debug_bounds("source-control-pr-link").is_some(),
+                "the read-only PR view shows its link"
+            );
+            assert!(
+                cx.debug_bounds("source-control-pr-title").is_some(),
+                "the read-only PR view shows its title"
+            );
+            assert_eq!(posts(&calls).len(), 0, "the PR view never posts");
+            println!("QA source control: PR link appears only after an explicit load");
+        }
+    );
 }
