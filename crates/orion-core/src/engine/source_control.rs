@@ -325,6 +325,9 @@ fn status_payload(
     })
 }
 
+/// The newest commits a history view lists.
+pub const MAX_COMMITS: usize = 100;
+
 /// The working tree's source-control state. Every git call is a read; the
 /// repository is never staged, committed, or otherwise changed.
 pub fn status(cwd: &Path) -> Value {
@@ -363,6 +366,186 @@ pub fn status(cwd: &Path) -> Value {
         }
     }
     status_payload(repository, parsed, &counts)
+}
+
+/// Parses `git log --pretty` lines into commit objects, newest first.
+fn parse_log(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\u{1f}');
+            let sha = fields.next()?.trim();
+            let short = fields.next()?;
+            let author = fields.next()?;
+            let date = fields.next()?;
+            let subject = fields.next().unwrap_or("");
+            if sha.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "sha": sha,
+                "short": short,
+                "author": author,
+                "date": date,
+                "subject": subject,
+            }))
+        })
+        .collect()
+}
+
+fn log_args(limit: usize, range: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "log".to_string(),
+        format!("--max-count={limit}"),
+        "--pretty=format:%H\u{1f}%h\u{1f}%an\u{1f}%aI\u{1f}%s".to_string(),
+        "--no-color".to_string(),
+    ];
+    if let Some(range) = range {
+        args.push(range.to_string());
+    }
+    args
+}
+
+/// The newest local commits, newest first. A read: `git log` changes nothing.
+pub fn history(cwd: &Path, limit: usize) -> Value {
+    let repository = repository(cwd);
+    let requested = limit.clamp(1, MAX_COMMITS);
+    let args = log_args(requested, None);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let text = match git_text(cwd, &args) {
+        Ok(text) => text,
+        Err(reason) => {
+            return json!({
+                "repository": repository,
+                "commits": [],
+                "total": 0,
+                "truncated": false,
+                "unavailable": reason,
+                "limits": { "max_commits": MAX_COMMITS },
+            });
+        }
+    };
+    let commits = parse_log(&text);
+    let total = git_text(cwd, &["rev-list", "--count", "HEAD"])
+        .ok()
+        .and_then(|count| count.trim().parse::<usize>().ok())
+        .unwrap_or(commits.len());
+    json!({
+        "repository": repository,
+        "commits": commits,
+        "total": total,
+        "truncated": total > commits.len(),
+        "unavailable": Value::Null,
+        "limits": { "max_commits": MAX_COMMITS },
+    })
+}
+
+/// The current branch measured against a base branch: how far apart the two are,
+/// the merge base they share, and the commits this branch added.
+///
+/// The base is the caller's choice, then the branch's upstream, then `origin/HEAD`.
+/// A read: `merge-base` and `rev-list` change nothing.
+pub fn compare(cwd: &Path, base: Option<&str>) -> Value {
+    let repository = repository(cwd);
+    let head_name = repository["branch"].as_str().unwrap_or("HEAD").to_string();
+    let head_sha = repository["head"].clone();
+    let explicit = base.map(str::trim).filter(|base| !base.is_empty());
+    let base_name = explicit
+        .map(str::to_string)
+        .or_else(|| git_text(cwd, &["rev-parse", "--abbrev-ref", "@{upstream}"]).ok())
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            git_text(
+                cwd,
+                &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            )
+            .ok()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+        });
+    let Some(base_name) = base_name else {
+        return json!({
+            "repository": repository,
+            "base": Value::Null,
+            "base_sha": Value::Null,
+            "merge_base": Value::Null,
+            "head": head_name,
+            "head_sha": head_sha,
+            "ahead": Value::Null,
+            "behind": Value::Null,
+            "commits": [],
+            "total": 0,
+            "truncated": false,
+            "unavailable": "No base branch. Name one, or set an upstream.",
+            "limits": { "max_commits": MAX_COMMITS },
+        });
+    };
+
+    let fail = |reason: String| {
+        json!({
+            "repository": repository.clone(),
+            "base": base_name.clone(),
+            "base_sha": Value::Null,
+            "merge_base": Value::Null,
+            "head": head_name.clone(),
+            "head_sha": head_sha.clone(),
+            "ahead": Value::Null,
+            "behind": Value::Null,
+            "commits": [],
+            "total": 0,
+            "truncated": false,
+            "unavailable": reason,
+            "limits": { "max_commits": MAX_COMMITS },
+        })
+    };
+
+    let base_sha = match git_text(
+        cwd,
+        &["rev-parse", "--verify", &format!("{base_name}^{{commit}}")],
+    ) {
+        Ok(sha) => sha.trim().to_string(),
+        Err(reason) => return fail(reason),
+    };
+    let merge_base = match git_text(cwd, &["merge-base", &base_sha, "HEAD"]) {
+        Ok(sha) => sha.trim().to_string(),
+        Err(reason) => return fail(reason),
+    };
+    let counts = match git_text(
+        cwd,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base_sha}...HEAD"),
+        ],
+    ) {
+        Ok(counts) => counts,
+        Err(reason) => return fail(reason),
+    };
+    let mut sides = counts.split_whitespace();
+    let behind = sides.next().and_then(|value| value.parse::<usize>().ok());
+    let ahead = sides.next().and_then(|value| value.parse::<usize>().ok());
+    let range = format!("{merge_base}..HEAD");
+    let args = log_args(MAX_COMMITS, Some(&range));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let commits = git_text(cwd, &args)
+        .map(|text| parse_log(&text))
+        .unwrap_or_default();
+    json!({
+        "repository": repository,
+        "base": base_name,
+        "base_sha": base_sha,
+        "merge_base": merge_base,
+        "head": head_name,
+        "head_sha": head_sha,
+        "ahead": ahead,
+        "behind": behind,
+        "commits": commits,
+        "total": ahead.unwrap_or(0),
+        "truncated": ahead.is_some_and(|ahead| ahead > commits.len()),
+        "unavailable": Value::Null,
+        "limits": { "max_commits": MAX_COMMITS },
+    })
 }
 
 #[cfg(test)]
@@ -630,5 +813,85 @@ mod tests {
         let value = status(&repo.path);
         assert_eq!(value["unavailable"], Value::Null);
         assert_eq!(before, repo.porcelain(), "status is read-only");
+    }
+
+    #[test]
+    fn history_lists_newest_commits_first_and_caps_at_one_hundred() {
+        let repo = TempRepo::new();
+        repo.write("a.txt", "one\ntwo\n");
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "second"]);
+
+        let value = history(&repo.path, 10);
+        println!("QA real-repo history: {value}");
+        assert_eq!(value["unavailable"], Value::Null, "history is available");
+        assert_eq!(value["total"], json!(2));
+        assert_eq!(value["truncated"], json!(false));
+        let commits = value["commits"].as_array().expect("commits");
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0]["subject"], json!("second"));
+        assert_eq!(commits[1]["subject"], json!("seed"));
+        assert!(
+            commits[0]["sha"]
+                .as_str()
+                .is_some_and(|sha| sha.len() == 40),
+            "full sha: {value}"
+        );
+        assert!(
+            commits[0]["short"]
+                .as_str()
+                .is_some_and(|sha| sha.len() >= 7),
+            "short sha: {value}"
+        );
+        assert_eq!(value["limits"]["max_commits"], json!(100));
+
+        let limited = history(&repo.path, 1);
+        assert_eq!(limited["total"], json!(2));
+        assert_eq!(limited["truncated"], json!(true));
+        assert_eq!(limited["commits"].as_array().expect("commits").len(), 1);
+
+        let clamped = history(&repo.path, 10_000);
+        assert_eq!(clamped["commits"].as_array().expect("commits").len(), 2);
+    }
+
+    #[test]
+    fn compare_reports_both_sides_and_the_merge_base() {
+        let repo = TempRepo::new();
+        repo.git(&["branch", "-m", "main"]);
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("a.txt", "one\nfeature\n");
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["commit", "-q", "-m", "feature work"]);
+        repo.git(&["checkout", "-q", "main"]);
+        repo.write("b.txt", "one\nmain\n");
+        repo.git(&["add", "b.txt"]);
+        repo.git(&["commit", "-q", "-m", "main work"]);
+        repo.git(&["checkout", "-q", "feature"]);
+
+        let value = compare(&repo.path, Some("main"));
+        println!("QA real-repo compare: {value}");
+        assert_eq!(value["unavailable"], Value::Null, "compare is available");
+        assert_eq!(value["base"], json!("main"));
+        assert_eq!(value["head"], json!("feature"));
+        assert_eq!(value["ahead"], json!(1));
+        assert_eq!(value["behind"], json!(1));
+        assert_eq!(value["total"], json!(1));
+        let commits = value["commits"].as_array().expect("commits");
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0]["subject"], json!("feature work"));
+        let merge_base = value["merge_base"].as_str().expect("merge base");
+        let expected =
+            git_text(&repo.path, &["merge-base", "main", "feature"]).expect("merge base sha");
+        assert_eq!(merge_base, expected.trim());
+        assert!(value["base_sha"].is_string());
+        assert!(value["head_sha"].is_string());
+
+        // No base and no upstream: an explanation, not an empty diff.
+        let repo_without_upstream = TempRepo::new();
+        let missing = compare(&repo_without_upstream.path, None);
+        assert!(
+            missing["unavailable"].is_string(),
+            "no base is explained: {missing}"
+        );
     }
 }

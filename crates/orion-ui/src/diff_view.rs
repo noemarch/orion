@@ -418,7 +418,12 @@ impl ChangesView {
                 }
                 view.last_list_body = Some(encoded);
                 match RepoDiffFileList::parse(&body) {
-                    Ok(list) => view.install_list(list),
+                    Ok(list) => {
+                        view.install_list(list);
+                        // Installing the list can create the selection whose
+                        // patch the reader is waiting for; dispatch it now.
+                        view.pump_refresh(cx);
+                    }
                     Err(_) => view.error = Some(LIST_ERROR_MESSAGE.to_string()),
                 }
                 cx.notify();
@@ -515,6 +520,24 @@ impl ChangesView {
         self.error = None;
         self.patch_error = None;
         self.refresh_patch();
+    }
+
+    /// Point the diff at an explicit commit range and show it. Used by the
+    /// Source Control panel's commit history and branch comparison: the two
+    /// hashes are already resolved, so this is not a free-text edit.
+    pub fn show_commit_range(&mut self, base: &str, head: &str, cx: &mut Context<Self>) {
+        self.scope = RepoDiffScope::Commit;
+        self.base = base.to_string();
+        self.head = head.to_string();
+        self.selected_path = None;
+        self.selected_old_path = None;
+        self.patch = None;
+        self.patch_error = None;
+        self.set_scope(RepoDiffScope::Commit);
+        // The Review column shows this view without rendering it, so its render
+        // never pumps; dispatch now instead of waiting for the 5s poll.
+        self.pump_refresh(cx);
+        cx.notify();
     }
 
     /// Select a changed file and dispatch its patch fetch in this interaction

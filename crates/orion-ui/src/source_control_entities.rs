@@ -150,6 +150,229 @@ impl SourceControlStatus {
     }
 }
 
+/// One commit in `GET /api/git/history` or `GET /api/git/compare`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct GitCommit {
+    #[serde(default)]
+    pub sha: String,
+    #[serde(default)]
+    pub short: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub subject: String,
+}
+
+impl GitCommit {
+    /// The short hash, or the first seven characters of the full hash when the
+    /// server did not supply one.
+    pub fn short_sha(&self) -> &str {
+        if self.short.is_empty() {
+            self.sha.get(..7).unwrap_or(&self.sha)
+        } else {
+            &self.short
+        }
+    }
+}
+
+/// The typed `GET /api/git/history` payload.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct CommitHistory {
+    #[serde(default)]
+    pub repository: RepoDiffRepository,
+    #[serde(default)]
+    pub commits: Vec<GitCommit>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub unavailable: Option<String>,
+    #[serde(default)]
+    pub limits: RepoDiffLimits,
+}
+
+impl CommitHistory {
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+    }
+
+    /// Why the commit list is empty, or `None` when it is genuinely empty.
+    pub fn unavailable_copy(&self) -> Option<&str> {
+        self.unavailable.as_deref()
+    }
+}
+
+/// The typed `GET /api/git/compare` payload: how the checked-out branch sits
+/// against a base branch, and the commits it has that the base does not.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct BranchCompare {
+    #[serde(default)]
+    pub repository: RepoDiffRepository,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub merge_base: Option<String>,
+    #[serde(default)]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub head_sha: Option<String>,
+    #[serde(default)]
+    pub ahead: Option<u64>,
+    #[serde(default)]
+    pub behind: Option<u64>,
+    #[serde(default)]
+    pub commits: Vec<GitCommit>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub unavailable: Option<String>,
+    #[serde(default)]
+    pub limits: RepoDiffLimits,
+}
+
+impl BranchCompare {
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+    }
+
+    /// `2 ahead · 1 behind`, or the explicit reason the comparison is missing.
+    pub fn summary(&self) -> String {
+        match (self.ahead, self.behind) {
+            (Some(ahead), Some(behind)) => format!("{ahead} ahead · {behind} behind"),
+            _ => "counts unavailable".to_string(),
+        }
+    }
+}
+
+/// A comment on a pull request, as `gh pr view --json comments` reports it.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct PrComment {
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+/// A review on a pull request.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct PrReview {
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// One check attached to a pull request.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct PrCheck {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub conclusion: String,
+}
+
+/// The typed `GET /api/git/pr` payload. It is read-only: the panel shows the
+/// title, state, link, author, branches and body, and never posts a review.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct PullRequestView {
+    #[serde(default)]
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub head: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub comments: Vec<PrComment>,
+    #[serde(default)]
+    pub reviews: Vec<PrReview>,
+    #[serde(default)]
+    pub checks: Vec<PrCheck>,
+    #[serde(default)]
+    pub mergeable: Option<String>,
+    #[serde(default)]
+    pub merge_state: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl PullRequestView {
+    pub fn parse(value: &Value) -> Result<Self, String> {
+        serde_json::from_value(value.clone()).map_err(|error| error.to_string())
+    }
+
+    /// `#42 · OPEN · draft`, the line above the title.
+    pub fn state_label(&self) -> String {
+        let state = self.state.to_uppercase();
+        if self.draft {
+            format!("#{} · {state} · draft", self.number)
+        } else {
+            format!("#{} · {state}", self.number)
+        }
+    }
+
+    /// `title → base` or an explicit empty copy.
+    pub fn branches(&self) -> String {
+        match (self.head.is_empty(), self.base.is_empty()) {
+            (false, false) => format!("{} → {}", self.head, self.base),
+            _ => "branches unavailable".to_string(),
+        }
+    }
+
+    /// Checks are summarised by how many passed, failed or are still running.
+    pub fn checks_label(&self) -> String {
+        if self.checks.is_empty() {
+            return "no checks".to_string();
+        }
+        let failed = self
+            .checks
+            .iter()
+            .filter(|check| {
+                matches!(
+                    check.conclusion.as_str(),
+                    "failure" | "timed_out" | "cancelled"
+                )
+            })
+            .count();
+        let running = self
+            .checks
+            .iter()
+            .filter(|check| check.status != "COMPLETED")
+            .count();
+        if failed > 0 {
+            format!("{} checks · {failed} failed", self.checks.len())
+        } else if running > 0 {
+            format!("{} checks · {running} running", self.checks.len())
+        } else {
+            format!("{} checks · all passed", self.checks.len())
+        }
+    }
+}
+
 /// The complete set of primary actions the panel may offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryAction {

@@ -190,6 +190,9 @@ impl RouteTable {
             ("GET", "/api/workspace/diff/files") => self.diff_files(&query),
             ("GET", "/api/workspace/diff/file") => self.diff_file(&query),
             ("GET", "/api/git/status") => self.git_status(&query),
+            ("GET", "/api/git/history") => self.git_history(&query),
+            ("GET", "/api/git/compare") => self.git_compare(&query),
+            ("GET", "/api/git/pr") => self.git_pull_request(&query),
             ("POST", "/api/git/stage") => self.git_action(body, GitAction::Stage),
             ("POST", "/api/git/unstage") => self.git_action(body, GitAction::Unstage),
             ("POST", "/api/git/stage-all") => self.git_action(body, GitAction::StageAll),
@@ -1022,6 +1025,43 @@ impl RouteTable {
     ) -> std::result::Result<(u16, Value), (u16, Value)> {
         let cwd = self.diff_cwd(query)?;
         Ok((200, crate::engine::source_control::status(&cwd)))
+    }
+
+    fn git_history(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let cwd = self.diff_cwd(query)?;
+        let limit = query
+            .get("limit")
+            .and_then(|limit| limit.parse::<usize>().ok())
+            .unwrap_or(crate::engine::source_control::MAX_COMMITS);
+        Ok((200, crate::engine::source_control::history(&cwd, limit)))
+    }
+
+    fn git_compare(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let cwd = self.diff_cwd(query)?;
+        let base = query.get("base").map(String::as_str);
+        Ok((200, crate::engine::source_control::compare(&cwd, base)))
+    }
+
+    fn git_pull_request(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let cwd = self.diff_cwd(query)?;
+        let selector = query
+            .get("selector")
+            .or_else(|| query.get("number"))
+            .or_else(|| query.get("url"))
+            .map(String::as_str)
+            .unwrap_or("");
+        pull_request_with_gh(&cwd, selector)
+            .map(|value| (200, value))
+            .map_err(git_error)
     }
 
     fn git_action(
@@ -3732,6 +3772,38 @@ fn git_error(error: crate::engine::git_actions::GitActionError) -> (u16, Value) 
     api_error(400, code, &error.to_string())
 }
 
+/// Runs `gh` through the resolved absolute path so a `gh.cmd`/`gh.bat` shim is honoured on Windows.
+struct ResolvedGh(PathBuf);
+
+impl crate::engine::git_actions::CommandRunner for ResolvedGh {
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> crate::engine::git_actions::CommandOutcome {
+        let program = if program == "gh" {
+            self.0.to_string_lossy().into_owned()
+        } else {
+            program.to_string()
+        };
+        crate::engine::git_actions::SystemCommandRunner::system().run(&program, args, cwd)
+    }
+}
+
+/// Runs `gh pr view` against the `gh` that `PATH` resolves to.
+fn pull_request_with_gh(
+    cwd: &Path,
+    selector: &str,
+) -> std::result::Result<Value, crate::engine::git_actions::GitActionError> {
+    use crate::engine::git_actions::GitActions;
+
+    match find_in_path("gh") {
+        Some(gh) => GitActions::with_runner(ResolvedGh(gh)).pull_request(cwd, selector),
+        None => crate::engine::git_actions::pull_request(cwd, selector),
+    }
+}
+
 /// Runs `gh pr create` against the `gh` that `PATH` resolves to.
 ///
 /// `std::process::Command` on Windows appends only `.exe` when it resolves a bare program name,
@@ -3745,22 +3817,7 @@ fn create_pr_with_gh(
     title: &str,
     body: &str,
 ) -> std::result::Result<String, crate::engine::git_actions::GitActionError> {
-    use crate::engine::git_actions::{
-        CommandOutcome, CommandRunner, GitActions, SystemCommandRunner,
-    };
-
-    struct ResolvedGh(PathBuf);
-
-    impl CommandRunner for ResolvedGh {
-        fn run(&self, program: &str, args: &[String], cwd: &Path) -> CommandOutcome {
-            let program = if program == "gh" {
-                self.0.to_string_lossy().into_owned()
-            } else {
-                program.to_string()
-            };
-            SystemCommandRunner::system().run(&program, args, cwd)
-        }
-    }
+    use crate::engine::git_actions::GitActions;
 
     match find_in_path("gh") {
         Some(gh) => GitActions::with_runner(ResolvedGh(gh)).create_pr(cwd, base, title, body),

@@ -689,6 +689,35 @@ impl GhShim {
         }
     }
 
+    /// A shim that prints a canned `gh pr view --json` answer.
+    fn with_json(json: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("orion-git-routes-gh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("shim dir");
+        std::fs::write(dir.join("pr.json"), json).expect("pr json");
+        let (name, script) = if cfg!(windows) {
+            (
+                "gh.cmd",
+                "@echo off\r\ntype \"%~dp0pr.json\"\r\nexit /b 0\r\n",
+            )
+        } else {
+            ("gh", "#!/bin/sh\ncat \"$(dirname \"$0\")/pr.json\"\n")
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, script).expect("shim script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).expect("shim meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).expect("shim chmod");
+        }
+        GhShim {
+            dir,
+            original: None,
+        }
+    }
+
     fn install(&mut self) {
         self.original = std::env::var_os("PATH");
         // `join_paths` quotes an element that itself contains the separator, which rewrites the
@@ -856,6 +885,136 @@ fn git_routes_status_and_every_action_mutate_a_real_repository() {
         json!("https://example.invalid/acme/widgets/pull/42")
     );
     println!("QA git actions: stage/unstage/stage-all/commit/push/pull/sync/create-pr all 200");
+}
+
+#[test]
+fn git_routes_history_compare_and_pr_view_are_read_only() {
+    let _shim_guard = GH_SHIM_LOCK.lock();
+    let fx = GitRepo::new();
+    let engine = git_engine();
+    let directory = fx.directory();
+    let branch = raw_git(&fx.repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let before_head = fx.head();
+    let before_index = fx.index();
+
+    let (status, body) = engine.http(
+        "GET",
+        &format!("/api/git/history?directory={directory}"),
+        &Value::Null,
+    );
+    assert_eq!(status, 200, "git history failed: {body}");
+    assert_fields(
+        &body,
+        &[
+            "repository",
+            "commits",
+            "total",
+            "truncated",
+            "unavailable",
+            "limits",
+        ],
+        "git history",
+    );
+    assert_eq!(body["unavailable"], Value::Null);
+    assert_eq!(body["total"], json!(1));
+    assert_eq!(body["commits"][0]["subject"], json!("seed"));
+    assert_eq!(body["limits"]["max_commits"], json!(100));
+
+    let (status, body) = engine.http(
+        "GET",
+        &format!("/api/git/compare?directory={directory}&base={branch}"),
+        &Value::Null,
+    );
+    assert_eq!(status, 200, "git compare failed: {body}");
+    assert_fields(
+        &body,
+        &[
+            "repository",
+            "base",
+            "base_sha",
+            "merge_base",
+            "head",
+            "head_sha",
+            "ahead",
+            "behind",
+            "commits",
+            "total",
+            "truncated",
+            "unavailable",
+            "limits",
+        ],
+        "git compare",
+    );
+    assert_eq!(body["unavailable"], Value::Null);
+    assert_eq!(body["base"], json!(branch));
+    assert_eq!(body["ahead"], json!(0));
+    assert_eq!(body["behind"], json!(0));
+    assert_eq!(body["merge_base"], json!(before_head));
+    assert_eq!(body["commits"].as_array().expect("commits").len(), 0);
+
+    let mut shim = GhShim::with_json(
+        &json!({
+            "number": 42,
+            "title": "Read-only review",
+            "state": "OPEN",
+            "url": "https://example.invalid/acme/widgets/pull/42",
+            "isDraft": false,
+            "author": { "login": "reviewer" },
+            "baseRefName": "main",
+            "headRefName": "feat/source-control",
+            "body": "Body",
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "updatedAt": "2026-12-07T10:00:00Z"
+        })
+        .to_string(),
+    );
+    shim.install();
+    let (status, body) = engine.http(
+        "GET",
+        &format!("/api/git/pr?directory={directory}&number=42"),
+        &Value::Null,
+    );
+    shim.restore();
+    assert_eq!(status, 200, "git pr view failed: {body}");
+    assert_fields(
+        &body,
+        &[
+            "number",
+            "title",
+            "state",
+            "url",
+            "draft",
+            "author",
+            "base",
+            "head",
+            "body",
+            "comments",
+            "reviews",
+            "checks",
+            "mergeable",
+            "merge_state",
+            "updated_at",
+        ],
+        "git pr view",
+    );
+    assert_eq!(body["number"], json!(42));
+    assert_eq!(
+        body["url"],
+        json!("https://example.invalid/acme/widgets/pull/42")
+    );
+    assert_eq!(body["author"], json!("reviewer"));
+
+    assert_eq!(fx.head(), before_head, "reading git never moves HEAD");
+    assert_eq!(
+        fx.index(),
+        before_index,
+        "reading git never changes the index"
+    );
+    println!("QA git read routes: history/compare/pr all 200 and read-only");
 }
 
 #[test]
