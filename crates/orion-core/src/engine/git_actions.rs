@@ -14,6 +14,8 @@ use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
+use serde_json::{json, Value};
+
 use crate::process::silent_command;
 
 /// Why a process could not be started. Deliberately coarse: no raw OS text is retained.
@@ -257,6 +259,35 @@ impl<R: CommandRunner> GitActions<R> {
         self.push(cwd)
     }
 
+    /// Reads one pull request through `gh`: the current branch's PR when `selector` is empty,
+    /// otherwise the number, URL, or branch the reader named. Read-only; nothing is posted.
+    pub fn pull_request(&self, cwd: &Path, selector: &str) -> Result<Value, GitActionError> {
+        let selector = selector.trim();
+        if selector.starts_with('-') || selector.chars().any(char::is_control) {
+            return Err(GitActionError::GhFailed);
+        }
+        let root = self.repository_root(cwd)?;
+        let mut args = vec!["pr".to_string(), "view".to_string()];
+        if !selector.is_empty() {
+            args.push(selector.to_string());
+        }
+        args.push("--json".to_string());
+        args.push(PR_JSON_FIELDS.to_string());
+        let outcome = self.runner.run("gh", &args, &root);
+        if let Some(failure) = outcome.spawn_failure {
+            return Err(match failure {
+                SpawnFailure::NotFound => GitActionError::GhUnavailable,
+                SpawnFailure::Failed => GitActionError::GhFailed,
+            });
+        }
+        if !outcome.succeeded() {
+            return Err(classify_gh_failure(&outcome));
+        }
+        let raw: Value =
+            serde_json::from_str(&outcome.stdout).map_err(|_| GitActionError::GhFailed)?;
+        normalize_pull_request(&raw).ok_or(GitActionError::GhFailed)
+    }
+
     pub fn create_pr(
         &self,
         cwd: &Path,
@@ -279,6 +310,15 @@ impl<R: CommandRunner> GitActions<R> {
     }
 }
 
+/// The fields a read-only PR view needs. Nothing token-shaped is requested.
+const PR_JSON_FIELDS: &str = "number,title,state,url,isDraft,author,baseRefName,headRefName,body,comments,reviews,statusCheckRollup,mergeable,mergeStateStatus,updatedAt";
+
+/// How many comments, reviews, or checks one PR frame carries.
+const MAX_PR_ITEMS: usize = 50;
+
+/// How much of a PR body or comment this view keeps. The rest is not needed to read a PR.
+const MAX_PR_TEXT: usize = 20_000;
+
 /// Explicit `gh pr create` argument array. No shell, no string interpolation.
 pub fn build_pr_args(base: &str, title: &str, body: &str) -> Vec<String> {
     vec![
@@ -291,6 +331,117 @@ pub fn build_pr_args(base: &str, title: &str, body: &str) -> Vec<String> {
         "--body".to_string(),
         body.to_string(),
     ]
+}
+
+/// Keeps the PR fields this app renders and drops the rest of `gh`'s answer. Returns `None`
+/// when the answer is not a pull request, so a malformed frame never reaches the UI.
+fn normalize_pull_request(raw: &Value) -> Option<Value> {
+    let number = raw.get("number")?.as_u64()?;
+    let url = raw.get("url")?.as_str()?.to_string();
+    let text = |key: &str| raw.get(key).and_then(Value::as_str).unwrap_or("");
+    let author = raw.get("author").and_then(|author| {
+        author
+            .get("login")
+            .and_then(Value::as_str)
+            .or_else(|| author.as_str())
+    });
+    let comments = raw
+        .get("comments")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_PR_ITEMS)
+                .map(|comment| {
+                    json!({
+                        "author": comment_author(comment),
+                        "body": clip_text(comment.get("body").and_then(Value::as_str).unwrap_or("")),
+                        "created_at": comment.get("createdAt").and_then(Value::as_str),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let reviews = raw
+        .get("reviews")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_PR_ITEMS)
+                .map(|review| {
+                    json!({
+                        "author": comment_author(review),
+                        "state": review.get("state").and_then(Value::as_str),
+                        "body": clip_text(review.get("body").and_then(Value::as_str).unwrap_or("")),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let checks = raw
+        .get("statusCheckRollup")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(MAX_PR_ITEMS)
+                .map(|check| {
+                    json!({
+                        "name": check
+                            .get("name")
+                            .or_else(|| check.get("context"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("check"),
+                        "status": check
+                            .get("status")
+                            .or_else(|| check.get("state"))
+                            .and_then(Value::as_str),
+                        "conclusion": check
+                            .get("conclusion")
+                            .or_else(|| check.get("state"))
+                            .and_then(Value::as_str),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(json!({
+        "number": number,
+        "title": clip_text(text("title")),
+        "state": text("state"),
+        "url": url,
+        "draft": raw.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        "author": author,
+        "base": text("baseRefName"),
+        "head": text("headRefName"),
+        "body": clip_text(text("body")),
+        "comments": comments,
+        "reviews": reviews,
+        "checks": checks,
+        "mergeable": raw.get("mergeable").and_then(Value::as_str),
+        "merge_state": raw.get("mergeStateStatus").and_then(Value::as_str),
+        "updated_at": raw.get("updatedAt").and_then(Value::as_str),
+    }))
+}
+
+fn comment_author(item: &Value) -> Option<&str> {
+    item.get("author").and_then(|author| {
+        author
+            .get("login")
+            .and_then(Value::as_str)
+            .or_else(|| author.as_str())
+    })
+}
+
+/// Cuts by characters, never bytes, and marks that a cut happened.
+fn clip_text(text: &str) -> String {
+    if text.chars().count() <= MAX_PR_TEXT {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(MAX_PR_TEXT).collect();
+    clipped.push('…');
+    clipped
 }
 
 /// Classifies a failed `gh` run without ever copying its stderr into the error.
@@ -368,6 +519,11 @@ pub fn pull(cwd: &Path) -> Result<(), GitActionError> {
 
 pub fn sync(cwd: &Path) -> Result<(), GitActionError> {
     GitActions::system().sync(cwd)
+}
+
+/// Reads one pull request through the system `gh`; read-only.
+pub fn pull_request(cwd: &Path, selector: &str) -> Result<Value, GitActionError> {
+    GitActions::system().pull_request(cwd, selector)
 }
 
 pub fn create_pr(
@@ -467,7 +623,7 @@ mod tests {
         }
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     struct Call {
         program: String,
         args: Vec<String>,
@@ -513,6 +669,131 @@ mod tests {
                 SystemCommandRunner::system().run(program, args, cwd)
             }
         }
+    }
+
+    /// Records every call, delegates git to the real runner, and fakes gh.
+    struct GhReadRunner {
+        calls: Rc<RefCell<Vec<Call>>>,
+        gh_outcome: CommandOutcome,
+    }
+
+    impl CommandRunner for GhReadRunner {
+        fn run(&self, program: &str, args: &[String], cwd: &Path) -> CommandOutcome {
+            self.calls.borrow_mut().push(Call {
+                program: program.to_string(),
+                args: args.to_vec(),
+            });
+            if program == "gh" {
+                self.gh_outcome.clone()
+            } else {
+                SystemCommandRunner::system().run(program, args, cwd)
+            }
+        }
+    }
+
+    fn pr_json() -> String {
+        serde_json::json!({
+            "number": 42,
+            "title": "Add a read-only review",
+            "state": "OPEN",
+            "url": "https://github.com/noemarch/orion/pull/42",
+            "isDraft": false,
+            "author": { "login": "hamzrahraihan" },
+            "baseRefName": "main",
+            "headRefName": "feat/source-control",
+            "body": "The plan's sixth gate.",
+            "comments": [
+                { "author": { "login": "reviewer" }, "body": "Looks right.", "createdAt": "2026-12-07T10:00:00Z" }
+            ],
+            "reviews": [
+                { "author": { "login": "reviewer" }, "state": "APPROVED", "body": "Ship it." }
+            ],
+            "statusCheckRollup": [
+                { "name": "cargo test", "status": "COMPLETED", "conclusion": "SUCCESS" }
+            ],
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "updatedAt": "2026-12-07T10:00:00Z"
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn pull_request_reads_a_pr_through_gh_and_normalizes_it() {
+        let fx = Fixture::new();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let runner = GhReadRunner {
+            calls: Rc::clone(&calls),
+            gh_outcome: CommandOutcome::success(pr_json()),
+        };
+        let value = GitActions::with_runner(runner)
+            .pull_request(&fx.repo, "42")
+            .expect("read the PR");
+        println!("QA PR view: {value}");
+        assert_eq!(value["number"], serde_json::json!(42));
+        assert_eq!(value["title"], serde_json::json!("Add a read-only review"));
+        assert_eq!(value["state"], serde_json::json!("OPEN"));
+        assert_eq!(
+            value["url"],
+            serde_json::json!("https://github.com/noemarch/orion/pull/42")
+        );
+        assert_eq!(value["author"], serde_json::json!("hamzrahraihan"));
+        assert_eq!(value["base"], serde_json::json!("main"));
+        assert_eq!(value["head"], serde_json::json!("feat/source-control"));
+        assert_eq!(value["draft"], serde_json::json!(false));
+        assert_eq!(value["comments"].as_array().expect("comments").len(), 1);
+        assert_eq!(
+            value["comments"][0]["author"],
+            serde_json::json!("reviewer")
+        );
+        assert_eq!(value["reviews"][0]["state"], serde_json::json!("APPROVED"));
+        assert_eq!(
+            value["checks"][0]["conclusion"],
+            serde_json::json!("SUCCESS")
+        );
+
+        let calls = calls.borrow();
+        let gh = calls
+            .iter()
+            .find(|call| call.program == "gh")
+            .expect("gh ran");
+        assert_eq!(gh.args[0], "pr");
+        assert_eq!(gh.args[1], "view");
+        assert_eq!(gh.args[2], "42");
+        assert_eq!(gh.args[3], "--json");
+        assert!(
+            gh.args[4].contains("statusCheckRollup"),
+            "the read asks for checks: {gh:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.program != "git" || call.args[0] != "commit"),
+            "reading a PR never commits"
+        );
+    }
+
+    #[test]
+    fn pull_request_failure_keeps_the_token_out_of_the_error() {
+        let fx = Fixture::new();
+        let token = "ghp_ReadOnlyToken0123456789ABCDEF";
+        let runner = GhFaultRunner {
+            gh_outcome: CommandOutcome::failure(
+                1,
+                "",
+                &format!("HTTP 401: Bad credentials ({token})"),
+            ),
+        };
+        let err = GitActions::with_runner(runner)
+            .pull_request(&fx.repo, "")
+            .expect_err("unauthenticated gh fails");
+        assert!(matches!(err, GitActionError::GhUnauthenticated));
+        let text = err.to_string();
+        assert!(!text.contains(token), "token leaked into error: {text}");
+        assert!(
+            !text.contains("http"),
+            "host text leaked into error: {text}"
+        );
     }
 
     #[test]
@@ -842,7 +1123,7 @@ mod create_pr_boundary_tests {
         }
     }
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     struct Call {
         program: String,
         args: Vec<String>,
