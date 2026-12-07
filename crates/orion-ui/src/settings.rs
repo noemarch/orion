@@ -438,6 +438,47 @@ struct SettingsStore {
     engine: Option<Arc<dyn Runtime>>,
     last_body: Option<String>,
     view_id: Option<EntityId>,
+    /// The full preferences document last read: `settings` plus any
+    /// `projectOverrides` and `keybindings`.
+    document: Value,
+    /// The focused workspace's project path, when one is open.
+    project: Option<String>,
+    /// Which tier the controls edit.
+    scope: SettingsScope,
+}
+
+/// The tier the Settings controls edit: the environment's settings, or the
+/// focused project's override.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsScope {
+    #[default]
+    Global,
+    Project,
+}
+
+impl SettingsStore {
+    /// The project path the current scope edits, if any.
+    fn scope_path(&self) -> Option<&str> {
+        match self.scope {
+            SettingsScope::Project => self.project.as_deref(),
+            SettingsScope::Global => None,
+        }
+    }
+
+    /// Re-read the shown values for the current scope: the project's override
+    /// over the environment settings, or the environment settings alone.
+    fn apply_scope(&mut self) {
+        let settings = orion_core::preferences::effective(&self.document, self.scope_path());
+        self.prefs = Preferences::from_settings(&settings);
+    }
+
+    /// The scope's name, for the selector and for tests.
+    fn scope_label(&self) -> String {
+        match self.scope_path() {
+            Some(project) => project.to_string(),
+            None => "All projects".to_string(),
+        }
+    }
 }
 
 impl Global for SettingsStore {}
@@ -462,34 +503,79 @@ fn refresh_prefs(cx: &mut App) {
         return;
     }
     let encoded = body.to_string();
-    let settings = body.get("settings").cloned();
     if cx.global::<SettingsStore>().last_body.as_deref() == Some(encoded.as_str()) {
         return;
     }
     {
         let store = cx.global_mut::<SettingsStore>();
         store.last_body = Some(encoded);
-        if let Some(settings) = &settings {
-            store.prefs = Preferences::from_settings(settings);
-        }
+        store.document = body;
+        store.apply_scope();
     }
-    if settings.is_some() {
-        apply_theme(cx);
-    }
+    apply_theme(cx);
 }
 
 fn save_prefs(cx: &mut App) {
     apply_theme(cx);
     let (body, engine, view_id) = {
         let store = cx.global::<SettingsStore>();
-        (
-            json!({ "settings": store.prefs.settings_value() }),
-            store.engine.clone(),
-            store.view_id,
-        )
+        let body = match store.scope_path() {
+            // A project scope writes only the keys that differ from the
+            // environment settings, and replaces the project's override so an
+            // inherited key cannot stay pinned at an old value. An empty patch
+            // clears the override entirely.
+            Some(project) => {
+                let environment = Preferences::from_settings(&orion_core::preferences::effective(
+                    &store.document,
+                    None,
+                ))
+                .settings_value();
+                let current = store.prefs.settings_value();
+                let mut patch = serde_json::Map::new();
+                if let (Some(current), Some(environment)) =
+                    (current.as_object(), environment.as_object())
+                {
+                    for (key, value) in current {
+                        if environment.get(key) != Some(value) {
+                            patch.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+                json!({
+                    "project": project,
+                    "replace": true,
+                    "settings": Value::Object(patch),
+                })
+            }
+            None => json!({ "settings": store.prefs.settings_value() }),
+        };
+        (body, store.engine.clone(), store.view_id)
     };
     if let Some(engine) = engine {
         let _ = engine.http("PUT", "/api/preferences", &body);
+    }
+    if let Some(view_id) = view_id {
+        cx.notify(view_id);
+    }
+}
+
+/// Persist the search command's keys. The local document stays in step so a
+/// later environment save does not drop them.
+fn save_search_keys(cx: &mut App, keys: Vec<String>) {
+    let rules: Vec<Value> = keys
+        .iter()
+        .map(|key| json!({ "key": key, "command": crate::app::FOCUS_SEARCH_COMMAND }))
+        .collect();
+    let (engine, view_id) = {
+        let store = cx.global_mut::<SettingsStore>();
+        if !store.document.is_object() {
+            store.document = json!({});
+        }
+        store.document["keybindings"] = Value::Array(rules.clone());
+        (store.engine.clone(), store.view_id)
+    };
+    if let Some(engine) = engine {
+        let _ = engine.http("PUT", "/api/preferences", &json!({ "keybindings": rules }));
     }
     if let Some(view_id) = view_id {
         cx.notify(view_id);
@@ -528,6 +614,41 @@ impl SettingsModal {
         }
         cx.global_mut::<SettingsStore>().prefs.window_bounds = Some(bounds);
         save_prefs(cx);
+    }
+
+    /// Point the modal at the focused workspace's project. With no project
+    /// focused the scope falls back to the environment settings.
+    pub fn set_project(&mut self, project: Option<String>, cx: &mut App) {
+        let mut changed = false;
+        {
+            let store = cx.global_mut::<SettingsStore>();
+            if store.project != project {
+                store.project = project;
+                if store.project.is_none() {
+                    store.scope = SettingsScope::Global;
+                }
+                store.apply_scope();
+                changed = true;
+            }
+        }
+        if changed {
+            apply_theme(cx);
+        }
+    }
+
+    /// Switch between the environment settings and the focused project's
+    /// override; the controls re-read the scoped values.
+    fn cycle_scope(&mut self, cx: &mut Context<Self>) {
+        {
+            let store = cx.global_mut::<SettingsStore>();
+            store.scope = match (store.scope, store.project.is_some()) {
+                (SettingsScope::Global, true) => SettingsScope::Project,
+                _ => SettingsScope::Global,
+            };
+            store.apply_scope();
+        }
+        apply_theme(cx);
+        cx.notify();
     }
 
     pub fn is_open(&self) -> bool {
@@ -677,6 +798,47 @@ impl Render for SettingsModal {
             ]);
 
         let dependents_disabled = alerts_dependents_disabled(&cx.global::<SettingsStore>().prefs);
+        let keybindings_page = SettingPage::new("Keybindings")
+            .icon(IconName::Keyboard)
+            .default_open(false)
+            .resettable(false)
+            .groups([SettingGroup::new()
+                .title("Commands")
+                .items([SettingItem::new(
+                    "Focus sidebar search",
+                    SettingField::<SharedString>::render(|_, window, cx| {
+                        let current =
+                            crate::app::saved_search_keys(&cx.global::<SettingsStore>().document)
+                                .join(", ");
+                        let state = window.use_keyed_state(
+                            SharedString::from("settings-keybinding-search-input"),
+                            cx,
+                            |window, cx| {
+                                let input = cx.new(|cx| {
+                                    InputState::new(window, cx)
+                                        .default_value(&current)
+                                        .placeholder("/, ctrl-k")
+                                });
+                                let subscription = cx.subscribe(
+                                    &input,
+                                    |_, input: Entity<InputState>, event: &InputEvent, cx| {
+                                        if matches!(event, InputEvent::Change) {
+                                            let keys = crate::app::parse_search_keys(
+                                                &input.read(cx).value(),
+                                            );
+                                            save_search_keys(cx, keys);
+                                        }
+                                    },
+                                );
+                                (input, subscription)
+                            },
+                        );
+                        let (input, _) = state.read(cx);
+                        Input::new(input)
+                    }),
+                )
+                .layout(Axis::Vertical)])]);
+
         let alerts_page = SettingPage::new("Alerts")
             .icon(IconName::Bell)
             .default_open(true)
@@ -844,11 +1006,36 @@ impl Render for SettingsModal {
                     ),
             )
             .child(
+                div()
+                    .id("settings-scope-row")
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.0 * scale))
+                            .text_color(theme.text_dim)
+                            .child("Applying settings for"),
+                    )
+                    .child(
+                        Button::new("settings-scope")
+                            .debug_selector(|| "settings-scope".to_string())
+                            .secondary()
+                            .compact()
+                            .label(cx.global::<SettingsStore>().scope_label())
+                            .icon(IconName::ChevronDown)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_scope(cx);
+                            })),
+                    ),
+            )
+            .child(
                 div().size_full().flex_1().child(
                     Settings::new("settings-panel-content")
                         .pages([
                             appearance_page,
                             key_bar_page,
+                            keybindings_page,
                             alerts_page,
                             terminal_page,
                             about_page,
