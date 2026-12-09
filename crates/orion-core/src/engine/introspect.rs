@@ -12,3 +12,4 @@ pub mod hermes;
 pub mod omo;
 pub mod opencode;
 pub mod pi;
+pub mod usage;

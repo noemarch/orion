@@ -18,6 +18,8 @@ use std::time::SystemTime;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
+use super::usage::{opencode_cost_from_value, opencode_entry_tokens, TokenUsage};
+
 /// OpenCode's data dir: `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode`.
 fn opencode_data_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_DATA_HOME") {
@@ -77,6 +79,10 @@ pub struct OpencodeTranscript {
     offset: i64,
     turns: Vec<Value>,
     signature: String,
+    /// Session token totals accumulated by `seq` in the incremental
+    /// ingest, separate from the retained turns.
+    usage: TokenUsage,
+    usage_stale: bool,
 }
 
 impl OpencodeTranscript {
@@ -90,21 +96,32 @@ impl OpencodeTranscript {
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         let flavor = store_flavor(&conn)?;
         let cwd_text = cwd.to_string_lossy().to_string();
+        // OpenCode records `directory` with forward slashes (its cwd comes
+        // back normalized), while a Windows `Path` renders backslashes, so
+        // the exact text misses every real row. Try the text as given first,
+        // then the slash-normalized form — same binding, both spellings.
+        let mut cwd_candidates = vec![cwd_text.clone()];
+        let slashed = cwd_text.replace('\\', "/");
+        if slashed != cwd_text {
+            cwd_candidates.push(slashed);
+        }
         let session_id: String = match flavor {
-            Flavor::V2 => conn
-                .query_row(
+            Flavor::V2 => cwd_candidates.iter().find_map(|candidate| {
+                conn.query_row(
                     "SELECT id FROM session_v2 WHERE directory = ?1 LIMIT 1",
-                    params![cwd_text],
+                    params![candidate],
                     |row| row.get(0),
                 )
-                .ok()?,
-            Flavor::V1 => conn
-                .query_row(
+                .ok()
+            })?,
+            Flavor::V1 => cwd_candidates.iter().find_map(|candidate| {
+                conn.query_row(
                     "SELECT id FROM session WHERE directory = ?1 LIMIT 1",
-                    params![cwd_text],
+                    params![candidate],
                     |row| row.get(0),
                 )
-                .ok()?,
+                .ok()
+            })?,
         };
         let mut transcript = Self {
             path: db_path.to_path_buf(),
@@ -115,6 +132,8 @@ impl OpencodeTranscript {
             offset: 0,
             turns: Vec::new(),
             signature: String::new(),
+            usage: TokenUsage::default(),
+            usage_stale: false,
         };
         transcript.refresh();
         Some(transcript)
@@ -136,6 +155,40 @@ impl OpencodeTranscript {
         &self.turns
     }
 
+    pub fn token_usage(&self) -> TokenUsage {
+        self.usage
+    }
+
+    pub fn usage_stale(&self) -> bool {
+        self.usage_stale
+    }
+
+    /// Cache fingerprint: bound database path, greatest consumed `seq`,
+    /// plus the file's length and modification time.
+    pub fn usage_fingerprint(&self) -> String {
+        let (len, mtime) = super::claude::file_len_mtime(&self.path);
+        format!("{}|{}|{}|{}", self.path.display(), self.offset, len, mtime)
+    }
+
+    /// This bound session's stored cost (`session_v2.cost`, read-only
+    /// single-row lookup by the reader-bound id). `None` when the store
+    /// has no such column/row — tokens are still reported.
+    pub fn session_cost(&self) -> Option<f64> {
+        if self.flavor != Flavor::V2 || self.session_id.is_empty() {
+            return None;
+        }
+        let cost: Option<f64> = self
+            .conn
+            .query_row(
+                "SELECT cost FROM session_v2 WHERE id = ?1",
+                params![&self.session_id],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let cost = cost?;
+        opencode_cost_from_value(&json!(cost))
+    }
+
     /// Ingests everything appended since the last call. Returns whether the transcript changed.
     pub fn refresh(&mut self) -> bool {
         match self.flavor {
@@ -155,6 +208,7 @@ impl OpencodeTranscript {
         let Ok(mut rows) = stmt.query(params![&self.session_id, self.offset]) else {
             return false;
         };
+        let mut row_tokens = TokenUsage::default();
         while let Ok(Some(row)) = rows.next() {
             let rtype: String = row.get(1).unwrap_or_default();
             let data: String = row.get(2).unwrap_or_default();
@@ -162,12 +216,18 @@ impl OpencodeTranscript {
             if seq > max_seq {
                 max_seq = seq;
             }
+            if rtype == "assistant" {
+                if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                    row_tokens.add(opencode_entry_tokens(&value));
+                }
+            }
             if let Some(record) = opencode_record(&rtype, &data) {
                 records.push(record);
             }
         }
         drop(rows);
         drop(stmt);
+        self.usage.add(row_tokens);
         let mut changed = false;
         for record in records {
             if ingest(&mut self.turns, &record) {
@@ -210,10 +270,15 @@ impl OpencodeTranscript {
         drop(rows);
         drop(stmt);
         let mut turns: Vec<Value> = Vec::new();
+        // The 1.x path rebuilds from scratch, so the totals rebuild too.
+        let mut rebuilt = TokenUsage::default();
         for (id, data) in messages {
             let Ok(value) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
+            if value.get("role").and_then(Value::as_str) == Some("assistant") {
+                rebuilt.add(opencode_entry_tokens(&value));
+            }
             let parts = self.v1_parts(&id);
             if let Some(record) = adapt_v1_message(&value, &parts) {
                 ingest(&mut turns, &record);
@@ -222,6 +287,7 @@ impl OpencodeTranscript {
         while turns.len() > 100 {
             turns.remove(0);
         }
+        self.usage = rebuilt;
         self.turns = turns;
         self.signature = signature;
         true
@@ -736,6 +802,8 @@ mod tests {
             offset: 0,
             turns: Vec::new(),
             signature: String::new(),
+            usage: TokenUsage::default(),
+            usage_stale: false,
         }
     }
 
@@ -755,6 +823,30 @@ mod tests {
         assert_eq!(transcript.turns[0]["role"], "user");
         assert_eq!(transcript.turns[1]["role"], "assistant");
         assert_eq!(transcript.turns[1]["parts"][0]["text"], "Clean.");
+    }
+
+    #[test]
+    fn tokens_accumulate_by_seq_without_double_counting() {
+        let mut transcript = transcript_with_rows(&[
+            ("m1", "user", user("inspect this")),
+            ("m2", "assistant", assistant("Clean.")),
+            ("m3", "assistant", assistant("More.")),
+        ]);
+        assert!(transcript.refresh());
+        assert_eq!(
+            transcript.token_usage(),
+            TokenUsage {
+                input: 20,
+                output: 10,
+                cache_read: 200,
+                cache_creation: 0,
+            }
+        );
+        // A no-op refresh sees no rows past the consumed seq: no double count.
+        assert!(!transcript.refresh());
+        assert_eq!(transcript.token_usage().input, 20);
+        // The fixture store has no cost column: tokens only, no cost.
+        assert!(transcript.session_cost().is_none());
     }
 
     #[test]
@@ -798,6 +890,8 @@ mod tests {
             offset: 0,
             turns: Vec::new(),
             signature: String::new(),
+            usage: TokenUsage::default(),
+            usage_stale: false,
         };
         assert!(transcript.refresh());
         assert_eq!(transcript.turns.len(), 1);

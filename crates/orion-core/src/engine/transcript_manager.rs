@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -22,7 +22,23 @@ use crate::engine::introspect::hermes::HermesTranscript;
 use crate::engine::introspect::omo::OmoTranscript;
 use crate::engine::introspect::opencode::OpencodeTranscript;
 use crate::engine::introspect::pi::PiTranscript;
+use crate::engine::introspect::usage::{QuotaWindow, TokenUsage};
 use crate::protocol::{AgentKind, AgentStatus};
+
+/// How long a usage answer for one unchanged (pane, session, path,
+/// offset/length+mtime) fingerprint is served from the manager cache
+/// instead of re-probing a tail scan or a cost row.
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedUsage {
+    fingerprint: String,
+    expires: Instant,
+    answer: Value,
+}
+
+fn unavailable(reason: &str) -> Value {
+    serde_json::json!({ "status": "unavailable", "reason": reason })
+}
 
 /// The common surface every per-agent transcript reader presents.
 pub trait TranscriptReader: Send {
@@ -40,6 +56,30 @@ pub trait TranscriptReader: Send {
     fn unanswered_questions(&self) -> Vec<QueuedQuestion> {
         Vec::new()
     }
+    /// Session token totals accumulated by this reader's ingest.
+    fn token_usage(&self) -> Option<TokenUsage> {
+        None
+    }
+    /// Codex quota windows from the last `token_count` event.
+    fn quota_windows(&self) -> Option<Vec<QuotaWindow>> {
+        None
+    }
+    /// Bounded tail-scan fallback over this reader's bound rollout path.
+    fn probe_quota_tail(&self) -> Option<Vec<QuotaWindow>> {
+        None
+    }
+    /// Stored session cost (OpenCode only; `None` elsewhere).
+    fn session_cost(&self) -> Option<f64> {
+        None
+    }
+    /// Whether this reader's accumulated usage can no longer be trusted.
+    fn usage_stale(&self) -> bool {
+        false
+    }
+    /// Cache fingerprint for this reader's usage source.
+    fn usage_fingerprint(&self) -> String {
+        String::new()
+    }
 }
 
 // Adapters: one per agent kind. Each wrapper is a real seam — the reader is
@@ -54,6 +94,15 @@ impl TranscriptReader for Claude {
     }
     fn session_id(&self) -> &str {
         self.0.session_id()
+    }
+    fn token_usage(&self) -> Option<TokenUsage> {
+        Some(self.0.token_usage())
+    }
+    fn usage_stale(&self) -> bool {
+        self.0.usage_stale()
+    }
+    fn usage_fingerprint(&self) -> String {
+        self.0.usage_fingerprint()
     }
 }
 
@@ -71,6 +120,18 @@ impl TranscriptReader for Codex {
     fn unanswered_questions(&self) -> Vec<QueuedQuestion> {
         self.0.unanswered_questions()
     }
+    fn quota_windows(&self) -> Option<Vec<QuotaWindow>> {
+        self.0.quota_windows()
+    }
+    fn probe_quota_tail(&self) -> Option<Vec<QuotaWindow>> {
+        self.0.probe_quota_tail()
+    }
+    fn usage_stale(&self) -> bool {
+        self.0.usage_stale()
+    }
+    fn usage_fingerprint(&self) -> String {
+        self.0.usage_fingerprint()
+    }
 }
 
 struct Opencode(OpencodeTranscript);
@@ -83,6 +144,18 @@ impl TranscriptReader for Opencode {
     }
     fn session_id(&self) -> &str {
         self.0.session_id()
+    }
+    fn token_usage(&self) -> Option<TokenUsage> {
+        Some(self.0.token_usage())
+    }
+    fn session_cost(&self) -> Option<f64> {
+        self.0.session_cost()
+    }
+    fn usage_stale(&self) -> bool {
+        self.0.usage_stale()
+    }
+    fn usage_fingerprint(&self) -> String {
+        self.0.usage_fingerprint()
     }
 }
 
@@ -182,18 +255,25 @@ impl TranscriptReader for Null {
 /// Owns one reader per pane behind a single lock.
 pub struct TranscriptManager {
     readers: Mutex<HashMap<String, Box<dyn TranscriptReader>>>,
+    /// Usage answers by pane, validated against the reader's fingerprint
+    /// (pane, session, path, offset/length+mtime) and a TTL, so a poll
+    /// storm never re-runs a tail scan or a cost lookup per request.
+    usage_cache: Mutex<HashMap<String, CachedUsage>>,
 }
 
 impl TranscriptManager {
     pub fn new() -> Self {
         Self {
             readers: Mutex::new(HashMap::new()),
+            usage_cache: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Forgets a pane's reader. Every teardown path calls this once.
+    /// Forgets a pane's reader and its cached usage. Every teardown path
+    /// calls this once, so a restarted pane starts from fresh counters.
     pub fn remove_pane(&self, pane_id: &str) {
         self.readers.lock().remove(pane_id);
+        self.usage_cache.lock().remove(pane_id);
     }
 
     /// Opens the reader for a pane if it is not already open.
@@ -295,6 +375,105 @@ impl TranscriptManager {
         let response = reader.response();
         let status = reader.status();
         Some((response, status))
+    }
+
+    /// The usage answer for a pane, from the reader this manager already
+    /// bound through the conversation path — no new binding is made here.
+    /// Binding inherits the conversation path's collisions (a cwd-matched
+    /// OpenCode session, Claude's newest-mtime file, Codex's screen-matched
+    /// rollout), so the answer names the bound session rather than
+    /// claiming a per-pane guarantee beyond that binding.
+    pub fn usage(
+        &self,
+        pane_id: &str,
+        agent: AgentKind,
+        cwd: &Path,
+        started: SystemTime,
+        visible_text: &str,
+    ) -> Value {
+        let provider = agent.default_command();
+        if !matches!(
+            agent,
+            AgentKind::Claude | AgentKind::Codex | AgentKind::OpenCode
+        ) {
+            return unavailable("unsupported_provider");
+        }
+        if !self.ensure_open(pane_id, agent, cwd, started, visible_text) {
+            return unavailable("no_session_bound");
+        }
+        let (session_id, fingerprint, stale, answer) = {
+            let mut readers = self.readers.lock();
+            let Some(reader) = readers.get_mut(pane_id) else {
+                return unavailable("no_session_bound");
+            };
+            reader.refresh();
+            let session_id = reader.session_id().to_string();
+            if session_id.is_empty() {
+                return unavailable("no_session_bound");
+            }
+            let fingerprint = format!("{pane_id}|{session_id}|{}", reader.usage_fingerprint());
+            if reader.usage_stale() {
+                return unavailable("stale");
+            }
+            // Serve an unchanged fingerprint from cache inside the TTL.
+            {
+                let cache = self.usage_cache.lock();
+                if let Some(cached) = cache.get(pane_id) {
+                    if cached.fingerprint == fingerprint && cached.expires > Instant::now() {
+                        return cached.answer.clone();
+                    }
+                }
+            }
+            let answer = match agent {
+                AgentKind::Codex => {
+                    let windows = reader.quota_windows().or_else(|| reader.probe_quota_tail());
+                    match windows {
+                        Some(windows) => serde_json::json!({
+                            "status": "quota",
+                            "kind": "quota",
+                            "provider": provider,
+                            "session_id": session_id,
+                            "windows": windows.iter().map(QuotaWindow::to_wire).collect::<Vec<_>>(),
+                        }),
+                        None => unavailable("no_usage_recorded"),
+                    }
+                }
+                AgentKind::Claude => match reader.token_usage() {
+                    Some(tokens) if !tokens.is_zero() => serde_json::json!({
+                        "status": "ok",
+                        "kind": "tokens",
+                        "provider": provider,
+                        "session_id": session_id,
+                        "tokens": tokens.to_wire(),
+                        "cost_usd": Value::Null,
+                    }),
+                    _ => unavailable("no_usage_recorded"),
+                },
+                AgentKind::OpenCode => match reader.token_usage() {
+                    Some(tokens) if !tokens.is_zero() => serde_json::json!({
+                        "status": "ok",
+                        "kind": "tokens",
+                        "provider": provider,
+                        "session_id": session_id,
+                        "tokens": tokens.to_wire(),
+                        "cost_usd": reader.session_cost(),
+                    }),
+                    _ => unavailable("no_usage_recorded"),
+                },
+                _ => unreachable!("provider checked above"),
+            };
+            (session_id, fingerprint, false, answer)
+        };
+        let _ = (session_id, stale);
+        self.usage_cache.lock().insert(
+            pane_id.to_string(),
+            CachedUsage {
+                fingerprint,
+                expires: Instant::now() + USAGE_CACHE_TTL,
+                answer: answer.clone(),
+            },
+        );
+        answer
     }
 
     /// The session id a pane's transcript is reading, or `None` when none is open.
