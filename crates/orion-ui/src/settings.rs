@@ -28,6 +28,7 @@ use gpui_kit::{div, px, Context, FocusHandle, KeyDownEvent, Render, Styled, Wind
 use orion_core::runtime::Runtime;
 use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Key-bar extras in `KEY_BAR_EXTRAS` order (`src/lib/keys.ts`); each pair is
 /// one choice on the web side. `alt` is the sticky modifier button,
@@ -107,6 +108,69 @@ fn about_text() -> String {
         env!("CARGO_PKG_VERSION"),
         orion_core::runtime::PROTOCOL_VERSION
     )
+}
+
+/// The About page's update-status line, derived from one cached
+/// `GET /api/orion/update` answer. An error reaches the screen only when it
+/// is one of the engine's sanitized taxonomy strings; anything else — a
+/// future engine bug, a raw message — collapses to a generic failure so no
+/// raw error text or URL is ever shown.
+fn update_status_text(body: &Value) -> String {
+    if body.get("pending").and_then(Value::as_bool) == Some(true) {
+        return "Checking for updates…".to_string();
+    }
+    if let Some(error) = body
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|error| !error.is_empty())
+    {
+        return if orion_core::engine::update::is_known_error(error) {
+            format!("Check failed: {error}")
+        } else {
+            "Check failed: unknown error".to_string()
+        };
+    }
+    if body.get("update_available").and_then(Value::as_bool) == Some(true) {
+        return match body.get("latest_version").and_then(Value::as_str) {
+            Some(version) if !version.is_empty() => format!("Update available: {version}"),
+            _ => "Update available: a new version is available".to_string(),
+        };
+    }
+    if let Some(checked_at) = body
+        .get("checked_at")
+        .and_then(Value::as_str)
+        .filter(|stamp| !stamp.is_empty())
+    {
+        return format!("Up to date (checked {checked_at})");
+    }
+    "Not checked yet".to_string()
+}
+
+/// Re-reads the cached update answer into the store. `GET` never fetches on
+/// the engine side, so this is safe to run whenever the modal attaches.
+fn refresh_update_status(cx: &mut App) {
+    let engine = cx.global::<SettingsStore>().engine.clone();
+    let Some(engine) = engine else {
+        return;
+    };
+    let (status, body) = engine.http("GET", "/api/orion/update", &Value::Null);
+    if status != 200 {
+        return;
+    }
+    let text = update_status_text(&body);
+    let (changed, view_id) = {
+        let store = cx.global_mut::<SettingsStore>();
+        let changed = store.update_status.as_deref() != Some(text.as_str());
+        if changed {
+            store.update_status = Some(text);
+        }
+        (changed, store.view_id)
+    };
+    if changed {
+        if let Some(view_id) = view_id {
+            cx.notify(view_id);
+        }
+    }
 }
 
 /// A user-supplied shell path: trimmed, control characters dropped, capped at
@@ -445,6 +509,9 @@ struct SettingsStore {
     project: Option<String>,
     /// Which tier the controls edit.
     scope: SettingsScope,
+    /// The last update-check status line shown on the About page, derived
+    /// from the engine's cached `GET /api/orion/update` answer.
+    update_status: Option<String>,
 }
 
 /// The tier the Settings controls edit: the environment's settings, or the
@@ -602,6 +669,61 @@ impl SettingsModal {
     pub fn attach(&mut self, engine: Arc<dyn Runtime>, cx: &mut App) {
         cx.global_mut::<SettingsStore>().engine = Some(engine);
         refresh_prefs(cx);
+        refresh_update_status(cx);
+    }
+
+    /// The manual update check: POST starts the engine's one fetch thread,
+    /// then poll the cached GET (bounded, ~12s against the engine's 10s
+    /// fetch timeout) until the answer lands. Off the frame thread, like
+    /// the composer's model switch, so the modal never freezes on the
+    /// network. The single-flight rule lives in the engine: repeated
+    /// clicks while pending start no second fetch.
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        let engine = cx.global::<SettingsStore>().engine.clone();
+        let Some(engine) = engine else {
+            return;
+        };
+        cx.spawn(async move |view, cx| {
+            let post_engine = Arc::clone(&engine);
+            let (status, _) = cx
+                .background_executor()
+                .spawn(async move { post_engine.http("POST", "/api/orion/update", &json!({})) })
+                .await;
+            if status != 200 {
+                let _ = view.update(cx, |_view, cx| {
+                    cx.global_mut::<SettingsStore>().update_status =
+                        Some("Check failed: http_error".to_string());
+                    cx.notify();
+                });
+                return;
+            }
+            let _ = view.update(cx, |_view, cx| {
+                cx.global_mut::<SettingsStore>().update_status =
+                    Some("Checking for updates…".to_string());
+                cx.notify();
+            });
+            let mut answer = Value::Null;
+            for _ in 0..50 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let get_engine = Arc::clone(&engine);
+                let (_, body) = cx
+                    .background_executor()
+                    .spawn(async move { get_engine.http("GET", "/api/orion/update", &Value::Null) })
+                    .await;
+                answer = body;
+                if answer.get("pending").and_then(Value::as_bool) != Some(true) {
+                    break;
+                }
+            }
+            let text = update_status_text(&answer);
+            let _ = view.update(cx, |_view, cx| {
+                cx.global_mut::<SettingsStore>().update_status = Some(text);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn prefs(&self, cx: &App) -> Preferences {
@@ -952,19 +1074,53 @@ impl Render for SettingsModal {
                 .layout(Axis::Vertical),
             ])]);
 
+        let update_check_view = cx.weak_entity();
         let about_page = SettingPage::new("About")
             .icon(IconName::Info)
             .default_open(true)
             .resettable(false)
-            .groups([SettingGroup::new()
-                .title("Version")
-                .items([SettingItem::render(|_, _, _| {
+            .groups([SettingGroup::new().title("Version").items([
+                SettingItem::render(|_, _, _cx| {
                     let theme = Theme::current();
                     div()
                         .text_size(px(12.0 * theme.density_scale()))
                         .text_color(theme.text_dim)
                         .child(about_text())
-                })])]);
+                }),
+                SettingItem::render({
+                    let update_check_view = update_check_view.clone();
+                    move |_, _, _cx| {
+                        let weak = update_check_view.clone();
+                        div().child(
+                            Button::new("settings-check-updates")
+                                .debug_selector(|| "settings-check-updates".to_string())
+                                .secondary()
+                                .compact()
+                                .label("Check for updates")
+                                .on_click(move |_, _, app| {
+                                    let weak = weak.clone();
+                                    let _ = weak.update(app, |this, cx| {
+                                        this.check_for_updates(cx);
+                                    });
+                                }),
+                        )
+                    }
+                }),
+                SettingItem::render(|_, _, cx| {
+                    let theme = Theme::current();
+                    let status = cx
+                        .global::<SettingsStore>()
+                        .update_status
+                        .clone()
+                        .unwrap_or_else(|| "Not checked yet".to_string());
+                    div()
+                        .id("settings-update-status")
+                        .debug_selector(|| "settings-update-status".to_string())
+                        .text_size(px(12.0 * theme.density_scale()))
+                        .text_color(theme.text_dim)
+                        .child(status)
+                }),
+            ])]);
 
         let body = div()
             .id("settings-panel")
@@ -1259,6 +1415,58 @@ mod tests {
         }
     );
 
+    crate::orion_test!(
+        fn about_page_draws_the_update_check_controls(cx: &mut gpui_kit::TestAppContext) {
+            let window = cx.open_window(
+                Size {
+                    width: px(1280.0),
+                    height: px(800.0),
+                },
+                |_window, cx| SettingsRoot {
+                    view: cx.new(SettingsModal::new),
+                    opener: cx.focus_handle(),
+                },
+            );
+            let root = window.root(cx).expect("the settings root");
+            let mut cx = gpui_kit::VisualTestContext::from_window(*window.deref(), cx);
+            cx.update(|_window, app| {
+                let view = root.read(app).view.clone();
+                view.update(app, |view, cx| {
+                    view.open_with_focus(None);
+                    cx.notify();
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+
+            let panel = cx
+                .debug_bounds("settings-panel")
+                .expect("the settings panel is drawn");
+            // The About nav row's exact offset depends on the theme density
+            // the harness paints with, so walk down the nav column until the
+            // About page (and its button) is the one on screen.
+            for dy in [300.0, 340.0, 380.0, 420.0, 460.0, 500.0] {
+                let row = gpui_kit::point(panel.origin.x + px(80.0), panel.origin.y + px(dy));
+                cx.simulate_click(row, gpui_kit::Modifiers::none());
+                cx.run_until_parked();
+                cx.update(|window, cx| window.render_frame(cx));
+                if cx.debug_bounds("settings-check-updates").is_some() {
+                    break;
+                }
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.debug_bounds("settings-check-updates").is_some(),
+                "the About page draws its Check for updates button"
+            );
+            assert!(
+                cx.debug_bounds("settings-update-status").is_some(),
+                "the About page draws its update status line"
+            );
+        }
+    );
+
     #[::core::prelude::v1::test]
     fn wire_key_set_is_unchanged() {
         let value = Preferences::default().settings_value();
@@ -1534,6 +1742,50 @@ mod tests {
             text.contains(&orion_core::runtime::PROTOCOL_VERSION.to_string()),
             "About shows the wire protocol: {text}"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn update_status_text_covers_the_cached_states() {
+        assert_eq!(
+            update_status_text(&json!({})),
+            "Not checked yet",
+            "no check yet reads as not checked"
+        );
+        assert_eq!(
+            SettingsStore::default().update_status,
+            None,
+            "the store starts with no check on record"
+        );
+        assert_eq!(
+            update_status_text(&json!({ "pending": true })),
+            "Checking for updates…"
+        );
+        assert_eq!(
+            update_status_text(&json!({
+                "update_available": true,
+                "latest_version": "v2.0.0",
+            })),
+            "Update available: v2.0.0"
+        );
+        assert_eq!(
+            update_status_text(&json!({
+                "update_available": false,
+                "checked_at": "2026-12-09T00:00:00Z",
+            })),
+            "Up to date (checked 2026-12-09T00:00:00Z)"
+        );
+        assert_eq!(
+            update_status_text(&json!({ "error": "rate_limited" })),
+            "Check failed: rate_limited"
+        );
+        let raw = update_status_text(&json!({
+            "error": "boom https://api.github.com/repos/noemarch/orion/releases/latest"
+        }));
+        assert_eq!(
+            raw, "Check failed: unknown error",
+            "a non-taxonomy error never reaches the screen verbatim"
+        );
+        assert!(!raw.contains("boom"), "no raw error text leaks: {raw}");
     }
 
     #[::core::prelude::v1::test]
