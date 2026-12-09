@@ -32,6 +32,7 @@ pub mod store;
 pub mod tailscale;
 pub mod thread;
 pub(crate) mod transcript_manager;
+pub mod update;
 pub mod watcher;
 pub mod worktree;
 

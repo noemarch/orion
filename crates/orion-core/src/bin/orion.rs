@@ -17,6 +17,7 @@ use orion_core::engine::auth;
 use orion_core::engine::store::Store;
 use orion_core::engine::Engine;
 use orion_core::runtime::{current_session, serve};
+use orion_core::service::{ServiceArgs, ServiceVerb};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tower_http::cors::CorsLayer;
@@ -39,12 +40,14 @@ struct ServeArgs {
 /// The runtime daemon's arguments.
 struct DaemonArgs {
     state_dir: Option<PathBuf>,
+    session: Option<String>,
 }
 
 /// What this process was asked to run.
 enum Command {
     Serve(ServeArgs),
     Daemon(DaemonArgs),
+    Service(ServiceArgs),
 }
 
 struct ConnectionGuard {
@@ -199,12 +202,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     let args = match parse_args()? {
+        // The service verbs run synchronously against schtasks and exit
+        // before any Store/Engine exists: they must work (and refuse
+        // cleanly) on a machine where the engine has never run.
+        Command::Service(args) => {
+            std::process::exit(orion_core::service::run_service(args));
+        }
         Command::Daemon(args) => {
             // The daemon resolves its store and its socket from this variable.
             if let Some(dir) = args.state_dir {
                 std::env::set_var("ORION_DATA_DIR", dir);
             }
-            serve(&current_session()).await?;
+            let session = args.session.unwrap_or_else(current_session);
+            serve(&session).await?;
             return Ok(());
         }
         Command::Serve(args) => args,
@@ -261,18 +271,32 @@ fn format_socket_addr(addr: SocketAddr) -> String {
 fn parse_args() -> Result<Command, Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let command = args.first().cloned();
-    if matches!(command.as_deref(), Some("serve" | "daemon")) {
+    if matches!(command.as_deref(), Some("serve" | "daemon" | "service")) {
         args.remove(0);
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        if command.as_deref() == Some("daemon") {
-            eprintln!("Usage: orion daemon [--state-dir DIR]");
+        if command.as_deref() == Some("service") {
+            eprintln!(
+                "Usage: orion service <install|status|uninstall> [--state-dir DIR] [--session NAME] [--start]\n\
+                 \x20 install    Register the per-user logon task for the daemon (hidden, least-privilege);\n\
+                 \x20             --start also runs it once.\n\
+                 \x20 status     Print installed, task_state, daemon_running, lock_pid, session, state_dir.\n\
+                 \x20             Exit 0 iff the task is installed and the daemon lock is held, else 1.\n\
+                 \x20 uninstall  Delete the task. A running daemon is reported and left alone.\n\
+                 Exit codes: 0 success, 1 schtasks/runtime failure, 2 bad arguments or unsupported platform\n\
+                 (Windows only)."
+            );
+        } else if command.as_deref() == Some("daemon") {
+            eprintln!("Usage: orion daemon [--state-dir DIR] [--session NAME]");
         } else {
             eprintln!(
                 "Usage: orion serve [--host 127.0.0.1] [--port 0] [--state-dir DIR] [--dist dist]"
             );
         }
         std::process::exit(0);
+    }
+    if command.as_deref() == Some("service") {
+        return Ok(Command::Service(parse_service_args(&args)?));
     }
     if command.as_deref() == Some("daemon") {
         return Ok(Command::Daemon(parse_daemon_args(&args)?));
@@ -321,7 +345,10 @@ fn parse_args() -> Result<Command, Box<dyn std::error::Error>> {
 }
 
 fn parse_daemon_args(args: &[String]) -> Result<DaemonArgs, Box<dyn std::error::Error>> {
-    let mut parsed = DaemonArgs { state_dir: None };
+    let mut parsed = DaemonArgs {
+        state_dir: None,
+        session: None,
+    };
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -331,11 +358,61 @@ fn parse_daemon_args(args: &[String]) -> Result<DaemonArgs, Box<dyn std::error::
                     args.get(index).ok_or("--state-dir needs a value")?,
                 ));
             }
+            "--session" => {
+                index += 1;
+                parsed.session = Some(args.get(index).ok_or("--session needs a value")?.clone());
+            }
             other => {
                 eprintln!("Unknown argument: {other}");
-                eprintln!("Usage: orion daemon [--state-dir DIR]");
+                eprintln!("Usage: orion daemon [--state-dir DIR] [--session NAME]");
                 std::process::exit(2);
             }
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
+/// Parses `orion service <verb> [flags]`, where `args` is everything after
+/// the `service` word. Unknown verbs and flags print the usage and exit 2,
+/// like the other verbs.
+fn parse_service_args(args: &[String]) -> Result<ServiceArgs, Box<dyn std::error::Error>> {
+    fn usage() -> ! {
+        eprintln!("Unknown service verb or argument.");
+        eprintln!(
+            "Usage: orion service <install|status|uninstall> [--state-dir DIR] [--session NAME] [--start]"
+        );
+        std::process::exit(2);
+    }
+    let verb = match args.first().map(String::as_str) {
+        Some("install") => ServiceVerb::Install,
+        Some("status") => ServiceVerb::Status,
+        Some("uninstall") => ServiceVerb::Uninstall,
+        _ => usage(),
+    };
+    let mut parsed = ServiceArgs {
+        verb,
+        state_dir: None,
+        session: None,
+        start: false,
+    };
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--state-dir" => {
+                index += 1;
+                parsed.state_dir = Some(PathBuf::from(
+                    args.get(index).ok_or("--state-dir needs a value")?,
+                ));
+            }
+            "--session" => {
+                index += 1;
+                parsed.session = Some(args.get(index).ok_or("--session needs a value")?.clone());
+            }
+            "--start" => {
+                parsed.start = true;
+            }
+            _ => usage(),
         }
         index += 1;
     }
@@ -579,6 +656,48 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         Store::at(dir)
+    }
+
+    #[test]
+    fn daemon_args_accept_a_session_and_default_to_none() {
+        let parsed = parse_daemon_args(&[
+            "--state-dir".to_string(),
+            r"C:\Data Dir".to_string(),
+            "--session".to_string(),
+            "work".to_string(),
+        ])
+        .expect("the daemon flags parse");
+        assert_eq!(parsed.state_dir, Some(PathBuf::from(r"C:\Data Dir")));
+        assert_eq!(parsed.session.as_deref(), Some("work"));
+
+        let parsed = parse_daemon_args(&[]).expect("no flags parse");
+        assert_eq!(parsed.session, None);
+    }
+
+    #[test]
+    fn service_args_parse_the_three_verbs_and_flags() {
+        let parsed = parse_service_args(&[
+            "install".to_string(),
+            "--state-dir".to_string(),
+            r"C:\Data Dir".to_string(),
+            "--session".to_string(),
+            "work".to_string(),
+            "--start".to_string(),
+        ])
+        .expect("the install flags parse");
+        assert_eq!(parsed.verb, ServiceVerb::Install);
+        assert_eq!(parsed.state_dir, Some(PathBuf::from(r"C:\Data Dir")));
+        assert_eq!(parsed.session.as_deref(), Some("work"));
+        assert!(parsed.start);
+
+        let parsed = parse_service_args(&["status".to_string()]).expect("a bare verb parses");
+        assert_eq!(parsed.verb, ServiceVerb::Status);
+        assert_eq!(parsed.state_dir, None);
+        assert_eq!(parsed.session, None);
+        assert!(!parsed.start);
+
+        let parsed = parse_service_args(&["uninstall".to_string()]).expect("a bare verb parses");
+        assert_eq!(parsed.verb, ServiceVerb::Uninstall);
     }
 
     #[test]

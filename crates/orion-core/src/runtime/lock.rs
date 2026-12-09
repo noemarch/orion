@@ -8,7 +8,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{OrionError, Result};
 use crate::runtime::transport::{ensure_runtime_dir, runtime_dir, sanitize};
@@ -57,10 +57,15 @@ impl RuntimeLock {
 
     /// Whether a runtime already holds the lock for `session`.
     pub fn is_held(session: &str) -> bool {
+        is_held_at(&runtime_dir(), session)
+    }
+
+    /// Whether a runtime already holds the lock for `session` in `dir`.
+    pub fn is_held_at(dir: &Path, session: &str) -> bool {
         let Ok(file) = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(lock_path(session))
+            .open(lock_path_at(dir, session))
         else {
             // No file means no runtime has ever taken the session.
             return false;
@@ -82,13 +87,25 @@ impl Drop for RuntimeLock {
     }
 }
 
-fn lock_path(session: &str) -> PathBuf {
-    runtime_dir().join(format!("{}.lock", sanitize(session)))
+fn lock_path_at(dir: &Path, session: &str) -> PathBuf {
+    dir.join(format!("{}.lock", sanitize(session)))
+}
+
+/// Whether a runtime already holds the lock for `session` in `dir` — the
+/// directory-taking form of [`RuntimeLock::is_held`], for callers (the
+/// `service status` verb) that resolve a state directory themselves.
+pub fn is_held_at(dir: &Path, session: &str) -> bool {
+    RuntimeLock::is_held_at(dir, session)
 }
 
 /// The pid named in the lock file, for diagnostics only.
 pub fn lock_owner(session: &str) -> Option<u32> {
-    fs::read_to_string(lock_path(session))
+    lock_owner_at(&runtime_dir(), session)
+}
+
+/// The pid named in the lock file in `dir`, for diagnostics only.
+pub fn lock_owner_at(dir: &Path, session: &str) -> Option<u32> {
+    fs::read_to_string(lock_path_at(dir, session))
         .ok()?
         .trim()
         .parse()
@@ -234,7 +251,7 @@ mod tests {
     fn a_lock_left_by_a_dead_process_is_taken_over() {
         let session = unique_session("stale");
         ensure_runtime_dir().expect("the runtime directory exists");
-        let path = lock_path(&session);
+        let path = lock_path_at(&runtime_dir(), &session);
         // A pid no machine hands out: negative as a unix pid, invalid as a win32 pid.
         std::fs::write(&path, "4294967294\n").expect("a dead owner's lock file");
         assert!(!RuntimeLock::is_held(&session), "a dead pid holds nothing");
@@ -254,7 +271,7 @@ mod tests {
     fn a_lock_naming_a_live_process_is_taken_over() {
         let session = unique_session("recycled");
         ensure_runtime_dir().expect("the runtime directory exists");
-        let path = lock_path(&session);
+        let path = lock_path_at(&runtime_dir(), &session);
         std::fs::write(&path, format!("{}\n", std::process::id()))
             .expect("a lock file naming a live pid");
 
