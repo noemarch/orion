@@ -12,6 +12,8 @@ use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
 
+use super::usage::{codex_quota_from_entry, last_codex_quota_in_lines, QuotaWindow};
+
 /// A rollout file plus everything parsed from it so far.
 pub struct CodexTranscript {
     path: PathBuf,
@@ -24,6 +26,10 @@ pub struct CodexTranscript {
     started_at: Option<String>,
     active_turn_id: Option<String>,
     signature: String,
+    /// Windows from the last `token_count` event seen in the incremental
+    /// ingest, kept separate from the retained turns.
+    quota: Option<Vec<QuotaWindow>>,
+    usage_stale: bool,
 }
 
 struct Segment {
@@ -213,6 +219,8 @@ impl CodexTranscript {
             started_at: None,
             active_turn_id: None,
             signature: String::new(),
+            quota: None,
+            usage_stale: false,
         };
         transcript.refresh();
         Some(transcript)
@@ -230,9 +238,49 @@ impl CodexTranscript {
         &self.signature
     }
 
+    pub fn quota_windows(&self) -> Option<Vec<QuotaWindow>> {
+        self.quota.clone()
+    }
+
+    pub fn usage_stale(&self) -> bool {
+        self.usage_stale
+    }
+
+    /// Cache fingerprint: bound rollout path plus its consumed offset,
+    /// length and modification time.
+    pub fn usage_fingerprint(&self) -> String {
+        let (len, mtime) = super::claude::file_len_mtime(&self.path);
+        let consumed: u64 = self.segments.iter().map(|s| s.offset).sum();
+        format!("{}|{}|{}|{}", self.path.display(), consumed, len, mtime)
+    }
+
+    /// Bounded backwards tail-scan (at most 4 MiB) of this reader's bound
+    /// rollout for the last `token_count` event. Only a fallback for quota
+    /// the incremental ingest did not see; the path is the bound one.
+    pub fn probe_quota_tail(&self) -> Option<Vec<QuotaWindow>> {
+        use std::io::{Read, Seek, SeekFrom};
+        const MAX_TAIL: u64 = 4 * 1024 * 1024;
+        let mut file = fs::File::open(&self.path).ok()?;
+        let len = file.metadata().ok()?.len();
+        let start = len.saturating_sub(MAX_TAIL);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_TAIL).read_to_end(&mut bytes).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        // Backwards chunks stopping at the first token_count from the end
+        // is the single bounded window above; last-in-lines is that event.
+        last_codex_quota_in_lines(text.lines())
+    }
+
     pub fn refresh(&mut self) -> bool {
         let mut changed = false;
         for index in 0..self.segments.len() {
+            if let Ok(metadata) = fs::metadata(&self.segments[index].path) {
+                if metadata.len() < self.segments[index].offset {
+                    self.usage_stale = true;
+                    self.quota = None;
+                }
+            }
             let (bytes, offset) = {
                 let segment = &mut self.segments[index];
                 let Ok(bytes) = read_range(&segment.path, segment.offset, segment.end) else {
@@ -697,6 +745,8 @@ fn assistant_texts(text: &str) -> Vec<String> {
         started_at: None,
         active_turn_id: None,
         signature: String::new(),
+        quota: None,
+        usage_stale: false,
     };
     for line in text.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -745,6 +795,9 @@ fn normalize_dir(value: &str) -> String {
 }
 
 fn ingest(state: &mut CodexTranscript, entry: &Value) -> bool {
+    if let Some(windows) = codex_quota_from_entry(entry) {
+        state.quota = Some(windows);
+    }
     let payload = entry.get("payload").cloned().unwrap_or(Value::Null);
     let ts = entry
         .get("timestamp")
@@ -1314,6 +1367,8 @@ mod tests {
             started_at: None,
             active_turn_id: None,
             signature: String::new(),
+            quota: None,
+            usage_stale: false,
         };
         assert!(ingest(&mut transcript, &message("user", "Inspect this")));
         assert!(ingest(
@@ -1359,6 +1414,8 @@ mod tests {
             started_at: None,
             active_turn_id: None,
             signature: String::new(),
+            quota: None,
+            usage_stale: false,
         };
         assert!(ingest(&mut transcript, &message("assistant", "Done")));
         assert!(ingest(
@@ -1376,6 +1433,46 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn token_count_events_set_the_last_quota_in_ingest() {
+        let mut transcript = CodexTranscript {
+            path: PathBuf::from("rollout.jsonl"),
+            segments: Vec::new(),
+            session_id: "t1".into(),
+            history_id: "h1".into(),
+            turns: Vec::new(),
+            tools: HashMap::new(),
+            messages: Vec::new(),
+            started_at: None,
+            active_turn_id: None,
+            signature: String::new(),
+            quota: None,
+            usage_stale: false,
+        };
+        assert!(transcript.quota_windows().is_none());
+        ingest(
+            &mut transcript,
+            &entry(
+                "event_msg",
+                json!({"type":"token_count","rate_limits":{"primary":{"used_percent":10.0,"resets_at":111,"window_minutes":300}}}),
+            ),
+        );
+        ingest(
+            &mut transcript,
+            &entry(
+                "event_msg",
+                json!({"type":"token_count","rate_limits":{
+                    "primary":{"used_percent":42.0,"resets_at":222,"window_minutes":300},
+                    "secondary":{"used_percent":7.5,"resets_at":333,"window_minutes":10080},
+                }}),
+            ),
+        );
+        let windows = transcript.quota_windows().expect("last quota wins");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].used_percent, 42.0);
+        assert_eq!(windows[1].key, "secondary");
     }
 
     #[test]
@@ -1483,6 +1580,8 @@ mod tests {
             started_at: None,
             active_turn_id: None,
             signature: String::new(),
+            quota: None,
+            usage_stale: false,
         };
         for line in text.lines() {
             let line = line.trim();
@@ -1579,6 +1678,8 @@ mod tests {
             started_at: None,
             active_turn_id: None,
             signature: String::new(),
+            quota: None,
+            usage_stale: false,
         };
         assert!(transcript.refresh());
         let texts = transcript

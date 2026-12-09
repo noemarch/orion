@@ -15,6 +15,8 @@ use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
 
+use super::usage::{claude_entry_tokens, TokenUsage};
+
 /// A session file plus everything parsed from it so far.
 pub struct ClaudeTranscript {
     path: PathBuf,
@@ -25,6 +27,12 @@ pub struct ClaudeTranscript {
     /// Tools whose result has not arrived yet, by `tool_use` id: `(turn index, part index)`.
     pending: Vec<(String, usize, usize)>,
     signature: String,
+    /// Session token totals accumulated in the same incremental ingest,
+    /// separate from the retained (trimmed) turns.
+    usage: TokenUsage,
+    /// The file shrank below the consumed offset (truncation/rotation):
+    /// the accumulated totals can no longer be trusted and are not rescanned.
+    usage_stale: bool,
 }
 
 impl ClaudeTranscript {
@@ -50,6 +58,8 @@ impl ClaudeTranscript {
             turns: Vec::new(),
             pending: Vec::new(),
             signature: String::new(),
+            usage: TokenUsage::default(),
+            usage_stale: false,
         };
         transcript.refresh();
         Some(transcript)
@@ -68,7 +78,31 @@ impl ClaudeTranscript {
     }
 
     /// Ingests everything appended since the last call. Returns whether the transcript changed.
+    pub fn token_usage(&self) -> TokenUsage {
+        self.usage
+    }
+
+    pub fn usage_stale(&self) -> bool {
+        self.usage_stale
+    }
+
+    /// Cache fingerprint for the usage answer: consumed offset plus the
+    /// file's length and modification time.
+    pub fn usage_fingerprint(&self) -> String {
+        let (len, mtime) = file_len_mtime(&self.path);
+        format!("{}|{}|{}|{}", self.path.display(), self.offset, len, mtime)
+    }
+
     pub fn refresh(&mut self) -> bool {
+        if let Ok(metadata) = fs::metadata(&self.path) {
+            if metadata.len() < self.offset {
+                // Truncated or rotated under us: bail to stale rather than
+                // rescan from zero on every poll.
+                self.usage_stale = true;
+                self.usage = TokenUsage::default();
+                return false;
+            }
+        }
         let Ok(bytes) = read_from(&self.path, self.offset) else {
             return false;
         };
@@ -87,6 +121,8 @@ impl ClaudeTranscript {
             let Ok(entry) = serde_json::from_str::<Value>(line) else {
                 continue; // a torn or unknown record: skip it, never fail the lens
             };
+            let entry_tokens = claude_entry_tokens(&entry);
+            self.usage.add(entry_tokens);
             if ingest(&mut self.turns, &mut self.pending, &entry) {
                 changed = true;
             }
@@ -116,6 +152,19 @@ impl ClaudeTranscript {
     pub fn turns(&self) -> &[Value] {
         &self.turns
     }
+}
+
+pub fn file_len_mtime(path: &Path) -> (u64, u64) {
+    let Ok(metadata) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    (metadata.len(), mtime)
 }
 
 fn read_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {

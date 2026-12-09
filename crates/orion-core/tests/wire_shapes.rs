@@ -270,6 +270,50 @@ fn the_model_routes_are_the_provider_contract() {
 }
 
 #[test]
+fn the_usage_route_answers_locally_for_a_shell_pane() {
+    let dir = std::env::temp_dir().join(format!("orion-usage-{}", uuid::Uuid::new_v4()));
+    let store = orion_core::engine::store::Store::at(dir.clone());
+    let engine = Engine::with_store(store);
+    std::fs::remove_dir_all(&dir).ok();
+
+    // Missing pane_id is the conversation route's 400; unknown pane is 404.
+    let missing_param = engine.http("GET", "/api/pane/usage", &Value::Null);
+    assert_eq!(missing_param.0, 400, "{missing_param:?}");
+    let missing_pane = engine.http("GET", "/api/pane/usage?pane_id=nope", &Value::Null);
+    assert_eq!(missing_pane.0, 404, "{missing_pane:?}");
+
+    // A shell pane has no provider usage: a 200 unavailable answer, never
+    // fabricated figures.
+    let shell = if cfg!(windows) {
+        ShellKind::Cmd
+    } else {
+        ShellKind::Bash
+    };
+    let spec = LaunchSpec::for_shell(shell, &[]).expect("a shell on PATH");
+    let pane_id = uuid::Uuid::new_v4().to_string();
+    engine
+        .spawn_pane(PaneConfig {
+            id: pane_id.clone(),
+            workspace_id: uuid::Uuid::new_v4().to_string(),
+            tab_id: uuid::Uuid::new_v4().to_string(),
+            agent: AgentKind::from(shell),
+            label: shell.display_name().to_string(),
+            cwd: std::env::temp_dir(),
+            spec,
+            args: Vec::new(),
+            shell_path: None,
+            launch_command: None,
+            access: orion_core::access::AccessMode::Supervised,
+            size: TerminalSize::default(),
+        })
+        .expect("the shell pane starts");
+    let usage = get(&engine, &format!("/api/pane/usage?pane_id={pane_id}"));
+    assert_eq!(usage["status"], "unavailable", "{usage}");
+    assert_eq!(usage["reason"], "unsupported_provider", "{usage}");
+    engine.http("POST", "/api/pane/close", &json!({ "pane_id": pane_id }));
+}
+
+#[test]
 fn the_access_routes_round_trip_every_mode_a_provider_takes() {
     let dir = std::env::temp_dir().join(format!("orion-access-{}", uuid::Uuid::new_v4()));
     let store = orion_core::engine::store::Store::at(dir.clone());

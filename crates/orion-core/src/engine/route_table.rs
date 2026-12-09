@@ -176,6 +176,7 @@ impl RouteTable {
             ("POST", "/api/pane/queue/remove") => self.queue_remove(body),
             ("GET", "/api/pane/read") => self.read_pane(&query),
             ("GET", "/api/pane/conversation") => self.conversation(&query),
+            ("GET", "/api/pane/usage") => self.pane_usage(&query),
             ("GET", "/api/pane/omo-tasks") => self.omo_tasks(&query),
             ("GET", "/api/pane/commands") => self.pane_commands(&query),
             ("GET", "/api/pane/plan") => self.pane_plan(&query),
@@ -2543,6 +2544,29 @@ impl RouteTable {
                 "turns": [],
                 "sent": sent,
             }),
+        ))
+    }
+
+    /// GET /api/pane/usage: local provider usage for the focused pane,
+    /// from the transcript reader bound through the conversation path.
+    /// Always 200 for a known pane (unavailable is a status, not an error);
+    /// a missing pane_id is a 400 and an unknown pane a 404, like the
+    /// conversation route.
+    fn pane_usage(
+        &self,
+        query: &HashMap<String, String>,
+    ) -> std::result::Result<(u16, Value), (u16, Value)> {
+        let pane_id = required(query, "pane_id")?;
+        let pane = self.pane(pane_id)?;
+        Ok((
+            200,
+            self.transcripts.usage(
+                pane_id,
+                pane.agent,
+                &pane.cwd,
+                pane.started(),
+                &pane.visible_text(),
+            ),
         ))
     }
 

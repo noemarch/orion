@@ -135,6 +135,12 @@ pub struct OrionApp {
     cached_working_agents: usize,
     cached_pane_count: usize,
     cached_session_available: bool,
+    /// Self-labeling local usage text for the focused pane, when the
+    /// usage read answered with figures. `None` is the explicit
+    /// "usage unavailable locally" fallback, never a bare number.
+    cached_usage: Option<String>,
+    /// Exact figures for the usage slot's aria label.
+    cached_usage_aria: Option<String>,
 }
 
 /// The runtime session this shell belongs to.
@@ -659,6 +665,8 @@ impl OrionApp {
             cached_working_agents: 0,
             cached_pane_count: 0,
             cached_session_available: false,
+            cached_usage: None,
+            cached_usage_aria: None,
         };
 
         // Lifecycle clicks are events, so the shell re-renders at once instead
@@ -1473,6 +1481,14 @@ impl OrionApp {
         } else {
             "panes unavailable".to_string()
         };
+        let usage_text = self
+            .cached_usage
+            .clone()
+            .unwrap_or_else(|| "usage unavailable locally".to_string());
+        let usage_aria = self
+            .cached_usage_aria
+            .clone()
+            .unwrap_or_else(|| "usage unavailable locally".to_string());
         div()
             .id("global-status-bar")
             .flex()
@@ -1511,8 +1527,8 @@ impl OrionApp {
                 div()
                     .id("global-status-cost")
                     .test_support()
-                    .aria_label("usage unavailable locally")
-                    .child("usage unavailable locally"),
+                    .aria_label(usage_aria)
+                    .child(usage_text),
             )
             .child(format!("Orion {}", env!("CARGO_PKG_VERSION")))
     }
@@ -2066,6 +2082,178 @@ impl OrionApp {
         } else {
             None
         };
+
+        // Local usage for the focused pane, read the same synchronous way
+        // as the reads above. Any non-200 or non-figure answer leaves the
+        // explicit unavailable fallback in place.
+        let (usage, usage_aria) = match self.focused_pane.clone() {
+            Some(pane_id) => {
+                let (status, body) = engine.http(
+                    "GET",
+                    &format!("/api/pane/usage?pane_id={pane_id}"),
+                    &Value::Null,
+                );
+                if status == 200 {
+                    format_usage_label(&body)
+                } else {
+                    (None, None)
+                }
+            }
+            None => (None, None),
+        };
+        self.cached_usage = usage;
+        self.cached_usage_aria = usage_aria;
+    }
+}
+
+/// A window length like `5h` / `7d` from Codex's `window_minutes`.
+fn usage_window_label(window: &Value) -> String {
+    match window.get("window_minutes").and_then(Value::as_i64) {
+        Some(minutes) if minutes > 0 && minutes % 10080 == 0 => {
+            format!("{}d", minutes / 10080)
+        }
+        Some(minutes) if minutes > 0 && minutes % 1440 == 0 => {
+            format!("{}d", minutes / 1440)
+        }
+        Some(minutes) if minutes > 0 && minutes % 60 == 0 => format!("{}h", minutes / 60),
+        Some(minutes) if minutes > 0 => format!("{minutes}m"),
+        _ => window
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("limit")
+            .to_ascii_lowercase(),
+    }
+}
+
+/// `resets_at` epoch seconds as a plain local `HH:MM`, when it parses.
+fn usage_reset_time(window: &Value) -> Option<String> {
+    let secs = window.get("resets_at").and_then(Value::as_i64)?;
+    let stamp = chrono::DateTime::from_timestamp(secs, 0)?;
+    Some(
+        stamp
+            .with_timezone(&chrono::Local)
+            .format("%H:%M")
+            .to_string(),
+    )
+}
+
+fn usage_percent(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+fn usage_abbrev(count: u64) -> String {
+    if count >= 1_000_000 {
+        let text = format!("{:.1}M", count as f64 / 1_000_000.0);
+        text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+    } else if count >= 1_000 {
+        format!("{}k", count / 1_000)
+    } else {
+        count.to_string()
+    }
+}
+
+/// The footer's usage text from a `/api/pane/usage` answer: a short
+/// self-labeling line for display and the exact figures for aria.
+/// Anything that is not a figure-bearing answer is `(None, None)`, which
+/// the bar renders as the explicit local-unavailable fallback — a bare
+/// `%` or `$` with no label is never produced.
+fn format_usage_label(body: &Value) -> (Option<String>, Option<String>) {
+    match body.get("status").and_then(Value::as_str) {
+        Some("quota") => {
+            let Some(windows) = body.get("windows").and_then(Value::as_array) else {
+                return (None, None);
+            };
+            let Some(primary) = windows
+                .iter()
+                .find(|w| w.get("key").and_then(Value::as_str) == Some("primary"))
+                .or_else(|| windows.first())
+            else {
+                return (None, None);
+            };
+            let Some(used) = primary.get("used_percent").and_then(Value::as_f64) else {
+                return (None, None);
+            };
+            let mut display = format!(
+                "Codex {} · {}% used",
+                usage_window_label(primary),
+                usage_percent(used)
+            );
+            if let Some(reset) = usage_reset_time(primary) {
+                display.push_str(&format!(" · resets {reset}"));
+            }
+            let mut aria_parts = Vec::new();
+            for window in windows {
+                let Some(used) = window.get("used_percent").and_then(Value::as_f64) else {
+                    continue;
+                };
+                let key = window
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("window");
+                let mut part = format!("{key} {}% used", usage_percent(used));
+                if let Some(reset) = usage_reset_time(window) {
+                    part.push_str(&format!(" (resets {reset})"));
+                }
+                if let Some(minutes) = window.get("window_minutes").and_then(Value::as_i64) {
+                    part.push_str(&format!(" [{minutes} min window]"));
+                }
+                aria_parts.push(part);
+            }
+            if aria_parts.is_empty() {
+                return (None, None);
+            }
+            (
+                Some(display),
+                Some(format!("Codex quota: {}", aria_parts.join(", "))),
+            )
+        }
+        Some("ok") => {
+            let Some(tokens) = body.get("tokens") else {
+                return (None, None);
+            };
+            let count = |name: &str| tokens.get(name).and_then(Value::as_u64).unwrap_or(0);
+            let (input, output, cache_read, cache_creation) = (
+                count("input"),
+                count("output"),
+                count("cache_read"),
+                count("cache_creation"),
+            );
+            let total = input + output + cache_read + cache_creation;
+            let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+            let cost = if provider == "opencode" {
+                body.get("cost_usd").and_then(Value::as_f64)
+            } else {
+                None
+            };
+            let cost_text = cost.map(|cost| format!(" · ${cost:.2}"));
+            let name = match provider {
+                "claude" => "Claude session",
+                "opencode" => "OpenCode session",
+                _ => return (None, None),
+            };
+            let suffix = if provider == "claude" {
+                " (not quota)"
+            } else {
+                ""
+            };
+            let display = format!(
+                "{name} · {} tok{}{suffix}",
+                usage_abbrev(total),
+                cost_text.as_deref().unwrap_or("")
+            );
+            let mut aria = format!(
+                "{name} tokens: {input} input, {output} output, {cache_read} cache read, {cache_creation} cache creation (not a quota)"
+            );
+            if let Some(cost) = cost {
+                aria.push_str(&format!(", cost ${cost:.2}"));
+            }
+            (Some(display), Some(aria))
+        }
+        _ => (None, None),
     }
 }
 
@@ -3371,6 +3559,66 @@ mod tests {
                 attach["keep_size"], true,
                 "the split keeps the pane's size: the attach does not resize it"
             );
+        }
+    );
+
+    crate::orion_test!(
+        fn usage_labels_are_self_labeling_with_exact_aria_figures(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let _ = cx;
+            // Codex quota: the window and reset are named, never a bare %.
+            let (display, aria) = format_usage_label(&json!({
+                "status": "quota", "kind": "quota", "provider": "codex", "session_id": "s1",
+                "windows": [
+                    {"key":"primary","label":"Primary","used_percent":42.0,"resets_at":1767225600,"window_minutes":300},
+                    {"key":"secondary","label":"Secondary","used_percent":7.5,"resets_at":1767225600,"window_minutes":10080},
+                ],
+            }));
+            let display = display.expect("quota display");
+            assert!(
+                display.starts_with("Codex 5h · 42% used · resets "),
+                "{display}"
+            );
+            let aria = aria.expect("quota aria");
+            assert!(aria.contains("primary 42% used"), "{aria}");
+            assert!(aria.contains("secondary 7.5% used"), "{aria}");
+            assert!(aria.contains("10080 min window"), "{aria}");
+
+            // Claude tokens are session tokens, explicitly not quota.
+            let (display, aria) = format_usage_label(&json!({
+                "status": "ok", "kind": "tokens", "provider": "claude", "session_id": "s2",
+                "tokens": {"input":1200000,"output":34567,"cache_read":1000,"cache_creation":2000},
+                "cost_usd": null,
+            }));
+            let display = display.expect("claude display");
+            assert!(
+                display.starts_with("Claude session · 1.2M tok"),
+                "{display}"
+            );
+            assert!(display.ends_with("(not quota)"), "{display}");
+            assert!(!display.contains('$'), "{display}");
+            let aria = aria.expect("claude aria");
+            assert!(aria.contains("1200000 input"), "{aria}");
+
+            // OpenCode tokens carry cost only when the store reported one.
+            let (display, aria) = format_usage_label(&json!({
+                "status": "ok", "kind": "tokens", "provider": "opencode", "session_id": "s3",
+                "tokens": {"input":84000,"output":0,"cache_read":0,"cache_creation":0},
+                "cost_usd": 1.23,
+            }));
+            let display = display.expect("opencode display");
+            assert_eq!(display, "OpenCode session · 84k tok · $1.23");
+            assert!(aria.expect("opencode aria").contains("cost $1.23"));
+
+            // Unavailable answers never become figures.
+            for body in [
+                json!({"status":"unavailable","reason":"unsupported_provider"}),
+                json!({"status":"unavailable","reason":"no_session_bound"}),
+                Value::Null,
+            ] {
+                assert_eq!(format_usage_label(&body), (None, None));
+            }
         }
     );
 
