@@ -25,6 +25,7 @@ use crate::engine::store::{spec_for_saved_pane, Store, DEFAULT_SIZE};
 use crate::engine::tailscale;
 use crate::engine::thread::{is_git_repo, Project, Thread};
 use crate::engine::transcript_manager::TranscriptManager;
+use crate::engine::update::{self, UpdateFetcher, UpdateResult, UpdateState};
 use crate::engine::watcher::Watcher;
 use crate::engine::{expand_home, home_dir, PROTOCOL_VERSION};
 use crate::error::Result;
@@ -44,6 +45,13 @@ pub struct RouteTable {
     /// The grid revision last written for each pane, so a flush only writes what changed.
     histories: Mutex<HashMap<String, u64>>,
     version: String,
+    /// The manual update check's single-flight flag and cached result. The
+    /// `Arc` lets the one fetch thread own the state after the POST that
+    /// started it has already answered.
+    update_state: Arc<Mutex<UpdateState>>,
+    /// How a started check fetches its answer; production is the GitHub
+    /// call in `engine::update`, tests substitute a canned answer.
+    update_fetcher: UpdateFetcher,
 }
 
 impl RouteTable {
@@ -70,6 +78,8 @@ impl RouteTable {
             preferences,
             histories: Mutex::new(HashMap::new()),
             version,
+            update_state: Arc::new(Mutex::new(UpdateState::default())),
+            update_fetcher: Arc::new(update::fetch_latest_release),
         }
     }
 
@@ -255,19 +265,14 @@ impl RouteTable {
                 }
                 Ok((204, Value::Null))
             }
-            ("GET", "/api/orion/update") => Ok((
-                200,
-                json!({
-                    "supported": false,
-                    "phase": "idle",
-                    "server_version": env!("CARGO_PKG_VERSION"),
-                    "binary_version": env!("CARGO_PKG_VERSION"),
-                    "stale": false,
-                    "output": null,
-                    "finished_at": null,
-                }),
-            )),
-            ("POST", "/api/orion/update") => Ok((200, json!({ "ok": true }))),
+            // GET answers from the cache only — it never fetches. The fetch
+            // is the POST's one background thread, started by an explicit
+            // user click and single-flighted there.
+            ("GET", "/api/orion/update") => Ok((200, self.update_value())),
+            ("POST", "/api/orion/update") => {
+                self.start_update_check();
+                Ok((200, json!({ "ok": true, "pending": true })))
+            }
             ("GET", "/api/access") => Ok((200, self.access())),
             (_, path) if path.starts_with("/api/") => Err(api_error(
                 404,
@@ -280,6 +285,76 @@ impl RouteTable {
     }
 
     // ---- handlers ----
+
+    /// Starts the one update-check fetch thread, unless one is already
+    /// running. Returns whether this call started it; either way the POST
+    /// answers `pending` immediately and the fetch lands in the cache.
+    fn start_update_check(&self) -> bool {
+        {
+            let mut state = self.update_state.lock();
+            if !state.begin() {
+                return false;
+            }
+        }
+        let state = Arc::clone(&self.update_state);
+        let fetcher = Arc::clone(&self.update_fetcher);
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        std::thread::spawn(move || {
+            let checked_at = update::now_rfc3339();
+            let result = match fetcher(&current) {
+                Ok(release) => UpdateResult {
+                    latest_version: Some(release.tag_name),
+                    update_available: release.update_available,
+                    release_url: release.release_url,
+                    checked_at: Some(checked_at),
+                    error: None,
+                },
+                Err(error) => UpdateResult {
+                    latest_version: None,
+                    update_available: false,
+                    release_url: None,
+                    checked_at: Some(checked_at),
+                    // Only the sanitized taxonomy ever reaches the UI.
+                    error: Some(error.to_string()),
+                },
+            };
+            state.lock().finish(result);
+        });
+        true
+    }
+
+    /// The cached update-check answer for `GET /api/orion/update`. Never
+    /// fetches: before the first click every result field is empty, and a
+    /// check already in flight reads as `phase: "checking"`.
+    fn update_value(&self) -> Value {
+        let state = self.update_state.lock();
+        let (latest_version, update_available, release_url, checked_at, error) = match &state.result
+        {
+            Some(result) => (
+                result.latest_version.clone(),
+                result.update_available,
+                result.release_url.clone(),
+                result.checked_at.clone(),
+                result.error.clone(),
+            ),
+            None => (None, false, None, None, None),
+        };
+        json!({
+            "supported": true,
+            "phase": if state.pending { "checking" } else { "idle" },
+            "pending": state.pending,
+            "server_version": env!("CARGO_PKG_VERSION"),
+            "binary_version": env!("CARGO_PKG_VERSION"),
+            "stale": false,
+            "output": null,
+            "finished_at": checked_at.clone(),
+            "latest_version": latest_version,
+            "update_available": update_available,
+            "release_url": release_url,
+            "checked_at": checked_at,
+            "error": error,
+        })
+    }
 
     fn access(&self) -> Value {
         let output = tailscale::read_tailscale();
@@ -4368,6 +4443,101 @@ mod tests {
             "test".to_string(),
             Arc::new(ConnectionRegistry::new()),
         )
+    }
+
+    #[test]
+    fn update_get_reports_the_empty_cache_without_fetching() {
+        let mut routes = test_routes();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        routes.update_fetcher = Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(update::ERROR_NETWORK)
+        });
+
+        let (status, body) = routes.http("GET", "/api/orion/update", &Value::Null);
+        assert_eq!(status, 200);
+        assert_eq!(body["supported"], true);
+        assert_eq!(body["phase"], "idle");
+        assert_eq!(body["pending"], false);
+        assert_eq!(body["latest_version"], Value::Null);
+        assert_eq!(body["update_available"], false);
+        assert_eq!(body["release_url"], Value::Null);
+        assert_eq!(body["checked_at"], Value::Null);
+        assert_eq!(body["error"], Value::Null);
+        // The pre-existing stub fields are still answered.
+        assert_eq!(body["server_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["binary_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["stale"], false);
+        assert_eq!(body["output"], Value::Null);
+        assert_eq!(body["finished_at"], Value::Null);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a GET never fetches"
+        );
+    }
+
+    #[test]
+    fn update_post_is_single_flight_and_lands_in_the_cache() {
+        let mut routes = test_routes();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        routes.update_fetcher = Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Stay in flight long enough for the second POST to arrive.
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Ok(update::ParsedRelease {
+                tag_name: "v99.0.0".to_string(),
+                update_available: true,
+                release_url: Some(
+                    "https://github.com/noemarch/orion/releases/tag/v99.0.0".to_string(),
+                ),
+            })
+        });
+
+        let (status, body) = routes.http("POST", "/api/orion/update", &json!({}));
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "ok": true, "pending": true }));
+
+        let (status, body) = routes.http("POST", "/api/orion/update", &json!({}));
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            json!({ "ok": true, "pending": true }),
+            "a second POST while pending answers the same pending shape"
+        );
+
+        // Poll the cache (GET) until the single fetch lands.
+        let mut landed = Value::Null;
+        for _ in 0..100 {
+            let (_, body) = routes.http("GET", "/api/orion/update", &Value::Null);
+            if body["pending"] == false && body["checked_at"].is_string() {
+                landed = body;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "two POSTs started exactly one fetch"
+        );
+        assert_eq!(landed["supported"], true);
+        assert_eq!(landed["phase"], "idle");
+        assert_eq!(landed["latest_version"], "v99.0.0");
+        assert_eq!(landed["update_available"], true);
+        assert_eq!(
+            landed["release_url"],
+            "https://github.com/noemarch/orion/releases/tag/v99.0.0"
+        );
+        assert_eq!(landed["error"], Value::Null);
+        assert!(
+            landed["checked_at"]
+                .as_str()
+                .is_some_and(|stamp| stamp.ends_with('Z')),
+            "checked_at is an RFC 3339 stamp: {landed}"
+        );
     }
 
     fn git_thread_project() -> PathBuf {
