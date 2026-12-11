@@ -6,59 +6,38 @@ value. When a component needs a value that is not here, add it to both first.
 
 ## 1. Atmosphere & Identity
 
-The base world is Orca Neutral: a chat surface first, an operations console second. The tokens
-live in `crates/orion-ui/src/theme.rs` (the generated table in §2 mirrors them and drift tests
-fail when the two disagree): near-black neutral ground `#0a0a0b` in dark with flat gray panels,
-the derived neutral paper in light, and porcelain text `#ececec` in dark. There is no chrome
-accent hue. Primary actions are near-white on near-black (inverted in light), and focus rings,
-selection fills and the terminal cursor are neutral grays. Agent states carry the only saturated
-colors — Working is a neutral-white pulse, Needs input a single amber, Done green, Error ruby,
-Idle faint gray, never green — and the state word always stays in visible text or an accessible
-name, never color alone. The user's chat turns stay neutral raised cards, so a long thread never
-turns into a wall of color. Dark is the default, light follows the same hierarchy, and
-comfortable or compact density changes scale without changing information architecture.
+Orca Neutral: chat surface first, operations console second. Tokens in `theme.rs` (§2 mirrors
+them; drift tests fail on disagreement): near-black ground, flat gray panels, porcelain text in
+dark; derived paper in light. No chrome accent — primary near-white on near-black (inverted in
+light), focus/selection/cursor neutral grays. Only saturated colors are agent states (Working
+neutral-white pulse, Needs input amber, Done green, Error ruby, Idle faint gray, never green),
+always with the state word in text/accessible name. User turns are neutral raised cards; dark
+default, light same hierarchy, density scales without changing architecture (§§3–4).
 
-The sidebar is one grid: a leading cell that says who or what a row is (the coding agent's brand
-mark, else the place's own glyph), a title, and a trailing cell that says how it is. Projects and
-their threads come first, then workspaces and their panes; sections are parted by space and a dim
-head. Hover and selection share one neutral fill; the chosen row takes it flat, with no colored
-rail. Brand marks are the only other color there. At narrow widths the sidebar collapses to a
-rail: a row keeps its leading mark and its state as one dot, and its title, tokens and row
-actions wait for the full sidebar. One full-width titlebar sits across the top of the window
-(P2: the sidebar carries no titlebar of its own — Search sits directly under the app header);
-the sidebar's own bottom-left keeps the gear and help controls. The right column is the agent's
-own panel — transcript by default, one cycle-click to Review or Source Control (P4) — headed by
-the focused agent's name and model, and the window's bottom edge is one full-width status bar:
-working/host counts and panes on the left with honest unavailable fallbacks, branch count and
-usage on the right, version at the very end. It is the only place counts live; no column repeats
-them.
+Layout: sidebar grid (projects→threads, workspaces→panes; leading mark/title/trailing state;
+neutral hover/selection, no colored rail; rail = mark+dot at narrow widths) under one full-width
+titlebar (P2: Search under app header, gear/help bottom-left); right column = focused agent's
+panel (Transcript default, cycle-click Source Control/Review, P4); bottom status bar alone
+carries counts — working/hosts/panes left, branch/usage right, version last (§§4–5).
 
-Messages say only what the person needs now, not everything the app knows:
-- Something to do: one sentence and the control that does it ("Couldn't attach [Try again]").
-- Only waiting: one muted phrase, in one place ("Connecting…"); never the same state twice on screen.
-- Causes, internals and conditions stay folded away (a Details toggle) or appear only when they
-  apply. A known cause is the sentence ("PC disk is full"); a generic fallback never pushes it aside.
-- One situation, one message, one place.
-- The resting screen is calm: a destructive control looks neutral until it asks to confirm;
-  danger color is for the moment of risk.
+Messages say only what's needed now: actionable — one sentence + its control; waiting — one
+muted phrase, one place, never repeated; causes/internals folded (Details) or shown only when
+they apply, a known cause as the sentence; one situation, one message, one place. Resting screen
+calm: destructive controls neutral until they confirm.
 
 ## 2. Colors
 
 ### Palette
 
-All colors are authored in `crates/orion-ui/src/theme.rs` as three token groups kept in lockstep
-over one neutral ramp: the legacy tokens (`surface_base`…, `accent`, `status_*`), the
-Herd-reference additions (`surface_canvas`…, `diff_*`, badges, chips), and the `restyle_*` tokens
-the shell actually paints with. A value changes in all three groups or seams mismatch. Dark is
-the Orca Neutral ramp — ground `#0a0a0b`, panel `#131315`, elevated `#1c1c1f`, hover `#212124`,
-selected `#2a2a2e`, input `#101012`, borders `#26262a` / subtle `#1e1e21` / strong `#3a3a3e`,
-text `#ececec` / muted `#a1a1aa` / faint `#71717a`. Light is its derived neutral counterpart
-(paper `#fafafa`, ink `#18181b`, the same faint gray). There is no saturated chrome accent:
-primary/send is a near-white fill with a near-black label (inverted in light), the focus ring is
-`#d4d4d8`, selection is a neutral fill, and the terminal cursor is `#e4e4e7`. Agent status is
-the only saturated color left — Working neutral-white, Needs input a single amber `#e5b84b`,
-Done green `#3fb950`, Error ruby `#f85149`, Idle faint `#71717a` — always with its word in text
-or accessible name, never color alone.
+All colors are authored in `crates/orion-ui/src/theme.rs` as three lockstep token groups over one
+neutral ramp (see Token groups): legacy (`surface_base`…, `accent`, `status_*`), Herd-reference
+(`surface_canvas`…, `diff_*`, badges, chips), `restyle_*` (the shell's paint). Change a value in
+all shared groups or seams mismatch. Dark core ramp: ground `#0a0a0b`, panel `#131315`, elevated
+`#1c1c1f`, border `#26262a`, text `#ececec`/`#a1a1aa`/`#71717a` (full ramp in table); light is
+its derived counterpart (paper `#fafafa`, ink `#18181b`). No saturated chrome accent: primary
+near-white on near-black (inverted in light), focus ring `#d4d4d8`, selection/cursor neutral.
+Saturated color is agent status only — Working neutral-white, Needs input amber `#e5b84b`, Done
+green `#3fb950`, Error ruby `#f85149`, Idle faint `#71717a` — always with its word, never alone.
 
 The table between the markers is mirrored value-for-value: the drift tests in theme.rs
 (`cargo test -p orion-ui --lib theme`) parse it and fail when code and table disagree. Change a
@@ -185,68 +164,29 @@ Normal and bright slots may share a colour to preserve the palette while keeping
 
 ### Terminal and syntax
 
-The terminal surfaces (`--term-bg`, `--term-fg`, `--term-cursor`, `--term-selection`) are rows in
-the same table, and the ANSI‑256 palette in theme.rs is the standard xterm palette — it does not
-change with the UI theme. Programs pick their own cell colors for the one terminal background;
-dim text is expected to sit lower in contrast, and box-drawing or block glyphs keep the program's
-color so borders and bars still meet the background. The cursor and selection are neutral grays
-in both modes (`#e4e4e7` cursor on the near-black ground), so the terminal never reintroduces
-the retired chrome hue through its own surface; text the program colors itself (a TUI's own
-accent) is the program's business and is drawn as sent.
+Terminal surfaces (`--term-*`) are table rows; ANSI‑256 in theme.rs is the standard xterm palette,
+theme-independent. Programs color their own cells (box/block glyphs, dim text, TUI accents) drawn
+as sent; cursor/selection stay neutral. Overlays: scrim plain black alpha, menus/popovers on
+elevated ground with hairline, no blur/glass (§7). Code (chat/diff/files) uses `--syntax-*`
+(keyword/string/number/type/variable/meta) readable on panel/elevated; diff add/del use own
+text+fill tokens on tinted washes, hunk strips on elevated — `+`/`-` and words, never color
+alone. `--pdf-page` `#ffffff` both modes: paper, not UI, never tinted. Partial file views say so
+in words+icon beside the meta line (`--notice`); unpreviewable/opening/loading states are one
+plain sentence, never blank; line numbers quieter than code.
 
-The overlay surfaces follow the same rule: the modal scrim is a plain black alpha token, menus
-and popovers paint from the elevated ground with a hairline edge, and no surface in the shell
-uses blur or glass as decoration — depth is tonal step plus hairline (§7).
-
-Code in chat, diffs and the file viewer is colored by the `--syntax-*` tokens (keyword, string,
-number, type, variable, meta), each chosen readable on the panel and elevated surfaces. Diff
-add/delete text and fills are their own tokens (`--diff-add-text` on a green wash, `--diff-del-text`
-on a red wash, hunk strip on the elevated ground) so added and removed code never depends on
-color alone — the `+`/`-` sign and the words say it too.
-
-`--pdf-page` is `#ffffff` in both columns on purpose: a PDF page is paper, not UI, and the viewer
-must not tint it for the theme.
-
-### File viewer
-
-- `--notice` colors a note that the view is partial (a file cut short, code too long to color):
-  the size in the header's meta line becomes `256 KB of 1.3 MB`, always beside a warning icon so
-  the color is not the only sign.
-- A file that cannot be previewed says so in one sentence ("This file can't be previewed here…")
-  over its type and size; opening and loading states are stated in plain words in the header
-  meta line or the empty pane, never a silent blank.
-- Line numbers sit quieter than the code they number.
-
-### Rules
-
-- No hue is reserved for chrome. Primary (Send, primary buttons) is the near-white/near-black
-  inverse fill; accent is the neutral focus-ring gray; selection is a neutral fill.
-- Agent state always has a written label as well as color: sidebar dots and badges carry their
-  word in accessible names and tooltips, and other surfaces draw the word. Idle is faint gray,
-  never green.
-- Tints are named tokens (`--status-*-tint`, diff fills, the amber blocked tint); components do
-  not introduce ad hoc translucent state colors — they read the token, or the `tint` helper in
-  theme.rs.
-- The theme preference (`dark` / `light` / `system`) resolves in `crates/orion-ui/src/theme.rs`
-  and the settings store; there is no `data-theme` attribute, stylesheet variable or meta theme
-  color in the GPUI shell.
+Rules: tints are named tokens/`tint` helper, no ad hoc translucent state colors; theme preference
+(`dark`/`light`/`system`) resolves in theme.rs/settings, no `data-theme`/stylesheet variables.
 
 ### Token groups
 
-Three generations of names over the one ramp, all authored in `theme.rs` in the same edit:
-
-| Group | Carries | Painted by |
-|-------|---------|------------|
-| Legacy (`surface_*`, `border_*`, `text*`, `accent`, `primary`, `status_*`, `syntax_*`, terminal) | The base ramp plus focus/primary/status semantics | Analytic readers and the kit sync (`sync_gpui_kit`) |
-| Herd-reference (`surface_canvas`…, `diff_*`, `composer_*`, chips, badges, scrollbar) | The finer product surfaces: diff washes and text, composer ground, tab marker, inline code, link, scrollbar thumb, chip/badge edges | Sidebar rows, diffs, composer, status bar |
-| `restyle_*` (window/panel/hover/selected, prompt/output blocks, code accent, attention) | The shell's actual paint | App chrome, chat blocks, tool rows |
-
-The groups must agree value-for-value on shared roles (ground, panel, elevated, border, text) —
-they met at seams before P1 and mismatched; retuning one without the others is a bug, and the
-drift tests plus the per-group pinned tests in theme.rs exist to catch it. Status tints are
-derived from their status hue at a fixed alpha (`status_working_tint` etc.), never re-picked per
-component; the scrim behind modals is a plain black alpha token, and selection is always a
-neutral fill, never a tinted wash of the accent.
+Three generations over one ramp, same edit in `theme.rs`: Legacy (`surface_*`, `accent`,
+`status_*`, `syntax_*`, terminal — base ramp/focus/status; analytic readers, kit sync
+`sync_gpui_kit`); Herd-reference (`surface_canvas`…, `diff_*`, `composer_*`, chips/badges —
+diff/composer/tab surfaces; sidebar/diffs/composer/status bar); `restyle_*` (window/panel/prompt/
+code — shell's actual paint; chrome/chat/tool rows). Groups must agree on shared roles
+(ground/panel/elevated/border/text) — retuning one alone mismatched seams before P1; drift +
+per-group pinned tests catch it. Status tints derive from hue at fixed alpha, never re-picked
+per component; scrim plain black alpha; selection neutral, never accent wash.
 
 ## 3. Typography
 
@@ -394,173 +334,72 @@ in one flex row — nothing is a portal, a `z-index` ladder or a showModal top l
 
 ## 5. Components
 
-The GPUI shell owns its anatomy here. Shared controls come from `gpui_kit::component` (buttons,
-inputs, menus, tabs, toolbar, alerts, empty states, spinner, icons); `theme.rs` pushes Orion's
-tokens into the kit's global theme (`sync_gpui_kit`), so kit components paint Orca neutrals
-without per-component color code. Orion's own primitives live beside the features that use them
-(`prompt_card.rs`, `review_pane.rs`, `source_control.rs`, `composer.rs`, `chat.rs`, `sidebar.rs`).
-The kit owns a control's sizing, states and focus drawing; Orion owns its behavior and state.
-Unless noted, every clickable element meets the 44px touch target (`TOUCH_TARGET_PX`) in both
-dimensions.
+Shared controls are `gpui_kit::component` (as imported in `crates/orion-ui/src`); `sync_gpui_kit`
+in `theme.rs` pushes Orion tokens into the kit theme — kit owns sizing/states/focus, Orion owns
+behavior/state; primitives sit beside their features (named below). Unless noted, clickables meet
+`TOUCH_TARGET_PX` (44px) both dimensions (exception: status-bar refresh glyph in 24px bar, §§4/8).
 
-### Buttons
+- **Buttons/icon-only:** kit `Button` (`ButtonVariants`) only. Primary (near-white/black inverse;
+  one per surface), Secondary (resting choice), Ghost (quiet chrome), Text (inline). Icon-only =
+  ghost/text `Button` + icon/tooltip/accessible name. Disabled dims, never fires. Danger neutral
+  at rest — destructive confirms first; danger color only for risk/error.
 
-`Button` with kit variants, used as the shell's one button vocabulary:
+- **Input/Field:** kit `Input` over `InputState` (sidebar search/rename, Settings, commit
+  message, new-workspace). Drafts are local view state — never persisted unencrypted, never
+  auto-dispatched on reconnect/refocus/mode switch; the reader reviews and presses the action.
+  Secrets stay out of undo/persistence. Placeholder is dim; focus draws neutral ring/caret.
+- **Menus/pickers:** `PopupMenu`/`DropdownMenu` (kit `menu`) for composer model/access pickers,
+  `@` mentions, `/` commands and shell menus. Current choice is checked (audible to AT),
+  applies-on-restart items say so, and the label moves only when the pane accepts the choice.
+- **Tabs/segments:** `TabBar` for the workspace strip (tab, close `×`, new `+`) and diff scope
+  (staged/unstaged/all). The right column instead is one cycling button naming its current mode
+  (Transcript/Source Control/Review) — leaving Transcript is always one click.
+- **Modals:** Orion `ModalShell` (`modal_shell.rs`: scrim, panel, focus on open, Escape/close
+  returns focus to opener, blocks conversation behind) hosts New Workspace and the shell picker
+  absolute in the app root. Settings is a separate paged modal (`settings.rs`: `SettingsModal`/
+  `SettingPage`, kit `Input`/setting controls, live-applies; restart-needed rows say so). No
+  bottom sheets/drawers; narrow windows collapse columns (§4).
 
-- **Primary** (near-white fill, near-black label): the affirmative action — Send-adjacent
-  confirmations, chat/file Retry, the prompt card's "Answer", Create PR. One primary action per
-  surface.
-- **Secondary**: the resting choice — prompt-card options, review scope controls, settings
-  actions.
-- **Ghost**: quiet chrome — sidebar gear/help, search clear, header toggles, find-bar glyphs.
-  Icon-only buttons always carry a tooltip and an accessible name.
-- **Text**: inline actions inside a line — the attachment chip's `×`, tool-row headers, file
-  path links (neutral code accent, underlined).
-- Sizes follow the variant (`xsmall`/`small`/compact) with explicit height/min-size of
-  `TOUCH_TARGET_PX` on touch surfaces; the one documented exception is the status bar's refresh
-  glyph, capped by the 24px bar.
-- **Disabled** buttons dim and do not fire (e.g. a prompt card's options while an answer is
-  pending, model/access pickers with no provider data).
-- **Danger** never looks dangerous at rest. Destructive actions stay neutral until they ask:
-  closing a running agent goes through a confirm alert ("Close running agent?") first; danger
-  color is reserved for the moment of risk and for error text.
-
-### Inputs and fields
-
-`Input` over an `InputState` (sidebar search and inline rename, Settings fields, the
-source-control commit message, new-workspace fields). Draft text is local UI state: it is held
-in the view's model, never written to disk unencrypted, and never dispatched automatically on
-reconnection or focus change — the reader reviews and presses the action button. Sensitive
-fields (secret prompts) stay out of undo queues and persistence entirely. Placeholder text is
-dim secondary text; focus draws the neutral ring and caret synced from the theme accent.
-
-### Menus and pickers
-
-`PopupMenu` / dropdown menus (kit `menu` component) back the composer's model and access
-pickers and the shell's menus: the current choice is checked, applies-on-restart choices say so
-in the item text, and choosing emits a typed event — the label moves only once the pane accepts
-the choice. The composer's `@` mention and `/` command menus insert tokens or attach chips
-through the same menu surface; menu rows keep touch height and a checked/selected state a reader
-can hear.
-
-### Tabs and segmented switches
-
-`TabBar` carries the workspace tab strip (tab, close `×`, new-tab `+`) and the Changes scope
-segment (staged/unstaged/all). The right column's mode switcher is deliberately a single
-cycling button labeled with the current mode ("Transcript" / "Source Control" / "Review") —
-one click must always be enough to leave Transcript, and the label names where you are.
-
-### Modals
-
-Settings, New Workspace and the shell picker are `ModalShell` hosts mounted absolute over the
-shell in the app root. A modal takes focus on open (returning to its opener on close), closes on
-Escape and on its close button, and blocks the conversation behind it while open. There are no
-bottom sheets or phone drawers in the GPUI shell; narrow windows collapse columns instead
-(§4).
-
-### Chips, badges, dots and marks
-
-- Attachment chips: a 28px pill (label, truncated) with a `×` remove whose hit area is the full
-  44px while the pill visual stays 28px. Removing a chip detaches it; nothing is read.
-- Status dots: 7px in sidebar rows (pulsing while working), 8px dot-plus-word in tool rows.
-  Badge grounds are the neutral badge tokens — the old amber badge is retired; color is never
-  the sole carrier (the word is always in text or accessible name).
-- Brand marks: 22px leading cells in sidebar rows; the chosen row is the neutral selection
-  fill, never a colored rail or wash.
-
-### Feedback and empty states
-
-- `Alert` (kit) carries one-sentence failures with their recovery action beside them
-  ("Couldn't attach — Try again"); error text uses the danger text token.
-- `Spinner` shows only real work (review re-analysis/fetching), never decoration.
-- Empty states say what is missing in one sentence and offer the way out: the chat's empty
-  greeting, the sidebar's "No workspaces yet" (or "No panes match that search" with Clear),
-  a preview that cannot be drawn.
-- The full-width status bar (§4) is ambient feedback: working/hosts/panes counts with honest
-  unavailable fallbacks, the branch count only when threads run on branches, and the usage
-  segment (§2). It never pulses text and never repaints on a timer except its own 30s usage
-  tick, which notifies only when the displayed string changes.
+- **Chips/badges/dots/marks:** attachment chips are 28px pills (truncated label) with `×` whose
+  hit area is 44px (removing detaches only, reads nothing); status dots 7px in sidebar rows
+  (pulse while working), dot+word in tool rows, on neutral badge grounds (old amber badge
+  retired); brand marks 22px leading cells, selected row neutral fill, never a colored rail.
+  Color never carries state alone.
+- **Feedback/empty:** kit `Alert` = one-sentence failure + recovery action (danger text for
+  errors); `Spinner` only for real work (review fetch), never decoration; empty states name what's
+  missing + the way out (chat greeting, "No workspaces yet", no-match search + Clear).
 
 ### Orion primitives
 
-- **Prompt card** (`prompt_card.rs`): the agent's on-screen menu — title row, question, numbered
-  options as secondary buttons, a custom-answer toggle opening a mono text line and a primary
-  "Answer". Number keys pick the agent's own numbering; while an answer is pending every button
-  disables; failures stay on the card in one plain sentence. The focused card takes the neutral
-  ring edge; the resting edge is the soft border.
-- **Chat turns** (`chat.rs`): user prompts are neutral prompt cards (stamp in the accessible
-  name only, P3); agent turns keep their visible stamp. Tool rows fold around chevron + verb +
-  object (shell commands keep their `$`), a dot-plus-word status, and their work inside —
-  mono tool text with file paths as underlined neutral links, diffs with `+`/`-` signs on tinted
-  fills, a quiet "full output in the Terminal Lens" path when clipped.
-- **Review pane** (`review_pane.rs`): changed-file list, unified diff rows (add/del/context with
-  signs, hunk strips, line numbers), scope tabs, and a Re-analyze button with spinner while a
-  fetch runs.
-- **Source control** (`source_control.rs`): staged/unstaged entries with status letters, stage
-  controls, a local-only commit-message draft that is never sent by a mode switch, and Create PR
-  with explicit blocked states ("No repository", "No upstream configured") instead of guesses.
-- **Composer** (`composer.rs`): chips shelf, then the input; the affordance row carries `@`,
-  `/`, Attach, Queue/Steer, the access chip (amber tint only for full access, keyed off the
-  mode, never its label) and the model chip (short name on the chip, full label in menu and
-  accessible name). Send/Stop are 44px; a blocked composer (prompt card showing) keeps its words
-  and refuses to send.
-- **Sidebar rows** (`sidebar.rs`): a virtualized tree (header rows 30px, pane/thread rows 48px)
-  with keyboard cursor and a visible focus ring inside the selected row only, hover-revealed
-  row menus (rename inline in an `Input`, close), pulse dots, and Search directly under the app
-  header (P2 — no sidebar titlebar).
-- **Icons** are kit `Icon` glyphs (`IconName`) at the 18px standard size, scaled by the
-  interface factor through `scaled_icon_size`; Orion registers only the few extra glyphs the
-  kit bundle lacks. Icons are drawn, never unicode characters standing in for a glyph system.
-  A decorative icon is hidden from assistive tech; an icon-only button is never decorative —
-  it carries the tooltip and accessible name that name its action. Brand marks in sidebar
-  rows are the one place a glyph may carry color identity, and they stay muted chrome rather
-  than spreading the palette.
-- **Terminal pane** (`terminal.rs`): the native grid surface with its find bar (ghost glyph
-  buttons), the touch key bar, and font settings applied to the grid; focus stays in the grid
-  while the key bar is used.
+- **Prompt card** (`prompt_card.rs`): agent menu — title/question, numbered Secondary options,
+  custom-answer toggle (mono line + Primary Answer); number keys = agent numbering, all disabled
+  while pending, failures on-card in one sentence; focused card neutral ring.
+- **Chat/tool rows** (`chat.rs`): user turns neutral cards (stamp in name only, P3); tool rows
+  fold chevron+verb+object (shell `$`), dot+word, mono output, path links, signed tinted diffs,
+  "full output in Terminal Lens" when clipped. Queue under composer lists held messages by name,
+  sends nothing itself; agent-started terminals are badge+dot cards under conversation (this pane).
+- **Review/diffs** (`review_pane.rs`/`diff_view.rs`): file list + unified diff (signs/gutters/
+  hunks/text+fills), scope `TabBar`, Re-analyze `Spinner` only while fetching; **file reader**
+  (`file_reader.rs`): bounded source, dim line numbers, failure+Retry never blank (§2 notice).
+- **Source control** (`source_control.rs`): staged/unstaged entries with status letters and stage
+  controls, local-only commit draft (never sent by a mode switch), Create PR with explicit
+  blocked states ("No repository", "No upstream configured").
+- **Composer** (`composer.rs`): chip shelf + input; `@`, `/`, Attach, Queue/Steer, access chip
+  (amber tint only for full access, keyed to mode not label) and model chip (short name on chip,
+  full in menu/accessible name). Send/Stop are 44px; a blocked composer (prompt card up) parks
+  its draft visibly, refuses to send/stop, and the card owns the keyboard.
+- **Sidebar** (`sidebar.rs`): virtualized tree (30px headers, 48px pane/thread rows), keyboard
+  cursor, ring on cursor row only, hover row menus (inline-rename `Input`, close), pulse dots,
+  Search under app header (P2: no sidebar titlebar).
+- **Icons/terminal:** kit `Icon`/`IconName` glyphs at 18px (`scaled_icon_size`), never unicode
+  stand-ins; decorative hidden from AT, icon-only never decorative (tooltip+name above). Terminal
+  (`terminal.rs`): native grid, find bar (ghost glyphs), touch key bar, font settings; focus stays
+  in grid while key bar is used.
 
-### Settings surfaces
-
-Settings (`settings.rs`) is a paged `ModalShell` host: pages of grouped items whose controls
-write the one preferences store and apply live — theme, density and interface size repaint the
-whole shell through the app's preference watch, with no restart and no save button for the
-appearance group. Text fields there are kit `Input`s over `InputState`; toggles and choices are
-the kit setting components, themed by the same sync. A setting that needs a restart or a
-relaunch says so in its own row instead of pretending.
-
-### Viewers, diffs and the review column
-
-- The file reader (`file_reader.rs`) draws bounded source with line numbers in the dim token,
-  wraps or clips long lines by its setting, and fails in one sentence with a primary Retry —
-  never a blank pane. Over-long or unhighlightable text degrades to plain rows with the notice
-  stated in the header, not hidden.
-- The diff view (`diff_view.rs`) pairs a changed-file list with the unified patch; its scope
-  `TabBar` (staged / unstaged / all) is a segmented switch, and selecting a file or a
-  source-control row points it at that patch. Diff rows are mono: sign glyph, gutter numbers in
-  the dim token, added/removed text on their tinted fills, hunk strips on the elevated ground
-  (P1 tokens, §2).
-- The review pane (`review_pane.rs`) is the same diff surface with its scope switch, a
-  Re-analyze button that spins only while its fetch runs, and the full output one click away in
-  the Terminal Lens when a row clips.
-
-### Conversation extras
-
-- The follow-up queue under the composer (`chat.rs`) lists held messages with their actions by
-  name; nothing in the queue sends itself.
-- Terminals the agent started render as quiet cards under the conversation (badge token + dot),
-  filtered to this pane's own — they follow the last turn instead of pretending to be one.
-- A blocked composer (prompt card up) parks its draft visibly and refuses to send or stop; the
-  card owns the keyboard until it is answered (P3 mechanics, unchanged).
-
-### Interaction rules that survive every surface
-
-- Focus is visible: the neutral ring on the focused control, keyboard-reachable in tab order,
-  restored to its opener when a modal closes.
-- Disabled means inert and visibly quiet — never a color-only state.
-- Destructive actions confirm first and look neutral until then.
-- Every icon-only control has a tooltip and an accessible name; every status has its word.
-- Drafts (composer, commit message, rename) are local until the reader's explicit action;
-  nothing dispatches on reconnect, refocus or mode switch.
+Cross-cutting: neutral focus ring, keyboard-reachable, restored to opener on modal close;
+disabled inert/quiet never color-only; destructive confirms first, neutral until then; icon-only
+= tooltip+name, status = word+color; drafts local until explicit action (no dispatch on
+reconnect/refocus/mode switch).
 
 ## 6. Motion & Interaction
 
@@ -618,55 +457,33 @@ shadow, which belongs to no surface in this shell.
 ## 8. Accessibility Constraints & Accepted Debt
 
 ### Constraints
-- WCAG 2.2 AA is the target; do not document numeric contrast without measuring both shipped themes
-  and every actual backing surface.
-- Focus draws the neutral ring (`focus_ring_style`) on the focused control; interactive
-  controls remain keyboard reachable except the touch key bar, which intentionally preserves
-  terminal focus and has hardware-key equivalents.
-- Icon-only controls carry an accessible name and a tooltip; toggles expose their pressed or
-  selected state; dialogs expose their role and modality to assistive tech.
-- Status and loading lines use persistent elements with accessible names, present from their
-  owner's first render and empty while idle, so their words are announced when they arrive;
-  failures are stated in plain sentences in place, beside their recovery action. Agent state
-  has text plus color: compact sidebar states keep their word in accessible names and tooltips,
-  and the state word is drawn as text on every other surface.
-- Touch targets meet `--touch-target` (44px) even in compact density; the one documented
-  exception is the status bar's refresh glyph, capped by the 24px bar (P5).
-- On touch screens the app's chrome (header, sidebar, tab strip, key bar, menus, buttons,
-  tabs) is not text-selectable, while the transcript, code, files and fields are; the
-  terminal's two-finger pinch sizes its font. A pressed button dims at once instead of
-  filling; a list row (sidebar, menu, Settings page) fills instead.
-- Motion is opacity-only where it pulses (status dots); nothing moves positionally, and state
-  stays legible with no animation. Decorative icons are hidden from assistive tech.
-- Global shortcuts default to **Mod+Shift+key**: Mod is Command on Apple platforms and Ctrl
-  elsewhere. Settings lists the global bindings and allows changing or disabling them, with
-  duplicate assignments blocked. Record also keeps other chords exactly as pressed (such as
-  ⌘+PageUp); chords the OS or text editing keeps are refused. Bindings belong to this shell,
-  not the remote PC or pane.
-- Text-field selection and IME composition keep their keys. Focus-local list/tab navigation and
-  reordering are separate from global bindings; they must not intercept terminal input.
-  Global actions target the selected pane, and the original handled chord must never also
-  reach its PTY. The plain chat page keys preserve composer draft, selection and focus,
-  excluding modified keys, composition and other editable controls. They do not capture
-  terminal keys.
-- On touch screens app actions stay in buttons and menus; sidebar search is one keypress away
-  (`sidebar.focusSearch`, rebindable). The key bar sends terminal input only; it is not an
-  app-action toolbar.
-
-- Keyboard structure mirrors the visual one: the sidebar tree takes arrows/Home/End with a
-  visible ring on the cursor row only, tabs and menus are reachable in order, and a modal
-  returns focus to the control that opened it. The terminal keeps its keys: app bindings never
-  forward a handled chord into the PTY, and the touch key bar exists precisely so touch users
-  are not forced into that bargain.
-- Contrast is measured, not asserted: body and placeholder text aim at WCAG AA (4.5:1) on the
-  surface they actually sit on, large text at 3:1. Where a token pair is known to sit below
-  that (the faint tier on the darkest grounds), it is used for large or decorative text only —
-  the state word, not the faint tint, carries the meaning.
+- WCAG 2.2 AA target; document contrast only when measured in both themes on the actual surface.
+  Body/placeholder 4.5:1, large text 3:1; known sub-AA pairs (faint on darkest) large/decorative
+  only — state word, not tint, carries meaning.
+- Focus: neutral `focus_ring_style`; keyboard-reachable (touch key bar excepted: preserves
+  terminal focus, hardware equivalents exist); keyboard mirrors visuals (sidebar arrows/Home/End,
+  ring on cursor row only; modal → focus back to opener). Icon-only = name+tooltip; toggles
+  pressed/selected; dialogs role/modality.
+- Status/loading: persistent named elements present (empty) from first render, so words announce
+  on arrival; failures one plain sentence + recovery, in place. State = word+color (compact
+  sidebar: word in name/tooltip; elsewhere drawn).
+- Touch ≥44px (`--touch-target`) even compact (exception: status-bar refresh glyph, 24px bar P5).
+  Touch chrome (header/sidebar/tabs/key bar/menus/buttons) not text-selectable; transcript/code/
+  files/fields are; terminal pinch sizes font. Pressed button dims; list row fills.
+- Motion opacity-only (dots), nothing positional; legible unanimated; decorative icons hidden (AT).
+- Shortcuts default **Mod+Shift+key** (Mod=Command Apple/Ctrl elsewhere): Settings lists/changes/
+  disables them, duplicates blocked; Record keeps chords as pressed (e.g. ⌘+PageUp), OS/text
+  chords refused. Shell-owned, not remote/pane; handled chord never also reaches PTY.
+- Text selection/IME keep keys; focus-local nav/reorder ≠ global bindings, never intercept
+  terminal input; global actions target selected pane. Chat-page keys preserve draft/selection/
+  focus (excl. modified/composition/editables); never capture terminal keys.
+- Touch actions in buttons/menus only; `sidebar.focusSearch` (rebindable) one keypress away;
+  key bar = terminal input only, never app actions.
 
 ### Accepted debt
 
 | Item | Location | Why accepted | Exit |
 |------|----------|--------------|------|
-| Terminal content accessibility relies on the native grid's text model | `crates/orion-ui/src/terminal_grid.rs` | Screen-reader access to cell text is limited | Decide with orion TUI owners |
-| Sidebar has no focus trap | `crates/orion-ui/src/sidebar.rs` | The collapsed sidebar is unmounted, but open-state trapping is not implemented | Add a shared focus utility |
-| Modal focus is initialized, not fully trapped | `crates/orion-ui/src/modal_shell.rs` | Escape/close work; tab containment is not shared | Add the same focus utility |
+| Terminal content accessibility relies on the native grid's text model | `crates/orion-ui/src/terminal_grid.rs` | Cell-text SR access limited | Decide with orion TUI owners |
+| Sidebar has no focus trap | `crates/orion-ui/src/sidebar.rs` | Collapsed unmounted; open trapping unimplemented | Add a shared focus utility |
+| Modal focus is initialized, not fully trapped | `crates/orion-ui/src/modal_shell.rs` | Escape/close work; containment not shared | Add the same focus utility |
