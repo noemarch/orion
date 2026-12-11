@@ -82,15 +82,17 @@ mobile touch targets; the bar itself is 24px by design in both apps).
 ## Known limitations
 
 - Light mode is derived neutral, reasoned from the dark mapping and
-  pinned by tests; no light capture was taken (the light capture run
-  hit a hanging window in the capture script).
+  pinned by tests; screenshot-verified after the merge in
+  `docs/visual/screenshots/2026-12-11-orca-light.png` (main window;
+  the settings modal was not captured in light that run).
 - The Codex quota bar/countdown and branch segment are pinned by
   harness tests (fixtures answer unavailable, so rendered presence in
   the real app is compile/flow-verified only); the 30s ticker is
   exercised by fake-clock unit tests, not against a live pane.
-- `prompt_card` still pins JetBrains Mono (separate typography
-  decision, untouched); neutral placeholder text `#71717a` sits under
-  4.5:1 contrast, matching the P1 token decision.
+- The prompt card dropped its JetBrains Mono pin in the same
+  follow-up (prose now sans like the composer); neutral placeholder
+  text `#71717a` sits under 4.5:1 contrast, matching the P1 token
+  decision.
 - DESIGN.md §1 and AGENTS.md carry pre-existing host edits that are
   deliberately not part of this change; only the §2 table (P1) and
   §2.5 (docs slice) hunks were committed.

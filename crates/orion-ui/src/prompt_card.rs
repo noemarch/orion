@@ -230,7 +230,6 @@ impl Render for PromptCard {
                 theme.border_soft
             })
             .bg(theme.surface_raised_2)
-            .font_family("JetBrains Mono")
             .text_color(theme.text)
             .child(
                 div()
