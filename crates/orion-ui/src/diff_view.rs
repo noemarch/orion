@@ -229,7 +229,7 @@ fn patch_color(kind: PatchKind) -> gpui_kit::Hsla {
     match kind {
         PatchKind::Add => theme.status_done.into(),
         PatchKind::Delete => theme.status_blocked.into(),
-        PatchKind::Hunk => theme.status_working.into(),
+        PatchKind::Hunk => theme.text_muted.into(),
         PatchKind::Header => theme.text_dim.into(),
         PatchKind::Context => theme.text.into(),
     }

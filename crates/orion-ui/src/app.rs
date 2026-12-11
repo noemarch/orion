@@ -2071,8 +2071,8 @@ impl OrionApp {
                     })
                 })
             };
-            let agent_label = focused_pane_field("display_agent")
-                .unwrap_or_else(|| "the agent".to_string());
+            let agent_label =
+                focused_pane_field("display_agent").unwrap_or_else(|| "the agent".to_string());
             let agent_model = focused_pane_field("model");
             let branch_count = view.branch_count();
             let workspaces = view.workspaces();
@@ -2202,8 +2202,7 @@ impl OrionApp {
         let Some(windows) = self.cached_usage_windows.clone() else {
             return false;
         };
-        let Some((display, aria)) =
-            format_quota_usage(&windows, chrono::Utc::now().timestamp())
+        let Some((display, aria)) = format_quota_usage(&windows, chrono::Utc::now().timestamp())
         else {
             return false;
         };
@@ -2366,7 +2365,11 @@ fn format_quota_usage(windows: &[UsageWindow], now: i64) -> Option<(String, Stri
     }
     let mut aria_parts = Vec::new();
     for window in windows {
-        let mut part = format!("{} {}% used", window.key, usage_percent(window.used_percent));
+        let mut part = format!(
+            "{} {}% used",
+            window.key,
+            usage_percent(window.used_percent)
+        );
         if let Some(reset) = usage_reset_time(window.resets_at) {
             part.push_str(&format!(" (resets {reset})"));
         }
@@ -2378,10 +2381,7 @@ fn format_quota_usage(windows: &[UsageWindow], now: i64) -> Option<(String, Stri
     if aria_parts.is_empty() {
         return None;
     }
-    Some((
-        display,
-        format!("Codex quota: {}", aria_parts.join(", ")),
-    ))
+    Some((display, format!("Codex quota: {}", aria_parts.join(", "))))
 }
 
 fn usage_percent(value: f64) -> String {
@@ -3884,9 +3884,8 @@ mod tests {
         };
         let now = 1_767_200_000;
 
-        let (display, aria) =
-            format_quota_usage(&[window(Some(now + 2 * 3600 + 48 * 60))], now)
-                .expect("a future reset formats");
+        let (display, aria) = format_quota_usage(&[window(Some(now + 2 * 3600 + 48 * 60))], now)
+            .expect("a future reset formats");
         assert_eq!(display, "Codex 5h · 42% used · resets in 2h 48m");
         assert!(
             aria.starts_with("Codex quota: primary 42% used (resets "),
@@ -3937,7 +3936,10 @@ mod tests {
             display.ends_with("resets in 2h 48m"),
             "the body path counts down too: {display}"
         );
-        assert!(aria.expect("quota aria").contains("(resets "), "aria keeps HH:MM");
+        assert!(
+            aria.expect("quota aria").contains("(resets "),
+            "aria keeps HH:MM"
+        );
     }
 
     /// A runtime that answers the shell's local reads and the transcript poll.

@@ -2022,12 +2022,7 @@ impl WorkspaceSidebar {
     /// runtime is unreachable. The app's full-width header owns the window
     /// title and the sidebar toggle, so the sidebar carries no titlebar of
     /// its own (Orca anatomy: one title row, then Search).
-    fn render_offline_warning(
-        &self,
-        rail: bool,
-        theme: &Theme,
-        scale: f32,
-    ) -> impl IntoElement {
+    fn render_offline_warning(&self, rail: bool, theme: &Theme, scale: f32) -> impl IntoElement {
         div()
             .id("sidebar-offline-warning")
             .test_support()
