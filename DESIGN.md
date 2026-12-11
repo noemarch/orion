@@ -683,7 +683,7 @@ Comfortable values are `:root`; the final column is the complete compact overrid
 | `--content-w` | `820px` | — | Settings and dialog content |
 | `--pending-max-h` | `min(20dvh, 12rem)` | — | Pending-message stack ceiling |
 | `--chat-w` | `--content-w`, then the pane's lane as one length | — | Chat lane: transcript, composer column, held list. Settings → Chat width: Narrow `--content-w`; Default follows the pane (min 820px, max `60rem` = 960px, 71% of the pane between; the px floor wins where 60rem is under it); Wide `72rem` (1152px); Full `100%` |
-| `--chat-fold-lines` | `12` | — | Lines of prose a long user message shows before it folds behind Show full message (Chat turn); `lib/userMessageFold.ts` folds a message past the same count |
+| `--chat-fold-lines` | `12` | — | Lines of prose a long user message shows before it folds behind Show full message (Chat turn); the chat fold in `crates/orion-ui/src/chat.rs` folds a message past the same count |
 | `--palette-w` | `640px` | — | Command palette |
 | `--palette-top` | `12vh` | — | Palette top offset |
 
@@ -839,10 +839,10 @@ class.
   disabled.
 - Coarse pointers grow both families to `--touch-target`.
 
-### Segmented control (HeroUI `.toggle-button-group`, Orion `.segmented`)
-- Settings' two-to-four-choice control is HeroUI's ToggleButtonGroup (`Segmented` in
-  `components/SettingsControls.tsx`): attached buttons on one track, the chosen one filled with
-  the stronger rose tint (`--accent-soft` → `--primary-tint`) and its label in `--text-strong`,
+### Segmented control (gpui-kit `.toggle-button-group`, Orion `.segmented`)
+- Settings' two-to-four-choice control is gpui-kit's toggle group (`Segmented` in
+  `crates/orion-ui/src/settings.rs`): attached buttons on one track, the chosen one filled with
+  the stronger neutral tint (`--accent-soft` → `--primary-tint`) and its label in `--text-strong`,
   `disallowEmptySelection` so one option is always chosen. The faint tint and the accent-colored
   label it used to take read as the disabled option on a dark card. No hairline of its own: the
   track is the frame.
@@ -900,7 +900,7 @@ class.
 - A native `<select class="orion-select">` keeps the OS picker (long theme lists, mobile) and wears
   the same field surface, so the control vocabulary stays one system.
 - Focus names the edge with accent; errors use blocked/danger tokens and `role="alert"`. A failure
-  leads with a plain sentence (`lib/userError.ts`); what the PC or the browser said follows on a
+  leads with a plain sentence (`crates/orion-ui/src/chat.rs`); what the PC or the browser said follows on a
   second line in the interface face, selectable, never in the mono stack (which has no Hangul and
   would set Korean with letter-wide spaces).
 - Every placeholder is `--text-dim` at full opacity (at least 4.5:1 on every field of every
@@ -1329,7 +1329,7 @@ class.
 ### Header and connection
 - The bar carries no title, agent mark or crumb at any width: the pane is named by the sidebar's
   selected row and by its tab, and the full location (PC › workspace, then the path in mono) opens
-  at the top of the More menu (`lib/headerCrumb.ts` builds that line). With no selection, the brand
+  at the top of the More menu (the header crumb in `crates/orion-ui/src/app.rs` builds that line). With no selection, the brand
   and the PC's name stand at the start of the bar, where the lenses would be.
 - The More menu (`.header-more-button`, the `RowMenu` popover, a bottom sheet at `<=640px`) opens
   with the location on two lines, "PC › workspace" then the full path in mono. Its first item,
@@ -1383,8 +1383,8 @@ class.
   At the Default chat width the lane follows the pane: min 820px, max 60rem (960px at a 16px
   root), 71% of the pane (`.terminal-stack`) between. `PaneTerminal` measures the pane and writes
   the lane on its stack as one length, and a file viewer over the app measures the pane that
-  opened it and writes the same on itself for its Markdown preview (both `lib/chatLane.ts`),
-  `min(max(820px, 60rem), <the pane's share>px)` (`chatLaneLength`,
+  opened it and writes the same on itself for its Markdown preview (both computed in `crates/orion-ui/src/app.rs`),
+  `min(max(820px, 60rem), <the pane's share>px)` (the lane length computation,
   `crates/orion-ui/src/settings.rs`); `--chat-w` never holds that percentage, because each column would resolve
   it against its own box and they would differ by their gutters.
   The ceiling is in rem because Wide is (`72rem`), and it stays `60rem` inside the length, so
@@ -1404,7 +1404,7 @@ class.
 - The register is Codex / gajae-code-app: a quiet document. User turns are right-aligned neutral
   cards (`--bg-elevated`, a `--bubble-border` edge, `--radius-lg` on all four corners, ≤80% wide,
   no avatar or name). Assistant turns have no header: the answer is plain prose.
-- A long user message (`lib/userMessageFold.ts`: more than `--chat-fold-lines` lines, or more
+- A long user message (`crates/orion-ui/src/chat.rs`: more than `--chat-fold-lines` lines, or more
   characters than about that many lines of the widest bubble hold, a link or image counted by its
   label) is capped at `--chat-fold-lines` lines of its prose. Only such a message is measured, and
   only where the cap cuts it does it fold: the last line fades into the card through an alpha mask
@@ -1509,7 +1509,7 @@ class.
   overhangs it by `--space-1`).
 - A row is caret + verb + object: `▸ Read src/metrics.ts`, `▸ Edited src/pages/Reports.tsx`,
   `▸ Ran pnpm test`. The caret is always shown; there is no per-tool icon and no separator. The
-  verb (Read, Edited, Wrote, Ran; `lib/toolVerbs.ts`, by exact tool id) is in the interface face,
+  verb (Read, Edited, Wrote, Ran; by exact tool id, via `tool_verb` in `crates/orion-ui/src/chat.rs`) is in the interface face,
   `--fs-sm`, `--text-dim`; the object is mono `--fs-xs`. A tool the table does not know, a call
   with no object, or a call summed up by something other than its own command or path (omp's
   `intent`: `bash Checking ports`) keeps its id in mono `--text` in the verb's place. A failed row
@@ -1848,7 +1848,7 @@ class.
   text they sit in, so typing while files upload is not disturbed.
 - An upload that failed is one note on the box's top edge (`.composer-note`, `role="alert"`): what
   failed and the cause when it is known (`Couldn't attach · PC disk is full`, from the status or the
-  server's own words, `lib/userError.ts` `userFailure`); with no known cause the line is
+  server's own words, the chat failure line in `crates/orion-ui/src/chat.rs`); with no known cause the line is
   `Couldn't attach` and Try again beside it uploads the file again (`offersRetry`: no cause, or the
   PC was only slow). The advice and the server's words fold behind a dim Details toggle under the
   line, never on it; the size limit's own sentence is the whole note. Removing the tile removes its
@@ -1936,11 +1936,9 @@ class.
   replaces it under a Back to settings control. The dialog's accessible name stays **Settings**
   on every page; the list is a vertical `tablist` with one Tab stop, and the arrows walk it
   (beside an open page they turn the page too). Escape closes the dialog from any page.
-- Each step into Settings is an entry of the browser's history (`lib/settingsHistory.ts`): the
-  dialog, the page a phone opens from its list, the key bar editor. The system Back button (and
-  an edge swipe) takes one step out and never leaves the app from inside Settings; the Back
-  control, the X, Escape and the scrim take the same entries off. Beside the list, turning pages
-  replaces the one entry. A reload steps out of the entries it finds; Forward reopens the page.
+- Steps into Settings are tracked by the settings modal's own page state in
+  `crates/orion-ui/src/settings.rs`: there is no browser history stack, URL routing or
+  system Back handling; turning pages replaces the current page.
 - Pages, in order: **Appearance** (theme, dark theme, light theme, density, language, sidebar rows), **Chat**
   (panes open in, show thinking, chat width, chat font size and family; then
   **Composer**: Enter sends, send queued messages automatically, and on a touch screen the suggestion
@@ -1954,7 +1952,7 @@ class.
   **Shortcuts** (the platform-resolved global bindings), **Phone & devices** (the phone address,
   Keep screen on, Install; then paired devices),
   **Remote PCs**, **About** (orion, the repository links).
-- Every page is built from the same parts (`components/SettingsControls.tsx`). A group is an
+- Every page is built from the same parts (`crates/orion-ui/src/settings.rs`). A group is an
   optional caption (`--fs-sm`, `--fw-semibold`, `--text-dim`, sentence case) over one card:
   `--bg-elevated`, hairline `--border`, `--radius-lg`, its rows parted by hairlines and never
   boxed on their own. A row is a label (`--fs-sm`, `--fw-medium`, `--text-strong`) with at most
