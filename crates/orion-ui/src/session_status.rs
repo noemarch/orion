@@ -108,7 +108,7 @@ pub fn badge_word(state: SessionState) -> &'static str {
     state.status_word()
 }
 
-/// The one badge color. `NeedsInput` is amber attention, never the rose accent.
+/// The one badge color. `NeedsInput` is the single amber attention, never the chrome accent.
 pub fn badge_color(state: SessionState, theme: &Theme, pulse: u32) -> Rgba {
     let base = match state {
         SessionState::Starting => theme.indicator_unknown,
@@ -232,8 +232,9 @@ mod tests {
         let theme = Theme::dark();
         let color = badge_color(SessionState::NeedsInput, &theme, 0);
         assert_eq!(color, theme.state_attention());
-        assert_ne!(color, theme.accent, "rose is reserved for focus");
-        assert_ne!(color, theme.primary, "rose is reserved for focus");
+        assert_eq!(color, gpui_kit::rgb(0xe5b84b), "the single amber attention");
+        assert_ne!(color, theme.accent, "the chrome accent is the focus ring");
+        assert_ne!(color, theme.primary, "the chrome accent is the focus ring");
     }
 
     #[test]

@@ -1598,7 +1598,6 @@ impl Render for Composer {
             .min_h(px(50.0))
             .px(px(theme.space_3()))
             .py(px(theme.space_2()))
-            .font_family("JetBrains Mono")
             .text_size(px(theme.font_ui_body()))
             .text_color(if self.blocked || draft.is_empty() {
                 theme.token_text_dim()

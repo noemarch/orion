@@ -1,9 +1,10 @@
 //! Theme tokens (DESIGN.md §2, the generated table — the source of truth;
-//! values mirrored value-for-value). The default dark palette is the blue-gray
-//! near-black "Quiet Slate" family, called "Quiet Canvas" in the generated
-//! token table; the earlier plum values were replaced as the default while the
-//! additive `surface_canvas`/`diff_*` tokens keep their own names for callers
-//! that want the reference palette explicitly.
+//! values mirrored value-for-value). The default palette is the Orca neutral
+//! family: near-black zinc ground in dark, paper zinc in light, with no
+//! saturated chrome accent. The legacy, Herd-reference and `restyle_*` token
+//! groups are retuned lockstep over that one neutral ramp, so panels that
+//! meet at a seam agree whichever group painted them; the additive
+//! `surface_canvas`/`diff_*` tokens keep their own names for callers.
 //!
 //! Usage: views call [`Theme::current()`] in `render` and bind its tokens to
 //! backgrounds/text. The app sets the current theme from saved preferences.
@@ -110,7 +111,8 @@ pub struct Theme {
     pub text_dim: Rgba,
     /// Text/strong `--text-strong`.
     pub text_strong: Rgba,
-    /// Accent `--accent` — rose marks the live edge alone (DESIGN.md §1).
+    /// Accent `--accent` — the neutral focus-ring gray; there is no saturated
+    /// chrome accent (the old rose is retired, not reassigned).
     pub accent: Rgba,
     /// Accent/tint `--accent-tint`.
     pub accent_tint: Rgba,
@@ -272,9 +274,9 @@ pub struct Theme {
     pub restyle_text_muted: Rgba,
     /// `--text-dim`: tertiary text.
     pub restyle_text_dim: Rgba,
-    /// `--accent`: green, for active-tab underlines and small highlights only.
+    /// `--accent`: neutral white/ink, for active-tab underlines and small highlights only.
     pub restyle_accent: Rgba,
-    /// `--code-accent`: rose, for file paths and inline code.
+    /// `--code-accent`: neutral gray, for file paths and inline code.
     pub restyle_code_accent: Rgba,
     /// `--state-attention`: amber attention state.
     pub restyle_state_attention: Rgba,
@@ -324,101 +326,101 @@ impl Theme {
                 mode,
                 density,
                 ui_font_size: None,
-                surface_base: rgb(0x0d1117),
-                surface_panel: rgb(0x10151d),
-                surface_elevated: rgb(0x151b24),
-                surface_hover: rgb(0x1b2431),
-                surface_input: rgb(0x0e131a),
-                border: rgb(0x222b38),
-                border_strong: rgb(0x39434f),
-                text: rgb(0xc9d1d9),
-                text_dim: rgb(0x8b949e),
-                text_strong: rgb(0xe6edf3),
-                accent: rgb(0xf778ba),
-                accent_tint: tint(0xf778ba, 12),
-                primary: rgb(0xf778ba),
-                primary_hover: rgb(0xff90c8),
-                primary_text: rgb(0x0d1117),
-                primary_tint: tint(0xf778ba, 16),
+                surface_base: rgb(0x0a0a0b),
+                surface_panel: rgb(0x131315),
+                surface_elevated: rgb(0x1c1c1f),
+                surface_hover: rgb(0x212124),
+                surface_input: rgb(0x101012),
+                border: rgb(0x26262a),
+                border_strong: rgb(0x3a3a3e),
+                text: rgb(0xececec),
+                text_dim: rgb(0xa1a1aa),
+                text_strong: rgb(0xffffff),
+                accent: rgb(0xd4d4d8),
+                accent_tint: tint(0xd4d4d8, 12),
+                primary: rgb(0xf4f4f5),
+                primary_hover: rgb(0xe4e4e7),
+                primary_text: rgb(0x0a0a0b),
+                primary_tint: tint(0xf4f4f5, 16),
                 syntax_keyword: rgb(0xbb9af7),
                 syntax_string: rgb(0x9ece6a),
                 syntax_number: rgb(0xff9e64),
                 syntax_type: rgb(0x7dcfff),
                 syntax_variable: rgb(0xc0caf5),
                 syntax_meta: rgb(0xb49dd6),
-                status_idle: rgb(0x8b949e),
-                status_working: rgb(0x58a6ff),
-                status_blocked: rgb(0xd29922),
-                status_done: rgb(0x56d364),
-                status_working_tint: tint(0x58a6ff, 14),
-                status_blocked_tint: tint(0xd29922, 14),
-                status_done_tint: tint(0x56d364, 14),
-                indicator_working: rgb(0x58a6ff),
+                status_idle: rgb(0x71717a),
+                status_working: rgb(0xececec),
+                status_blocked: rgb(0xe5b84b),
+                status_done: rgb(0x3fb950),
+                status_working_tint: tint(0xececec, 14),
+                status_blocked_tint: tint(0xe5b84b, 14),
+                status_done_tint: tint(0x3fb950, 14),
+                indicator_working: rgb(0xececec),
                 indicator_blocked: rgb(0xf85149),
                 indicator_done: rgb(0x3fb950),
-                indicator_idle: rgb(0x8b949e),
-                indicator_unknown: rgb(0x6e7681),
-                danger_text: rgb(0xffd0cf),
+                indicator_idle: rgb(0x71717a),
+                indicator_unknown: rgb(0x71717a),
+                danger_text: rgb(0xf3a3a3),
                 danger_tint: tint(0xf85149, 12),
-                notice: rgb(0xd29922),
-                scrim: rgba(0x010409cc),
-                term_bg: rgb(0x0d1117),
-                term_fg: rgb(0xc9d1d9),
-                term_cursor: rgb(0xf778ba),
-                term_selection: rgb(0x1b2431),
-                surface_canvas: rgb(0x0d1117),
-                surface_subtle: rgb(0x10151d),
-                surface_raised: rgb(0x151b24),
-                surface_raised_2: rgb(0x1b2431),
-                surface_raised_3: rgb(0x202a38),
-                border_soft: rgb(0x1a222d),
-                text_muted: rgb(0x8b949e),
-                text_faint: rgb(0x5e6671),
-                accent_emphasis: rgb(0xf778ba),
-                info_blue: rgb(0x6cb6ff),
-                diff_add: rgb(0x56d364),
+                notice: rgb(0xe5b84b),
+                scrim: rgba(0x000000b3),
+                term_bg: rgb(0x0a0a0b),
+                term_fg: rgb(0xececec),
+                term_cursor: rgb(0xe4e4e7),
+                term_selection: rgb(0x2a2a2e),
+                surface_canvas: rgb(0x0a0a0b),
+                surface_subtle: rgb(0x131315),
+                surface_raised: rgb(0x161618),
+                surface_raised_2: rgb(0x1c1c1f),
+                surface_raised_3: rgb(0x26262a),
+                border_soft: rgb(0x1e1e21),
+                text_muted: rgb(0xa1a1aa),
+                text_faint: rgb(0x71717a),
+                accent_emphasis: rgb(0xe4e4e7),
+                info_blue: rgb(0xececec),
+                diff_add: rgb(0x3fb950),
                 diff_del: rgb(0xf85149),
-                warning_amber: rgb(0xd29922),
-                review_purple: rgb(0xbc8cff),
-                diff_add_fill: tint(0x54a04a, 16),
-                diff_del_fill: tint(0xf85149, 13),
-                diff_gutter: rgb(0x10151d),
-                diff_hunk_bg: rgb(0x182031),
-                diff_hunk_text: rgb(0x8ea7c9),
-                diff_code: rgb(0xc0caf5),
-                diff_add_text: rgb(0xc6f0c8),
-                diff_del_text: rgb(0xffd0cf),
-                composer_bg: rgb(0x0e131a),
-                composer_border: rgb(0x39434f),
-                status_link: rgb(0x7d9fc4),
-                tab_active_bg: rgb(0x111720),
-                tab_active_marker: rgb(0xa6d189),
-                inline_code_bg: rgb(0x263044),
-                inline_code_text: rgb(0xffb4d8),
-                link_blue: rgb(0xa5c9ff),
-                scrollbar_thumb: rgb(0x2a3441),
-                chip_border: rgb(0x6b7480),
-                badge_border: rgb(0x5c4a1f),
-                badge_bg: rgb(0x2a2313),
-                code_comment: rgb(0x6a7385),
-                restyle_window_bg: rgb(0x171a21),
-                restyle_panel_bg: rgb(0x1c2029),
-                restyle_hover_bg: rgb(0x222733),
-                restyle_selected_bg: rgb(0x262b37),
-                restyle_block_prompt_bg: rgb(0x212a3b),
-                restyle_block_output_bg: rgb(0x252b38),
-                restyle_border_subtle: rgb(0x2a2f3b),
-                restyle_text_primary: rgb(0xe4e7ee),
-                restyle_text_muted: rgb(0x8b92a3),
-                restyle_text_dim: rgb(0x5d6475),
-                restyle_accent: rgb(0x8fd14f),
-                restyle_code_accent: rgb(0xe0707f),
+                warning_amber: rgb(0xe5b84b),
+                review_purple: rgb(0xa1a1aa),
+                diff_add_fill: tint(0x3fb950, 10),
+                diff_del_fill: tint(0xf85149, 10),
+                diff_gutter: rgb(0x131315),
+                diff_hunk_bg: rgb(0x1c1c1f),
+                diff_hunk_text: rgb(0xa1a1aa),
+                diff_code: rgb(0xececec),
+                diff_add_text: rgb(0x7ee2a0),
+                diff_del_text: rgb(0xf3a3a3),
+                composer_bg: rgb(0x101012),
+                composer_border: rgb(0x3a3a3e),
+                status_link: rgb(0xa1a1aa),
+                tab_active_bg: rgb(0x161618),
+                tab_active_marker: rgb(0xe4e4e7),
+                inline_code_bg: rgb(0x26262a),
+                inline_code_text: rgb(0xa1a1aa),
+                link_blue: rgb(0xececec),
+                scrollbar_thumb: rgb(0x2e2e33),
+                chip_border: rgb(0x3f3f46),
+                badge_border: rgb(0x3a3a3e),
+                badge_bg: rgb(0x26262a),
+                code_comment: rgb(0x71717a),
+                restyle_window_bg: rgb(0x0a0a0b),
+                restyle_panel_bg: rgb(0x131315),
+                restyle_hover_bg: rgb(0x212124),
+                restyle_selected_bg: rgb(0x2a2a2e),
+                restyle_block_prompt_bg: rgb(0x1f1f23),
+                restyle_block_output_bg: rgb(0x17171a),
+                restyle_border_subtle: rgb(0x1e1e21),
+                restyle_text_primary: rgb(0xececec),
+                restyle_text_muted: rgb(0xa1a1aa),
+                restyle_text_dim: rgb(0x71717a),
+                restyle_accent: rgb(0xe4e4e7),
+                restyle_code_accent: rgb(0xd4d4d8),
                 restyle_state_attention: rgb(0xe5b84b),
-                restyle_diff_add_text: rgb(0x4ccf7a),
-                restyle_diff_remove_text: rgb(0xf0626b),
-                restyle_diff_add_bg: rgb(0x1d3a2c),
-                restyle_diff_remove_bg: rgb(0x3a2129),
-                restyle_diff_hunk_bg: rgb(0x232a38),
+                restyle_diff_add_text: rgb(0x7ee2a0),
+                restyle_diff_remove_text: rgb(0xf3a3a3),
+                restyle_diff_add_bg: tint(0x3fb950, 10),
+                restyle_diff_remove_bg: tint(0xf85149, 10),
+                restyle_diff_hunk_bg: rgb(0x1c1c1f),
                 restyle_close_hover_bg: rgb(0xd73a49),
                 restyle_close_hover_fg: rgb(0xffffff),
             },
@@ -426,101 +428,101 @@ impl Theme {
                 mode,
                 density,
                 ui_font_size: None,
-                surface_base: rgb(0xfaf5fa),
+                surface_base: rgb(0xfafafa),
                 surface_panel: rgb(0xffffff),
-                surface_elevated: rgb(0xf3ebf1),
-                surface_hover: rgb(0xece1e9),
+                surface_elevated: rgb(0xf4f4f5),
+                surface_hover: rgb(0xececee),
                 surface_input: rgb(0xffffff),
-                border: rgb(0xe4d8e0),
-                border_strong: rgb(0xcbbcc7),
-                text: rgb(0x501854),
-                text_dim: rgb(0x7a5570),
-                text_strong: rgb(0x2e0d31),
-                accent: rgb(0xa84370),
-                accent_tint: tint(0xa84370, 10),
-                primary: rgb(0xa84370),
-                primary_hover: rgb(0xc25081),
-                primary_text: rgb(0xfff7fa),
-                primary_tint: tint(0xa84370, 14),
+                border: rgb(0xe4e4e7),
+                border_strong: rgb(0xd4d4d8),
+                text: rgb(0x18181b),
+                text_dim: rgb(0x52525b),
+                text_strong: rgb(0x09090b),
+                accent: rgb(0x18181b),
+                accent_tint: tint(0x18181b, 10),
+                primary: rgb(0x18181b),
+                primary_hover: rgb(0x27272a),
+                primary_text: rgb(0xfafafa),
+                primary_tint: tint(0x18181b, 14),
                 syntax_keyword: rgb(0xa33a17),
                 syntax_string: rgb(0x4b6b18),
                 syntax_number: rgb(0x8a3f7a),
                 syntax_type: rgb(0x155a72),
                 syntax_variable: rgb(0x7a5418),
                 syntax_meta: rgb(0x5d4791),
-                status_idle: rgb(0x7a5570),
-                status_working: rgb(0x155a72),
-                status_blocked: rgb(0xa82323),
-                status_done: rgb(0x2f6317),
-                status_working_tint: tint(0x155a72, 12),
-                status_blocked_tint: tint(0xa82323, 12),
-                status_done_tint: tint(0x2f6317, 12),
-                indicator_working: rgb(0xa84370),
+                status_idle: rgb(0x71717a),
+                status_working: rgb(0x18181b),
+                status_blocked: rgb(0x9a6a00),
+                status_done: rgb(0x1a7f37),
+                status_working_tint: tint(0x18181b, 12),
+                status_blocked_tint: tint(0x9a6a00, 12),
+                status_done_tint: tint(0x1a7f37, 12),
+                indicator_working: rgb(0x18181b),
                 indicator_blocked: rgb(0xcf222e),
                 indicator_done: rgb(0x1a7f37),
-                indicator_idle: rgb(0x7a5570),
-                indicator_unknown: rgb(0x9ca0b0),
+                indicator_idle: rgb(0x71717a),
+                indicator_unknown: rgb(0x71717a),
                 danger_text: rgb(0x8f1d1d),
-                danger_tint: tint(0xa82323, 10),
-                notice: rgb(0xa84370),
-                scrim: rgba(0x3c1e3252),
-                term_bg: rgb(0xffffff),
-                term_fg: rgb(0x501854),
-                term_cursor: rgb(0xa84370),
-                term_selection: rgb(0xf2dbe6),
-                surface_canvas: rgb(0xfaf5fa),
+                danger_tint: tint(0xcf222e, 10),
+                notice: rgb(0x9a6a00),
+                scrim: rgba(0x00000052),
+                term_bg: rgb(0xfafafa),
+                term_fg: rgb(0x18181b),
+                term_cursor: rgb(0x18181b),
+                term_selection: rgb(0xe4e4e7),
+                surface_canvas: rgb(0xfafafa),
                 surface_subtle: rgb(0xffffff),
-                surface_raised: rgb(0xf3ebf1),
-                surface_raised_2: rgb(0xece1e9),
-                surface_raised_3: rgb(0xe4d8e0),
-                border_soft: rgb(0xe4d8e0),
-                text_muted: rgb(0x7a5570),
-                text_faint: rgb(0x9ca0b0),
-                accent_emphasis: rgb(0xa84370),
-                info_blue: rgb(0x155a72),
-                diff_add: rgb(0x2f6317),
-                diff_del: rgb(0xa82323),
-                warning_amber: rgb(0x8a5300),
-                review_purple: rgb(0x8a3f7a),
-                diff_add_fill: tint(0x2f6317, 12),
-                diff_del_fill: tint(0xa82323, 10),
-                diff_gutter: rgb(0xf6f8fa),
-                diff_hunk_bg: rgb(0xeef2f8),
-                diff_hunk_text: rgb(0x57606a),
-                diff_code: rgb(0x24292f),
+                surface_raised: rgb(0xf4f4f5),
+                surface_raised_2: rgb(0xececee),
+                surface_raised_3: rgb(0xe4e4e7),
+                border_soft: rgb(0xe4e4e7),
+                text_muted: rgb(0x52525b),
+                text_faint: rgb(0x71717a),
+                accent_emphasis: rgb(0x09090b),
+                info_blue: rgb(0x18181b),
+                diff_add: rgb(0x1a7f37),
+                diff_del: rgb(0xcf222e),
+                warning_amber: rgb(0x9a6a00),
+                review_purple: rgb(0x52525b),
+                diff_add_fill: tint(0x1a7f37, 10),
+                diff_del_fill: tint(0xcf222e, 10),
+                diff_gutter: rgb(0xffffff),
+                diff_hunk_bg: rgb(0xf4f4f5),
+                diff_hunk_text: rgb(0x52525b),
+                diff_code: rgb(0x18181b),
                 diff_add_text: rgb(0x1a7f37),
-                diff_del_text: rgb(0xa82323),
+                diff_del_text: rgb(0xb62324),
                 composer_bg: rgb(0xffffff),
-                composer_border: rgb(0xd0d7de),
-                status_link: rgb(0x0969da),
-                tab_active_bg: rgb(0xf6f8fa),
-                tab_active_marker: rgb(0x2f6317),
-                inline_code_bg: rgb(0xeff1f3),
-                inline_code_text: rgb(0xa84370),
-                link_blue: rgb(0x0969da),
-                scrollbar_thumb: rgb(0xd0d7de),
-                chip_border: rgb(0x8c959f),
-                badge_border: rgb(0xd4a72c),
-                badge_bg: rgb(0xfff8c5),
-                code_comment: rgb(0x6e7781),
-                restyle_window_bg: rgb(0xf4f5f7),
+                composer_border: rgb(0xd4d4d8),
+                status_link: rgb(0x52525b),
+                tab_active_bg: rgb(0xf4f4f5),
+                tab_active_marker: rgb(0x18181b),
+                inline_code_bg: rgb(0xe4e4e7),
+                inline_code_text: rgb(0x52525b),
+                link_blue: rgb(0x18181b),
+                scrollbar_thumb: rgb(0xd4d4d8),
+                chip_border: rgb(0xa1a1aa),
+                badge_border: rgb(0xd4d4d8),
+                badge_bg: rgb(0xe4e4e7),
+                code_comment: rgb(0x71717a),
+                restyle_window_bg: rgb(0xfafafa),
                 restyle_panel_bg: rgb(0xffffff),
-                restyle_hover_bg: rgb(0xe9ebf0),
-                restyle_selected_bg: rgb(0xdfe3ea),
-                restyle_block_prompt_bg: rgb(0xe8eef8),
-                restyle_block_output_bg: rgb(0xeef0f4),
-                restyle_border_subtle: rgb(0xd5d9e2),
-                restyle_text_primary: rgb(0x1f2430),
-                restyle_text_muted: rgb(0x5c6474),
-                restyle_text_dim: rgb(0x6b7280),
-                restyle_accent: rgb(0x3f7d1f),
-                restyle_code_accent: rgb(0xb03a52),
+                restyle_hover_bg: rgb(0xececee),
+                restyle_selected_bg: rgb(0xe4e4e7),
+                restyle_block_prompt_bg: rgb(0xececee),
+                restyle_block_output_bg: rgb(0xf4f4f5),
+                restyle_border_subtle: rgb(0xececee),
+                restyle_text_primary: rgb(0x18181b),
+                restyle_text_muted: rgb(0x52525b),
+                restyle_text_dim: rgb(0x71717a),
+                restyle_accent: rgb(0x18181b),
+                restyle_code_accent: rgb(0x3f3f46),
                 restyle_state_attention: rgb(0x9a6a00),
                 restyle_diff_add_text: rgb(0x1a7f37),
                 restyle_diff_remove_text: rgb(0xb62324),
-                restyle_diff_add_bg: rgb(0xe6f4ea),
-                restyle_diff_remove_bg: rgb(0xfce8e8),
-                restyle_diff_hunk_bg: rgb(0xeef2f8),
+                restyle_diff_add_bg: tint(0x1a7f37, 10),
+                restyle_diff_remove_bg: tint(0xcf222e, 10),
+                restyle_diff_hunk_bg: rgb(0xf4f4f5),
                 restyle_close_hover_bg: rgb(0xb42331),
                 restyle_close_hover_fg: rgb(0xffffff),
             },
@@ -700,12 +702,12 @@ impl Theme {
         self.restyle_text_dim
     }
 
-    /// `accent` — green, for active-tab underlines and small highlights only.
+    /// `accent` — neutral, for active-tab underlines and small highlights only.
     pub fn token_accent(&self) -> Rgba {
         self.restyle_accent
     }
 
-    /// `code_accent` — rose, for file paths and inline code.
+    /// `code_accent` — neutral gray, for file paths and inline code.
     pub fn code_accent(&self) -> Rgba {
         self.restyle_code_accent
     }
@@ -906,7 +908,7 @@ pub(crate) fn sync_gpui_kit(cx: &mut App) {
         c.border = t.border.into();
         c.input = t.surface_input.into();
         c.accent = t.accent.into();
-        c.accent_foreground = t.text_strong.into();
+        c.accent_foreground = t.primary_text.into();
         c.primary = t.primary.into();
         c.primary_foreground = t.primary_text.into();
         c.primary_hover = t.primary_hover.into();
@@ -933,7 +935,7 @@ pub(crate) fn sync_gpui_kit(cx: &mut App) {
         c.info_foreground = t.text_strong.into();
         c.info_active = t.status_working.into();
         c.info_hover = t.status_working.into();
-        // Rose is the focus ring and nothing else (DESIGN.md §1).
+        // The neutral accent is the focus ring and caret; selection fills neutral.
         c.ring = t.accent.into();
         c.caret = t.accent.into();
         c.popover = t.surface_elevated.into();
@@ -1050,9 +1052,9 @@ mod tests {
     #[::core::prelude::v1::test]
     fn dark_defaults_match_design_table() {
         let theme = Theme::dark();
-        assert_eq!(theme.surface_base, rgb(0x0d1117));
-        assert_eq!(theme.status_working, rgb(0x58a6ff));
-        assert_eq!(theme.accent, rgb(0xf778ba));
+        assert_eq!(theme.surface_base, rgb(0x0a0a0b));
+        assert_eq!(theme.status_working, rgb(0xececec));
+        assert_eq!(theme.accent, rgb(0xd4d4d8));
         assert_eq!(theme.density, Density::Comfortable);
         assert_eq!(theme.density_scale(), 1.0);
     }
@@ -1060,16 +1062,16 @@ mod tests {
     #[::core::prelude::v1::test]
     fn light_matches_design_table() {
         let theme = Theme::light();
-        assert_eq!(theme.surface_base, rgb(0xfaf5fa));
-        assert_eq!(theme.text, rgb(0x501854));
-        assert_eq!(theme.border, rgb(0xe4d8e0));
+        assert_eq!(theme.surface_base, rgb(0xfafafa));
+        assert_eq!(theme.text, rgb(0x18181b));
+        assert_eq!(theme.border, rgb(0xe4e4e7));
     }
 
     #[::core::prelude::v1::test]
     fn orbit_token_table_matches_design_doc() {
         let theme = Theme::dark();
-        assert_eq!(theme.primary_hover, gpui_kit::rgb(0xff90c8));
-        assert_eq!(theme.primary_text, gpui_kit::rgb(0x0d1117));
+        assert_eq!(theme.primary_hover, gpui_kit::rgb(0xe4e4e7));
+        assert_eq!(theme.primary_text, gpui_kit::rgb(0x0a0a0b));
         assert_eq!(theme.syntax_keyword, gpui_kit::rgb(0xbb9af7));
     }
 
@@ -1154,106 +1156,106 @@ mod tests {
     #[::core::prelude::v1::test]
     fn herd_reference_dark_tokens_match_design_table() {
         let theme = Theme::dark();
-        assert_eq!(theme.surface_canvas, rgb(0x0d1117));
-        assert_eq!(theme.surface_subtle, rgb(0x10151d));
-        assert_eq!(theme.surface_raised, rgb(0x151b24));
-        assert_eq!(theme.surface_raised_2, rgb(0x1b2431));
-        assert_eq!(theme.surface_raised_3, rgb(0x202a38));
-        assert_eq!(theme.border_soft, rgb(0x1a222d));
-        assert_eq!(theme.text_muted, rgb(0x8b949e));
-        assert_eq!(theme.text_faint, rgb(0x5e6671));
-        assert_eq!(theme.accent_emphasis, rgb(0xf778ba));
-        assert_eq!(theme.info_blue, rgb(0x6cb6ff));
-        assert_eq!(theme.diff_add, rgb(0x56d364));
+        assert_eq!(theme.surface_canvas, rgb(0x0a0a0b));
+        assert_eq!(theme.surface_subtle, rgb(0x131315));
+        assert_eq!(theme.surface_raised, rgb(0x161618));
+        assert_eq!(theme.surface_raised_2, rgb(0x1c1c1f));
+        assert_eq!(theme.surface_raised_3, rgb(0x26262a));
+        assert_eq!(theme.border_soft, rgb(0x1e1e21));
+        assert_eq!(theme.text_muted, rgb(0xa1a1aa));
+        assert_eq!(theme.text_faint, rgb(0x71717a));
+        assert_eq!(theme.accent_emphasis, rgb(0xe4e4e7));
+        assert_eq!(theme.info_blue, rgb(0xececec));
+        assert_eq!(theme.diff_add, rgb(0x3fb950));
         assert_eq!(theme.diff_del, rgb(0xf85149));
-        assert_eq!(theme.warning_amber, rgb(0xd29922));
-        assert_eq!(theme.review_purple, rgb(0xbc8cff));
-        // 16% of #54a04a is alpha 41, 13% of #f85149 is alpha 33.
-        assert_eq!(theme.diff_add_fill, rgba(0x54a04a29));
-        assert_eq!(theme.diff_del_fill, rgba(0xf8514921));
-        assert_eq!(theme.diff_gutter, rgb(0x10151d));
-        assert_eq!(theme.diff_hunk_bg, rgb(0x182031));
-        assert_eq!(theme.diff_hunk_text, rgb(0x8ea7c9));
-        assert_eq!(theme.diff_code, rgb(0xc0caf5));
-        assert_eq!(theme.diff_add_text, rgb(0xc6f0c8));
-        assert_eq!(theme.diff_del_text, rgb(0xffd0cf));
-        assert_eq!(theme.composer_bg, rgb(0x0e131a));
-        assert_eq!(theme.composer_border, rgb(0x39434f));
-        assert_eq!(theme.status_link, rgb(0x7d9fc4));
-        assert_eq!(theme.tab_active_bg, rgb(0x111720));
-        assert_eq!(theme.tab_active_marker, rgb(0xa6d189));
-        assert_eq!(theme.inline_code_bg, rgb(0x263044));
-        assert_eq!(theme.inline_code_text, rgb(0xffb4d8));
-        assert_eq!(theme.link_blue, rgb(0xa5c9ff));
-        assert_eq!(theme.scrollbar_thumb, rgb(0x2a3441));
-        assert_eq!(theme.chip_border, rgb(0x6b7480));
-        assert_eq!(theme.badge_border, rgb(0x5c4a1f));
-        assert_eq!(theme.badge_bg, rgb(0x2a2313));
-        assert_eq!(theme.code_comment, rgb(0x6a7385));
+        assert_eq!(theme.warning_amber, rgb(0xe5b84b));
+        assert_eq!(theme.review_purple, rgb(0xa1a1aa));
+        // 10% fills: alpha 26 on both.
+        assert_eq!(theme.diff_add_fill, rgba(0x3fb9501a));
+        assert_eq!(theme.diff_del_fill, rgba(0xf851491a));
+        assert_eq!(theme.diff_gutter, rgb(0x131315));
+        assert_eq!(theme.diff_hunk_bg, rgb(0x1c1c1f));
+        assert_eq!(theme.diff_hunk_text, rgb(0xa1a1aa));
+        assert_eq!(theme.diff_code, rgb(0xececec));
+        assert_eq!(theme.diff_add_text, rgb(0x7ee2a0));
+        assert_eq!(theme.diff_del_text, rgb(0xf3a3a3));
+        assert_eq!(theme.composer_bg, rgb(0x101012));
+        assert_eq!(theme.composer_border, rgb(0x3a3a3e));
+        assert_eq!(theme.status_link, rgb(0xa1a1aa));
+        assert_eq!(theme.tab_active_bg, rgb(0x161618));
+        assert_eq!(theme.tab_active_marker, rgb(0xe4e4e7));
+        assert_eq!(theme.inline_code_bg, rgb(0x26262a));
+        assert_eq!(theme.inline_code_text, rgb(0xa1a1aa));
+        assert_eq!(theme.link_blue, rgb(0xececec));
+        assert_eq!(theme.scrollbar_thumb, rgb(0x2e2e33));
+        assert_eq!(theme.chip_border, rgb(0x3f3f46));
+        assert_eq!(theme.badge_border, rgb(0x3a3a3e));
+        assert_eq!(theme.badge_bg, rgb(0x26262a));
+        assert_eq!(theme.code_comment, rgb(0x71717a));
     }
 
     #[::core::prelude::v1::test]
     fn herd_reference_light_tokens_match_design_table() {
         let theme = Theme::light();
-        assert_eq!(theme.surface_canvas, rgb(0xfaf5fa));
+        assert_eq!(theme.surface_canvas, rgb(0xfafafa));
         assert_eq!(theme.surface_subtle, rgb(0xffffff));
-        assert_eq!(theme.surface_raised, rgb(0xf3ebf1));
-        assert_eq!(theme.surface_raised_2, rgb(0xece1e9));
-        assert_eq!(theme.surface_raised_3, rgb(0xe4d8e0));
-        assert_eq!(theme.border_soft, rgb(0xe4d8e0));
-        assert_eq!(theme.text_muted, rgb(0x7a5570));
-        assert_eq!(theme.text_faint, rgb(0x9ca0b0));
-        assert_eq!(theme.accent_emphasis, rgb(0xa84370));
-        assert_eq!(theme.info_blue, rgb(0x155a72));
-        assert_eq!(theme.diff_add, rgb(0x2f6317));
-        assert_eq!(theme.diff_del, rgb(0xa82323));
-        assert_eq!(theme.warning_amber, rgb(0x8a5300));
-        assert_eq!(theme.review_purple, rgb(0x8a3f7a));
-        // 12% of #2f6317 is alpha 31, 10% of #a82323 is alpha 26.
-        assert_eq!(theme.diff_add_fill, rgba(0x2f63171f));
-        assert_eq!(theme.diff_del_fill, rgba(0xa823231a));
-        assert_eq!(theme.diff_gutter, rgb(0xf6f8fa));
-        assert_eq!(theme.diff_hunk_bg, rgb(0xeef2f8));
-        assert_eq!(theme.diff_hunk_text, rgb(0x57606a));
-        assert_eq!(theme.diff_code, rgb(0x24292f));
+        assert_eq!(theme.surface_raised, rgb(0xf4f4f5));
+        assert_eq!(theme.surface_raised_2, rgb(0xececee));
+        assert_eq!(theme.surface_raised_3, rgb(0xe4e4e7));
+        assert_eq!(theme.border_soft, rgb(0xe4e4e7));
+        assert_eq!(theme.text_muted, rgb(0x52525b));
+        assert_eq!(theme.text_faint, rgb(0x71717a));
+        assert_eq!(theme.accent_emphasis, rgb(0x09090b));
+        assert_eq!(theme.info_blue, rgb(0x18181b));
+        assert_eq!(theme.diff_add, rgb(0x1a7f37));
+        assert_eq!(theme.diff_del, rgb(0xcf222e));
+        assert_eq!(theme.warning_amber, rgb(0x9a6a00));
+        assert_eq!(theme.review_purple, rgb(0x52525b));
+        // 10% fills: alpha 26 on both.
+        assert_eq!(theme.diff_add_fill, rgba(0x1a7f371a));
+        assert_eq!(theme.diff_del_fill, rgba(0xcf222e1a));
+        assert_eq!(theme.diff_gutter, rgb(0xffffff));
+        assert_eq!(theme.diff_hunk_bg, rgb(0xf4f4f5));
+        assert_eq!(theme.diff_hunk_text, rgb(0x52525b));
+        assert_eq!(theme.diff_code, rgb(0x18181b));
         assert_eq!(theme.diff_add_text, rgb(0x1a7f37));
-        assert_eq!(theme.diff_del_text, rgb(0xa82323));
+        assert_eq!(theme.diff_del_text, rgb(0xb62324));
         assert_eq!(theme.composer_bg, rgb(0xffffff));
-        assert_eq!(theme.composer_border, rgb(0xd0d7de));
-        assert_eq!(theme.status_link, rgb(0x0969da));
-        assert_eq!(theme.tab_active_bg, rgb(0xf6f8fa));
-        assert_eq!(theme.tab_active_marker, rgb(0x2f6317));
-        assert_eq!(theme.inline_code_bg, rgb(0xeff1f3));
-        assert_eq!(theme.inline_code_text, rgb(0xa84370));
-        assert_eq!(theme.link_blue, rgb(0x0969da));
-        assert_eq!(theme.scrollbar_thumb, rgb(0xd0d7de));
-        assert_eq!(theme.chip_border, rgb(0x8c959f));
-        assert_eq!(theme.badge_border, rgb(0xd4a72c));
-        assert_eq!(theme.badge_bg, rgb(0xfff8c5));
-        assert_eq!(theme.code_comment, rgb(0x6e7781));
+        assert_eq!(theme.composer_border, rgb(0xd4d4d8));
+        assert_eq!(theme.status_link, rgb(0x52525b));
+        assert_eq!(theme.tab_active_bg, rgb(0xf4f4f5));
+        assert_eq!(theme.tab_active_marker, rgb(0x18181b));
+        assert_eq!(theme.inline_code_bg, rgb(0xe4e4e7));
+        assert_eq!(theme.inline_code_text, rgb(0x52525b));
+        assert_eq!(theme.link_blue, rgb(0x18181b));
+        assert_eq!(theme.scrollbar_thumb, rgb(0xd4d4d8));
+        assert_eq!(theme.chip_border, rgb(0xa1a1aa));
+        assert_eq!(theme.badge_border, rgb(0xd4d4d8));
+        assert_eq!(theme.badge_bg, rgb(0xe4e4e7));
+        assert_eq!(theme.code_comment, rgb(0x71717a));
     }
 
     #[::core::prelude::v1::test]
     fn phase1_restyle_tokens_match_spec() {
         let dark = Theme::dark();
-        assert_eq!(dark.window_bg(), rgb(0x171a21));
-        assert_eq!(dark.panel_bg(), rgb(0x1c2029));
-        assert_eq!(dark.hover_bg(), rgb(0x222733));
-        assert_eq!(dark.selected_bg(), rgb(0x262b37));
-        assert_eq!(dark.block_prompt_bg(), rgb(0x212a3b));
-        assert_eq!(dark.block_output_bg(), rgb(0x252b38));
-        assert_eq!(dark.border_subtle(), rgb(0x2a2f3b));
-        assert_eq!(dark.text_primary(), rgb(0xe4e7ee));
-        assert_eq!(dark.token_text_muted(), rgb(0x8b92a3));
-        assert_eq!(dark.token_text_dim(), rgb(0x5d6475));
-        assert_eq!(dark.token_accent(), rgb(0x8fd14f));
-        assert_eq!(dark.code_accent(), rgb(0xe0707f));
+        assert_eq!(dark.window_bg(), rgb(0x0a0a0b));
+        assert_eq!(dark.panel_bg(), rgb(0x131315));
+        assert_eq!(dark.hover_bg(), rgb(0x212124));
+        assert_eq!(dark.selected_bg(), rgb(0x2a2a2e));
+        assert_eq!(dark.block_prompt_bg(), rgb(0x1f1f23));
+        assert_eq!(dark.block_output_bg(), rgb(0x17171a));
+        assert_eq!(dark.border_subtle(), rgb(0x1e1e21));
+        assert_eq!(dark.text_primary(), rgb(0xececec));
+        assert_eq!(dark.token_text_muted(), rgb(0xa1a1aa));
+        assert_eq!(dark.token_text_dim(), rgb(0x71717a));
+        assert_eq!(dark.token_accent(), rgb(0xe4e4e7));
+        assert_eq!(dark.code_accent(), rgb(0xd4d4d8));
         assert_eq!(dark.state_attention(), rgb(0xe5b84b));
-        assert_eq!(dark.token_diff_add_text(), rgb(0x4ccf7a));
-        assert_eq!(dark.diff_remove_text(), rgb(0xf0626b));
-        assert_eq!(dark.diff_add_bg(), rgb(0x1d3a2c));
-        assert_eq!(dark.diff_remove_bg(), rgb(0x3a2129));
-        assert_eq!(dark.token_diff_hunk_bg(), rgb(0x232a38));
+        assert_eq!(dark.token_diff_add_text(), rgb(0x7ee2a0));
+        assert_eq!(dark.diff_remove_text(), rgb(0xf3a3a3));
+        assert_eq!(dark.diff_add_bg(), rgba(0x3fb9501a));
+        assert_eq!(dark.diff_remove_bg(), rgba(0xf851491a));
+        assert_eq!(dark.token_diff_hunk_bg(), rgb(0x1c1c1f));
 
         assert_eq!(dark.radius_panel(), 12.0);
         assert_eq!(dark.radius_card(), 10.0);

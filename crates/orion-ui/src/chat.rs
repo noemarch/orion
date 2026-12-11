@@ -1156,9 +1156,11 @@ fn render_markdown_line(
 ) -> impl IntoElement {
     let style = block_style(&line.style);
     let scale = theme.density_scale();
-    // The reading scale (DESIGN.md §Scale): prose on the Herd reference's
-    // 12.5px mono scale, a code block on `--fs-sm`, headings on
-    // `--fs-xl`/`--fs-lg` so they stay bold and larger than prose.
+    // The reading scale (DESIGN.md §Scale): prose in the UI sans on the Herd
+    // reference's 12.5px reading scale, a code block on `--fs-sm`, headings on
+    // `--fs-xl`/`--fs-lg` so they stay bold and larger than prose. No font
+    // family is pinned here, so prose inherits the UI sans; inline code, code
+    // blocks, tool rows and diffs pin the mono face themselves.
     let size = match &line.style {
         BlockKind::Heading(level) => theme.chat_heading_size(*level),
         BlockKind::Code => theme.chat_code_size(),
@@ -1176,7 +1178,6 @@ fn render_markdown_line(
         }),
         font_size: px(size).into(),
         line_height: gpui_kit::relative(CHAT_LINE_HEIGHT),
-        font_family: "JetBrains Mono".into(),
         ..Default::default()
     };
     if thinking {
@@ -1810,8 +1811,7 @@ impl ChatView {
             .debug_selector(|| "chat-turn".to_string())
             .flex()
             .flex_col()
-            .gap(px(ROW_GAP))
-            .font_family("JetBrains Mono");
+            .gap(px(ROW_GAP));
         if is_user {
             card = card
                 .rounded(px(theme.radius_card()))

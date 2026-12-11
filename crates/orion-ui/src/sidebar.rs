@@ -2635,8 +2635,8 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn status_dot_uses_theme_tokens_not_rose() {
-        // DESIGN.md §1: rose marks the live edge alone; agent states never
-        // resolve to the accent.
+        // Agent states never resolve to the chrome accent or the primary
+        // fill; Working is the pulsing neutral-white dot.
         let theme = Theme::dark();
         for status in [
             AgentStatus::Idle,
@@ -2646,8 +2646,8 @@ mod tests {
             AgentStatus::Error,
         ] {
             let color = WorkspaceSidebar::status_color(status, &theme, 8);
-            assert_ne!(color, theme.accent, "{:?} must not be rose", status);
-            assert_ne!(color, theme.primary, "{:?} must not be rose", status);
+            assert_ne!(color, theme.accent, "{:?} must not be the accent", status);
+            assert_ne!(color, theme.primary, "{:?} must not be the primary", status);
         }
         assert_eq!(
             WorkspaceSidebar::status_color(AgentStatus::Working, &theme, 8),
@@ -2655,7 +2655,7 @@ mod tests {
         );
         assert_eq!(
             WorkspaceSidebar::status_color(AgentStatus::Working, &theme, 8),
-            rgb(0x58a6ff)
+            rgb(0xececec)
         );
     }
 
