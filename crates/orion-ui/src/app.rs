@@ -703,7 +703,6 @@ impl OrionApp {
                         cx.notify();
                     });
                 }
-                SidebarEvent::ToggleSidebar => this.sidebar_open = !this.sidebar_open,
                 SidebarEvent::TerminalLens => this.set_lens(Lens::Terminal, cx),
                 SidebarEvent::ChatLens => this.set_lens(Lens::Chat, cx),
             }
@@ -4462,7 +4461,7 @@ mod tests {
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find("sidebar-header-collapse")
+                    .try_find("workspace-sidebar")
                     .is_some())
                     .expect("the window"),
                 "the sidebar is mounted at startup"
@@ -4483,7 +4482,7 @@ mod tests {
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find("sidebar-header-collapse")
+                    .try_find("workspace-sidebar")
                     .is_none())
                     .expect("the window"),
                 "a collapsed sidebar is not mounted"
@@ -4504,7 +4503,7 @@ mod tests {
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find("sidebar-header-collapse")
+                    .try_find("workspace-sidebar")
                     .is_some())
                     .expect("the window"),
                 "the header toggle restores the sidebar"
