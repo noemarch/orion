@@ -49,10 +49,10 @@
 - **Draft Safety:** User input in the composer is held in local client storage. It must never be dispatched automatically upon reconnection; the user must explicitly review and press Send.
 
 ### 2.5 Shell & Touch Ergonomics (`crates/orion-ui`)
-- **Design System ("Quiet Slate"):**
-  - Dark mode: Near-black plum ground (`--surface-ground`), flat panels (`--surface-panel`), muted border outlines.
-  - Single Chrome Accent: Muted rose is reserved for active focus, selected tabs, cursor, and primary action buttons.
-  - Semantic Status Colors: Agent states have reserved tokens: `RUN` (blue/cyan pulse), `INPUT` (amber attention), `DONE` (emerald green), `ERROR` (ruby red). Never use rose for agent status.
+- **Design System ("Orca Neutral"):**
+  - Dark mode: Near-black neutral ground (`--surface-ground` #0a0a0b), flat gray panels (`--surface-panel`), muted border outlines. Light mode is the derived neutral counterpart; the theme.rs tokens are the source of truth and DESIGN.md section 2 mirrors them.
+  - Single Chrome Accent: none. Primary actions are near-white on near-black; focus rings, selection fills and the cursor are neutral grays. No hue is reserved for chrome.
+  - Semantic Status Colors: Agent states have reserved tokens: `RUN` (neutral-white pulse), `INPUT` (amber attention), `DONE` (green), `ERROR` (ruby red); idle is faint gray, never green. Color is never the sole carrier: the state word stays in text and aria.
 - **Touch-First Hit Targets:** Every clickable element on mobile viewports must meet or exceed the 44px minimum touch target size (`--touch-target`).
 - **Mobile Touch Key Bar:** The terminal view on touch devices must render the on-screen key bar (Esc, Tab, Ctrl, Alt, Shift, arrows, Enter) without dismissing the soft keyboard.
 - **Secret Input Isolation:** Sensitive inputs (passwords, PINs, sudo prompts) must stay in DOM state and never enter undo queues, persistent storage, or unencrypted local storage.

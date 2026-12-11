@@ -246,14 +246,14 @@ pub const REVIEW_MIN_WIDTH_PX: f32 = 320.0;
 /// Window width below which the review pane collapses away (px).
 pub const REVIEW_COLLAPSE_BREAKPOINT_PX: f32 = 1200.0;
 
-/// What the right-hand column shows. Review keeps the diff review; Transcript
-/// shows the same agent's live transcript; Source Control shows the git status
-/// panel. Pure state, so the shell can switch modes without a window and all
-/// three bodies share one column slot.
+/// What the right-hand column shows. Transcript (the default) shows the same
+/// agent's live transcript; Review keeps the diff review; Source Control
+/// shows the git status panel. Pure state, so the shell can switch modes
+/// without a window and all three bodies share one column slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightColumnMode {
-    #[default]
     Review,
+    #[default]
     Transcript,
     SourceControl,
 }
@@ -582,8 +582,8 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn right_column_mode_defaults_to_review() {
-        assert_eq!(RightColumnMode::default(), RightColumnMode::Review);
+    fn right_column_mode_defaults_to_transcript() {
+        assert_eq!(RightColumnMode::default(), RightColumnMode::Transcript);
         assert_ne!(RightColumnMode::Review, RightColumnMode::Transcript);
     }
 

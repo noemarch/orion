@@ -108,7 +108,6 @@ pub enum SidebarEvent {
     /// A click focused this pane; the app re-attaches its lens views.
     PaneFocused(String),
     OpenSettings(Option<FocusHandle>),
-    ToggleSidebar,
     TerminalLens,
     ChatLens,
     PaneRenamed(String),
@@ -208,18 +207,22 @@ impl ThreadEntry {
         })
     }
 
-    /// The location line: `worktree · branch`, or empty when the thread runs in the project.
+    /// The location line: `branch · worktree`, branch first so the worktree's
+    /// branch reads at a glance and the long path truncates last. Empty when
+    /// the thread runs in the project with no branch.
     pub fn location_line(&self) -> String {
         let worktree = self
             .worktree_path
             .as_deref()
             .filter(|path| !path.is_empty());
-        if worktree.is_none() && self.branch.is_none() {
+        let branch = self.branch.as_deref().filter(|branch| !branch.is_empty());
+        if worktree.is_none() && branch.is_none() {
             return String::new();
         }
         let path = truncate_middle(worktree.unwrap_or_default(), 10);
-        match &self.branch {
-            Some(branch) => format!("{path} · {branch}"),
+        match branch {
+            Some(branch) if path.is_empty() => branch.to_string(),
+            Some(branch) => format!("{branch} · {path}"),
             None => path,
         }
     }
@@ -399,6 +402,19 @@ impl WorkspaceSidebar {
         self.last_body.as_deref()
     }
 
+    /// How many distinct non-empty branches the current threads run on.
+    /// The status bar shows the count only when there is at least one;
+    /// empty or missing branch names never count.
+    pub fn branch_count(&self) -> usize {
+        let mut seen = HashSet::new();
+        for thread in self.thread_entries() {
+            if let Some(branch) = thread.branch.as_deref().filter(|branch| !branch.is_empty()) {
+                seen.insert(branch.to_string());
+            }
+        }
+        seen.len()
+    }
+
     /// The thread rows from the last `GET /api/threads` answer. Parsing is tolerant, so one
     /// malformed record cannot blank the section.
     pub fn thread_entries(&self) -> Vec<ThreadEntry> {
@@ -469,15 +485,29 @@ impl WorkspaceSidebar {
                 } else {
                     format!("{base} · {location}")
                 };
+                // The threads route carries no start time, but the session
+                // snapshot's pane for this thread does: join on pane_id and
+                // reuse the pane rows' age label, model-only when unknown.
+                let age = thread.pane_id.as_deref().and_then(|pane_id| {
+                    session_status::elapsed_label(
+                        pane_field(panes, pane_id, "started_at"),
+                        chrono::Utc::now(),
+                    )
+                });
+                let model = thread
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "model unavailable".to_string());
+                let model_line = match age {
+                    Some(age) => format!("{model} · {age}"),
+                    None => model,
+                };
                 rows.push(TreeRow::Thread {
                     thread: thread.clone(),
                     brand: IconName::Bot,
                     state,
                     status_line,
-                    model_line: thread
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| "model unavailable".to_string()),
+                    model_line,
                 });
             }
         }
@@ -1988,95 +2018,30 @@ impl WorkspaceSidebar {
         session_status::badge_color(session_status::state_of(status), theme, pulse)
     }
 
-    fn action_button(
-        id: &'static str,
-        icon: IconName,
-        tooltip: &'static str,
-        event: SidebarEvent,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        Button::new(id)
-            .ghost()
-            .icon(icon)
-            .tooltip(tooltip)
-            .min_h(px(TOUCH_TARGET_PX))
-            .min_w(px(TOUCH_TARGET_PX))
-            .on_click(cx.listener(move |_this, _, _, cx| {
-                cx.emit(event.clone());
-                cx.notify();
-            }))
-    }
-
-    fn render_titlebar(
-        &self,
-        rail: bool,
-        theme: &Theme,
-        scale: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    /// The offline warning, shown directly above the search row while the
+    /// runtime is unreachable. The app's full-width header owns the window
+    /// title and the sidebar toggle, so the sidebar carries no titlebar of
+    /// its own (Orca anatomy: one title row, then Search).
+    fn render_offline_warning(&self, rail: bool, theme: &Theme, scale: f32) -> impl IntoElement {
         div()
-            .id("sidebar-titlebar")
+            .id("sidebar-offline-warning")
+            .test_support()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(SPACE_2 * scale))
-            .h(px(40.0))
+            .gap(px(SPACE_1 * scale))
             .flex_shrink_0()
             .px(px(SPACE_4 * scale))
+            .py(px(SPACE_2 * scale))
+            .aria_label("Runtime offline")
+            .text_size(px(theme.font_ui_secondary()))
+            .text_color(theme.warning_amber)
             .child(
-                div()
-                    .size(px(18.0 * scale))
-                    .rounded(px(RADIUS_SM * scale))
-                    .bg(theme.accent_emphasis)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(4.0 * scale))
-                            .rounded_full()
-                            .bg(theme.surface_canvas),
-                    ),
+                Icon::new(IconName::TriangleAlert)
+                    .size(px(ICON_SIZE_PX))
+                    .text_color(theme.warning_amber),
             )
-            .child(
-                div()
-                    .text_size(px(14.0 * scale))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .text_color(theme.text_strong)
-                    .child(if rail {
-                        String::new()
-                    } else {
-                        "Orion".to_string()
-                    }),
-            )
-            .when(!self.runtime_online, |el| {
-                el.child(
-                    div()
-                        .id("sidebar-offline-warning")
-                        .test_support()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(SPACE_1 * scale))
-                        .aria_label("Runtime offline")
-                        .text_size(px(theme.font_ui_secondary()))
-                        .text_color(theme.warning_amber)
-                        .child(
-                            Icon::new(IconName::TriangleAlert)
-                                .size(px(ICON_SIZE_PX))
-                                .text_color(theme.warning_amber),
-                        )
-                        .when(!rail, |el| el.child("Offline")),
-                )
-            })
-            .child(div().flex_1())
-            .child(Self::action_button(
-                "sidebar-header-collapse",
-                IconName::PanelLeft,
-                "Collapse sidebar",
-                SidebarEvent::ToggleSidebar,
-                cx,
-            ))
+            .when(!rail, |el| el.child("Offline"))
     }
 
     fn render_search_row(
@@ -2345,7 +2310,9 @@ impl Render for WorkspaceSidebar {
             .size_full()
             .bg(theme.panel_bg())
             .rounded(px(theme.radius_panel()))
-            .child(self.render_titlebar(rail, &theme, scale, cx))
+            .when(!self.runtime_online, |el| {
+                el.child(self.render_offline_warning(rail, &theme, scale))
+            })
             .child(self.render_search_row(rail, &theme, scale, &query, cx))
             .child(
                 div()
@@ -2635,8 +2602,8 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn status_dot_uses_theme_tokens_not_rose() {
-        // DESIGN.md §1: rose marks the live edge alone; agent states never
-        // resolve to the accent.
+        // Agent states never resolve to the chrome accent or the primary
+        // fill; Working is the pulsing neutral-white dot.
         let theme = Theme::dark();
         for status in [
             AgentStatus::Idle,
@@ -2646,8 +2613,8 @@ mod tests {
             AgentStatus::Error,
         ] {
             let color = WorkspaceSidebar::status_color(status, &theme, 8);
-            assert_ne!(color, theme.accent, "{:?} must not be rose", status);
-            assert_ne!(color, theme.primary, "{:?} must not be rose", status);
+            assert_ne!(color, theme.accent, "{:?} must not be the accent", status);
+            assert_ne!(color, theme.primary, "{:?} must not be the primary", status);
         }
         assert_eq!(
             WorkspaceSidebar::status_color(AgentStatus::Working, &theme, 8),
@@ -2655,7 +2622,7 @@ mod tests {
         );
         assert_eq!(
             WorkspaceSidebar::status_color(AgentStatus::Working, &theme, 8),
-            rgb(0x58a6ff)
+            rgb(0xececec)
         );
     }
 
@@ -2906,6 +2873,88 @@ mod tests {
                 events.borrow()
             );
             drop(subscription);
+        }
+    );
+
+    crate::orion_test!(
+        fn branch_count_counts_distinct_nonempty_thread_branches(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            // No threads answered yet: the count is zero, so the status bar
+            // omits the segment entirely.
+            let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            assert_eq!(
+                cx.update(|_, app| root.read(app).branch_count()),
+                0,
+                "no threads, no branches"
+            );
+
+            let fixture = Arc::new(TreeFixture::new(json!({
+                "workspaces": [], "tabs": [], "panes": [], "focused_pane_id": null,
+            })));
+            fixture.answer_threads(json!({ "threads": [
+                { "id": "th-1", "project_id": "pr-1", "label": "One",
+                  "branch": "thread/build", "pane": null },
+                { "id": "th-2", "project_id": "pr-1", "label": "Two",
+                  "branch": "thread/build", "pane": null },
+                { "id": "th-3", "project_id": "pr-1", "label": "Three",
+                  "branch": "feature/checkout", "pane": null },
+                { "id": "th-4", "project_id": "pr-1", "label": "Four",
+                  "branch": "", "pane": null },
+                { "id": "th-5", "project_id": "pr-1", "label": "Five", "pane": null },
+            ] }));
+            let runtime: Arc<dyn Runtime> = fixture;
+            let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert_eq!(
+                cx.update(|_, app| root.read(app).branch_count()),
+                2,
+                "duplicates, an empty name and a missing branch never count"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn thread_row_trailing_joins_the_snapshot_panes_age(cx: &mut gpui_kit::TestAppContext) {
+            let started = chrono::Utc::now() - chrono::Duration::minutes(2);
+            let snapshot = json!({
+                "workspaces": [{
+                    "workspace_id": "th-1", "label": "Build", "active_tab_id": "tab-th",
+                    "focused": true, "agent_status": "working"
+                }],
+                "tabs": [{
+                    "tab_id": "tab-th", "workspace_id": "th-1", "label": "main",
+                    "pane_ids": ["pane-th"], "active_pane_id": "pane-th",
+                    "focused": true, "agent_status": "working"
+                }],
+                "panes": [{
+                    "pane_id": "pane-th", "workspace_id": "th-1", "tab_id": "tab-th",
+                    "label": "Build", "display_agent": "claude", "cwd": "/work/orion",
+                    "agent_status": "working", "focused": true,
+                    "started_at": started.to_rfc3339()
+                }],
+                "focused_pane_id": "pane-th",
+            });
+            let fixture = Arc::new(TreeFixture::new(snapshot));
+            fixture.answer_threads(json!({ "threads": [{
+                "id": "th-1", "project_id": "pr-1", "project_label": "Orion",
+                "label": "Build",
+                "pane": {
+                    "pane_id": "pane-th", "status": "working", "model": "opus",
+                    "agent": "claude", "agent_label": "Claude Code"
+                }
+            }] }));
+            let runtime: Arc<dyn Runtime> = fixture;
+            let (_root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            cx.update(|_, app| _root.update(app, |view, _cx| view.attach(runtime)));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update(|window, _| window.try_find_by_label("opus · 2m").is_some()),
+                "the thread trailing joins model and the snapshot pane's age"
+            );
         }
     );
 
@@ -3327,6 +3376,10 @@ mod tests {
                     .collect()
             });
             assert!(host_paths.is_empty(), "no host-group ids: {host_paths:?}");
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-titlebar").is_none()),
+                "the sidebar carries no titlebar of its own; the app header owns the title row"
+            );
 
             focus_tree(&root, cx);
             assert!(
@@ -3565,21 +3618,6 @@ mod tests {
                     .iter()
                     .any(|event| matches!(event, SidebarEvent::OpenSettings(Some(_)))),
                 "the settings icon passes its focus so Settings can restore it"
-            );
-            drop(subscription);
-        }
-    );
-
-    crate::orion_test!(
-        fn sidebar_header_collapse_reports_toggle_sidebar(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx, _fixture) = open_tree_fixture(cx);
-            cx.update(|window, cx| window.render_frame(cx));
-            let (events, subscription) = collect_events(&root, cx);
-
-            cx.update(|window, cx| window.click("sidebar-header-collapse", cx));
-            assert!(
-                events.borrow().contains(&SidebarEvent::ToggleSidebar),
-                "the header collapse button asks the app to toggle the sidebar"
             );
             drop(subscription);
         }

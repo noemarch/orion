@@ -1156,9 +1156,11 @@ fn render_markdown_line(
 ) -> impl IntoElement {
     let style = block_style(&line.style);
     let scale = theme.density_scale();
-    // The reading scale (DESIGN.md §Scale): prose on the Herd reference's
-    // 12.5px mono scale, a code block on `--fs-sm`, headings on
-    // `--fs-xl`/`--fs-lg` so they stay bold and larger than prose.
+    // The reading scale (DESIGN.md §Scale): prose in the UI sans on the Herd
+    // reference's 12.5px reading scale, a code block on `--fs-sm`, headings on
+    // `--fs-xl`/`--fs-lg` so they stay bold and larger than prose. No font
+    // family is pinned here, so prose inherits the UI sans; inline code, code
+    // blocks, tool rows and diffs pin the mono face themselves.
     let size = match &line.style {
         BlockKind::Heading(level) => theme.chat_heading_size(*level),
         BlockKind::Code => theme.chat_code_size(),
@@ -1176,7 +1178,6 @@ fn render_markdown_line(
         }),
         font_size: px(size).into(),
         line_height: gpui_kit::relative(CHAT_LINE_HEIGHT),
-        font_family: "JetBrains Mono".into(),
         ..Default::default()
     };
     if thinking {
@@ -1429,6 +1430,25 @@ impl Render for ChatView {
 
         // A transcript column reads the conversation but cannot drive it: no
         // composer, and therefore no stop control. The center chat keeps both.
+        // Its one footer line names the pane's real access mode — the label
+        // the shared poll already applied to this view's composer — and says
+        // nothing while no mode has been reported.
+        if self.read_only {
+            let access_label = self.composer.read(cx).model().access_button_label();
+            if access_label != "Access mode unavailable" {
+                root = root.child(
+                    div()
+                        .id("chat-transcript-access-footer")
+                        .debug_selector(|| "chat-transcript-access-footer".to_string())
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_dim())
+                        .child(access_label),
+                );
+            }
+        }
         if !self.read_only {
             if let Some(panel) = self.render_queue(cx) {
                 root = root.child(panel);
@@ -1810,8 +1830,7 @@ impl ChatView {
             .debug_selector(|| "chat-turn".to_string())
             .flex()
             .flex_col()
-            .gap(px(ROW_GAP))
-            .font_family("JetBrains Mono");
+            .gap(px(ROW_GAP));
         if is_user {
             card = card
                 .rounded(px(theme.radius_card()))
@@ -1822,24 +1841,36 @@ impl ChatView {
         }
 
         // The role and the time it happened: a turn without them is a rumour.
+        // A user prompt pill carries the stamp in its accessible name only —
+        // the words themselves sit calm on the card surface; an agent turn
+        // keeps the visible stamp row.
         let stamp = format_timestamp(turn.ts.as_deref().or(turn.end_ts.as_deref()));
         let role_label = if is_user {
             "You".to_string()
         } else {
             self.agent_label()
         };
-        card = card.child(
-            div()
-                .id(self.next_row_id())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_2))
-                .text_size(px(11.0 * theme.density_scale()))
-                .text_color(theme.token_text_dim())
-                .child(div().min_w(px(0.0)).truncate().child(role_label))
-                .child(stamp),
-        );
+        if is_user {
+            let aria = if stamp.is_empty() {
+                role_label
+            } else {
+                format!("{role_label} · {stamp}")
+            };
+            card = card.aria_label(aria);
+        } else {
+            card = card.child(
+                div()
+                    .id(self.next_row_id())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_color(theme.token_text_dim())
+                    .child(div().min_w(px(0.0)).truncate().child(role_label))
+                    .child(stamp),
+            );
+        }
 
         // A user turn keeps the chips it carried: the ledger row is joined by
         // the prompt text, so an older turn still shows them after a restart.
@@ -2084,7 +2115,7 @@ impl ChatView {
                             div()
                                 .text_size(px(13.0 * theme.density_scale()))
                                 .text_color(if failed {
-                                    theme.status_blocked
+                                    theme.indicator_blocked
                                 } else {
                                     theme.token_text_dim()
                                 })
@@ -2098,21 +2129,37 @@ impl ChatView {
                                 .text_size(px(11.0 * theme.density_scale()))
                                 .font_family("JetBrains Mono")
                                 .text_color(if failed {
-                                    theme.status_blocked
+                                    theme.indicator_blocked
                                 } else {
                                     theme.text_primary()
                                 })
                                 .child(command),
                         )
                         .child(
+                            // Dot plus word, never colour alone: green for
+                            // done, ruby for failed (the P1 DONE/ERROR pair).
                             div()
-                                .text_size(px(11.0 * theme.density_scale()))
-                                .text_color(if failed {
-                                    theme.status_blocked
-                                } else {
-                                    theme.token_text_dim()
-                                })
-                                .child(card.status.as_word()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(div().size(px(8.0)).rounded_full().flex_none().bg(
+                                    if failed {
+                                        theme.indicator_blocked
+                                    } else {
+                                        theme.status_done
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0 * theme.density_scale()))
+                                        .text_color(if failed {
+                                            theme.indicator_blocked
+                                        } else {
+                                            theme.token_text_dim()
+                                        })
+                                        .child(card.status.as_word()),
+                                ),
                         ),
                 ),
         );
@@ -2171,7 +2218,7 @@ impl ChatView {
                     div()
                         .id(self.next_row_id())
                         .text_size(px(11.0 * theme.density_scale()))
-                        .text_color(theme.status_blocked)
+                        .text_color(theme.indicator_blocked)
                         .child("This tool call failed."),
                 );
             }

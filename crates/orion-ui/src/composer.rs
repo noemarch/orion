@@ -169,6 +169,21 @@ impl Default for ComposerModel {
     }
 }
 
+/// The model chip's short label: the model name alone, with the
+/// ` (default)` suffix and any trailing provider parenthetical stripped.
+/// The full label still names the model in the picker menu and its
+/// accessible name; the chip surface just stays glanceable.
+fn short_model_label(label: &str) -> String {
+    let mut short = label.strip_suffix(" (default)").unwrap_or(label).trim_end();
+    while short.ends_with(')') {
+        match short.rfind(" (") {
+            Some(open) => short = short[..open].trim_end(),
+            None => break,
+        }
+    }
+    short.to_string()
+}
+
 impl ComposerModel {
     /// A composer with an empty draft and nothing on its way.
     pub fn new() -> Self {
@@ -401,6 +416,15 @@ impl ComposerModel {
             return self.access_mode_label.clone();
         }
         "Access mode unavailable".to_string()
+    }
+
+    /// Whether the selected mode lets the agent act with no approval prompts
+    /// at all (full access). Keyed off the mode's wire word, never off the
+    /// label text a provider chose, so the access chip tints amber only for
+    /// the genuinely permissive class.
+    pub fn access_is_permissive(&self) -> bool {
+        orion_core::access::AccessMode::from_wire(&self.access_mode)
+            == Some(orion_core::access::AccessMode::FullAccess)
     }
 
     /// The model-selector label, readable without touching the draft.
@@ -1046,7 +1070,7 @@ impl Composer {
             _ => "",
         };
         let picker = Button::new("composer-affordance-model-button")
-            .label(text.clone())
+            .label(short_model_label(&text))
             .ghost()
             .xsmall()
             .h(px(TOUCH_TARGET_PX))
@@ -1365,6 +1389,9 @@ impl Composer {
                     })),
             );
 
+        // The permissive class (full access) tints the chip amber; every
+        // other mode stays on the neutral panel fill.
+        let permissive = self.model.access_is_permissive();
         let access_label = div()
             .id("composer-affordance-access")
             .debug_selector(|| "composer-affordance-access".to_string())
@@ -1375,9 +1402,17 @@ impl Composer {
             .h(px(TOUCH_TARGET_PX))
             .px(px(theme.space_2()))
             .rounded(px(theme.radius_control()))
-            .bg(theme.panel_bg())
+            .bg(if permissive {
+                theme.status_blocked_tint
+            } else {
+                theme.panel_bg()
+            })
             .text_size(px(theme.font_ui_secondary()))
-            .text_color(theme.token_text_muted())
+            .text_color(if permissive {
+                theme.warning_amber
+            } else {
+                theme.token_text_muted()
+            })
             .child(self.access_picker(cx, access_text));
 
         let model = div()
@@ -1486,9 +1521,9 @@ impl Composer {
                             .label("×")
                             .text()
                             .xsmall()
-                            .h(px(24.0))
-                            .min_h(px(24.0))
-                            .min_w(px(24.0))
+                            .h(px(TOUCH_TARGET_PX))
+                            .min_h(px(TOUCH_TARGET_PX))
+                            .min_w(px(TOUCH_TARGET_PX))
                             .accessibility_label("Remove attachment")
                             .tooltip("Remove attachment")
                             .disabled(self.blocked)
@@ -1581,7 +1616,7 @@ impl Render for Composer {
                 .clone()
                 .unwrap_or_else(|| "Waiting for your answer…".to_string())
         } else {
-            "Message the agent…".to_string()
+            "Ask anything, @ to mention files, / for commands".to_string()
         };
 
         let input = div()
@@ -1598,7 +1633,6 @@ impl Render for Composer {
             .min_h(px(50.0))
             .px(px(theme.space_3()))
             .py(px(theme.space_2()))
-            .font_family("JetBrains Mono")
             .text_size(px(theme.font_ui_body()))
             .text_color(if self.blocked || draft.is_empty() {
                 theme.token_text_dim()
@@ -1951,6 +1985,42 @@ mod tests {
         assert_eq!(model.model_label(), "claude-sonnet-4");
         assert_eq!(model.draft(), "", "reading labels leaves the draft empty");
         assert!(!model.can_send(), "labels alone are not a message");
+    }
+
+    #[::core::prelude::v1::test]
+    fn the_model_chip_short_label_strips_default_and_provider() {
+        assert_eq!(super::short_model_label("Sonnet (default)"), "Sonnet");
+        assert_eq!(
+            super::short_model_label("Claude Opus 4.5 (Anthropic) (default)"),
+            "Claude Opus 4.5"
+        );
+        assert_eq!(super::short_model_label("gpt-5-codex"), "gpt-5-codex");
+        assert_eq!(
+            super::short_model_label("Model unavailable"),
+            "Model unavailable"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn only_full_access_is_permissive_and_the_label_never_decides() {
+        let mut model = ComposerModel::new();
+        model.set_access_mode_label("Full access".to_string());
+        assert!(
+            !model.access_is_permissive(),
+            "a permissive-sounding label on an unselected mode tints nothing"
+        );
+        model.set_access_mode("supervised".to_string());
+        assert!(!model.access_is_permissive());
+        model.set_access_mode("auto-accept".to_string());
+        assert!(
+            !model.access_is_permissive(),
+            "auto-accept still asks for commands"
+        );
+        model.set_access_mode("full-access".to_string());
+        assert!(
+            model.access_is_permissive(),
+            "full access runs without prompts"
+        );
     }
 
     #[::core::prelude::v1::test]

@@ -121,6 +121,17 @@ pub struct OrionApp {
     cached_live_panes: Vec<String>,
     cached_shell_panes: Vec<String>,
     cached_agent_label: String,
+    /// The focused pane's reported model, when the snapshot names one.
+    cached_agent_model: Option<String>,
+    /// Distinct thread branches in the sidebar, for the status bar segment.
+    cached_branch_count: usize,
+    /// The focused pane's parsed quota windows, when its usage answer is a
+    /// quota. Cached structured (not just the formatted string) so the
+    /// reset countdown can be recomputed as time passes.
+    cached_usage_windows: Option<Vec<UsageWindow>>,
+    /// The primary quota window's used percent, for the usage bar. Set only
+    /// in the quota arm, so token answers never grow a bar.
+    cached_usage_quota_percent: Option<f64>,
     cached_has_workspaces: bool,
     cached_split_panes: Vec<String>,
     cached_workspaces: Vec<WorkspaceEntry>,
@@ -630,7 +641,7 @@ impl OrionApp {
             source_control,
             source_control_pane: None,
             review_open: true,
-            right_column_mode: RightColumnMode::Review,
+            right_column_mode: RightColumnMode::default(),
             sidebar_open: true,
             settings,
             new_workspace,
@@ -655,6 +666,10 @@ impl OrionApp {
             cached_live_panes: Vec::new(),
             cached_shell_panes: Vec::new(),
             cached_agent_label: "the agent".to_string(),
+            cached_agent_model: None,
+            cached_branch_count: 0,
+            cached_usage_windows: None,
+            cached_usage_quota_percent: None,
             cached_has_workspaces: false,
             cached_split_panes: Vec::new(),
             cached_workspaces: Vec::new(),
@@ -703,7 +718,6 @@ impl OrionApp {
                         cx.notify();
                     });
                 }
-                SidebarEvent::ToggleSidebar => this.sidebar_open = !this.sidebar_open,
                 SidebarEvent::TerminalLens => this.set_lens(Lens::Terminal, cx),
                 SidebarEvent::ChatLens => this.set_lens(Lens::Chat, cx),
             }
@@ -820,6 +834,7 @@ impl OrionApp {
         // Register before the first pane attaches: an exit that happens while
         // the shell is starting must still reach the terminal view.
         spawn_exit_watcher(&app.engine, app.terminal_pane.clone(), cx);
+        app.start_usage_ticker(cx);
         app.start_session(cx);
         app
     }
@@ -1460,7 +1475,7 @@ impl OrionApp {
         });
     }
 
-    fn render_global_status_bar(&self) -> impl IntoElement {
+    fn render_global_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let dot = if self.cached_working_agents > 0 {
             theme.status_working
@@ -1481,6 +1496,10 @@ impl OrionApp {
         } else {
             "panes unavailable".to_string()
         };
+        let branches = match self.cached_branch_count {
+            1 => "1 branch".to_string(),
+            count => format!("{count} branches"),
+        };
         let usage_text = self
             .cached_usage
             .clone()
@@ -1489,12 +1508,36 @@ impl OrionApp {
             .cached_usage_aria
             .clone()
             .unwrap_or_else(|| "usage unavailable locally".to_string());
+        // The tiny quota bar exists only in the quota arm: the percent is
+        // set solely from parsed quota windows, so token answers (Claude,
+        // OpenCode) never grow one.
+        let usage_bar = self.cached_usage_quota_percent.map(|used| {
+            let fill = (used.clamp(0.0, 100.0) / 100.0 * f64::from(USAGE_BAR_WIDTH_PX)) as f32;
+            div()
+                .id("global-status-usage-bar")
+                .test_support()
+                .aria_label(format!("{}% used", usage_percent(used)))
+                .w(px(USAGE_BAR_WIDTH_PX))
+                .h(px(4.0))
+                .flex_none()
+                .rounded_full()
+                .bg(theme.border_subtle())
+                .child(
+                    div()
+                        .w(px(fill))
+                        .h_full()
+                        .rounded_full()
+                        .bg(theme.token_text_muted()),
+                )
+        });
         div()
             .id("global-status-bar")
+            .test_support()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(theme.space_2()))
+            .w_full()
             .h(px(24.0))
             .flex_shrink_0()
             .px(px(theme.space_3()))
@@ -1522,13 +1565,46 @@ impl OrionApp {
                     .aria_label(panes.clone())
                     .child(panes),
             )
+            .when(self.cached_branch_count > 0, |el| {
+                el.child(
+                    div()
+                        .id("global-status-branches")
+                        .test_support()
+                        .aria_label(branches.clone())
+                        .child(branches),
+                )
+            })
             .child(div().flex_1())
+            .children(usage_bar.map(|bar| bar.into_any_element()))
             .child(
                 div()
                     .id("global-status-cost")
                     .test_support()
                     .aria_label(usage_aria)
                     .child(usage_text),
+            )
+            .child(
+                // The bar is 24px tall, so the refresh glyph's hit area is
+                // 24px — as large as the bar allows without growing it.
+                // It clears the cached figures and re-runs the existing
+                // refresh path, which re-issues the same usage read.
+                Button::new("global-status-refresh")
+                    .icon(IconName::RefreshCw)
+                    .ghost()
+                    .xsmall()
+                    .h(px(24.0))
+                    .min_h(px(24.0))
+                    .min_w(px(24.0))
+                    .accessibility_label("Refresh usage")
+                    .tooltip("Refresh usage")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.cached_usage = None;
+                        this.cached_usage_aria = None;
+                        this.cached_usage_windows = None;
+                        this.cached_usage_quota_percent = None;
+                        this.refresh_shell_cache(cx);
+                        cx.notify();
+                    })),
             )
             .child(format!("Orion {}", env!("CARGO_PKG_VERSION")))
     }
@@ -1933,6 +2009,8 @@ impl OrionApp {
             live,
             shell_panes,
             agent_label,
+            agent_model,
+            branch_count,
             has_workspaces,
             split_panes,
             workspaces,
@@ -1977,9 +2055,8 @@ impl OrionApp {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let agent_label = focused
-                .as_deref()
-                .and_then(|pane_id| {
+            let focused_pane_field = |field: &str| {
+                focused.as_deref().and_then(|pane_id| {
                     snapshot.as_ref().and_then(|snapshot| {
                         snapshot
                             .get("panes")
@@ -1989,11 +2066,15 @@ impl OrionApp {
                                     pane.get("pane_id").and_then(Value::as_str) == Some(pane_id)
                                 })
                             })
-                            .and_then(|pane| pane.get("display_agent").and_then(Value::as_str))
+                            .and_then(|pane| pane.get(field).and_then(Value::as_str))
                             .map(str::to_string)
                     })
                 })
-                .unwrap_or_else(|| "the agent".to_string());
+            };
+            let agent_label =
+                focused_pane_field("display_agent").unwrap_or_else(|| "the agent".to_string());
+            let agent_model = focused_pane_field("model");
+            let branch_count = view.branch_count();
             let workspaces = view.workspaces();
             let has_workspaces = !workspaces.is_empty();
             let focused_ws = workspaces
@@ -2020,6 +2101,8 @@ impl OrionApp {
                 live,
                 shell_panes,
                 agent_label,
+                agent_model,
+                branch_count,
                 has_workspaces,
                 split_panes,
                 workspaces,
@@ -2031,6 +2114,8 @@ impl OrionApp {
         self.cached_live_panes = live;
         self.cached_shell_panes = shell_panes;
         self.cached_agent_label = agent_label;
+        self.cached_agent_model = agent_model;
+        self.cached_branch_count = branch_count;
         self.cached_has_workspaces = has_workspaces;
         self.cached_split_panes = split_panes;
         self.cached_workspaces = workspaces;
@@ -2086,7 +2171,7 @@ impl OrionApp {
         // Local usage for the focused pane, read the same synchronous way
         // as the reads above. Any non-200 or non-figure answer leaves the
         // explicit unavailable fallback in place.
-        let (usage, usage_aria) = match self.focused_pane.clone() {
+        let (usage, usage_aria, windows) = match self.focused_pane.clone() {
             Some(pane_id) => {
                 let (status, body) = engine.http(
                     "GET",
@@ -2094,21 +2179,129 @@ impl OrionApp {
                     &Value::Null,
                 );
                 if status == 200 {
-                    format_usage_label(&body)
+                    format_usage_label_with_windows(&body)
                 } else {
-                    (None, None)
+                    (None, None, None)
                 }
             }
-            None => (None, None),
+            None => (None, None, None),
         };
+        self.cached_usage_quota_percent = windows
+            .as_ref()
+            .and_then(|windows| UsageWindow::primary(windows))
+            .map(|primary| primary.used_percent);
+        self.cached_usage_windows = windows;
         self.cached_usage = usage;
         self.cached_usage_aria = usage_aria;
+    }
+
+    /// Recompute the quota label from the cached windows at the current
+    /// time. Returns true only when a displayed string actually changed,
+    /// so the ticker below never repaints an idle shell.
+    fn tick_usage_label(&mut self) -> bool {
+        let Some(windows) = self.cached_usage_windows.clone() else {
+            return false;
+        };
+        let Some((display, aria)) = format_quota_usage(&windows, chrono::Utc::now().timestamp())
+        else {
+            return false;
+        };
+        if self.cached_usage.as_deref() == Some(display.as_str())
+            && self.cached_usage_aria.as_deref() == Some(aria.as_str())
+        {
+            return false;
+        }
+        self.cached_usage = Some(display);
+        self.cached_usage_aria = Some(aria);
+        true
+    }
+
+    /// The slow usage ticker: at most one wake every 30 seconds, following
+    /// the sidebar pulse pattern (timer + `cx.notify()` only on change),
+    /// so a reset countdown moves as the reset approaches without repaint
+    /// storms. The loop ends when this view is gone.
+    fn start_usage_ticker(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(30))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.tick_usage_label() {
+                    cx.notify();
+                }
+            });
+            if this.upgrade().is_none() {
+                break;
+            }
+        })
+        .detach();
+    }
+}
+
+/// Width of the status bar's tiny quota meter (px).
+const USAGE_BAR_WIDTH_PX: f32 = 48.0;
+
+/// One parsed quota window from a `/api/pane/usage` answer. Cached on the
+/// shell so the reset countdown can be recomputed as time passes without
+/// re-reading the figures.
+#[derive(Debug, Clone, PartialEq)]
+struct UsageWindow {
+    key: String,
+    used_percent: f64,
+    resets_at: Option<i64>,
+    window_minutes: Option<i64>,
+    label: String,
+}
+
+impl UsageWindow {
+    fn primary(windows: &[UsageWindow]) -> Option<&UsageWindow> {
+        windows
+            .iter()
+            .find(|window| window.key == "primary")
+            .or_else(|| windows.first())
+    }
+}
+
+/// Parse a quota answer's windows. The primary window must carry figures —
+/// without them there is no honest quota line at all, exactly as before.
+/// Windows without figures are left out of the aria list, as before.
+fn parse_usage_windows(body: &Value) -> Option<Vec<UsageWindow>> {
+    let windows = body.get("windows").and_then(Value::as_array)?;
+    let primary = windows
+        .iter()
+        .find(|w| w.get("key").and_then(Value::as_str) == Some("primary"))
+        .or_else(|| windows.first())?;
+    primary.get("used_percent").and_then(Value::as_f64)?;
+    let parsed: Vec<UsageWindow> = windows
+        .iter()
+        .filter_map(|window| {
+            Some(UsageWindow {
+                key: window
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("window")
+                    .to_string(),
+                used_percent: window.get("used_percent").and_then(Value::as_f64)?,
+                resets_at: window.get("resets_at").and_then(Value::as_i64),
+                window_minutes: window.get("window_minutes").and_then(Value::as_i64),
+                label: window
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("limit")
+                    .to_string(),
+            })
+        })
+        .collect();
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(parsed)
     }
 }
 
 /// A window length like `5h` / `7d` from Codex's `window_minutes`.
-fn usage_window_label(window: &Value) -> String {
-    match window.get("window_minutes").and_then(Value::as_i64) {
+fn usage_window_label(window: &UsageWindow) -> String {
+    match window.window_minutes {
         Some(minutes) if minutes > 0 && minutes % 10080 == 0 => {
             format!("{}d", minutes / 10080)
         }
@@ -2117,24 +2310,78 @@ fn usage_window_label(window: &Value) -> String {
         }
         Some(minutes) if minutes > 0 && minutes % 60 == 0 => format!("{}h", minutes / 60),
         Some(minutes) if minutes > 0 => format!("{minutes}m"),
-        _ => window
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("limit")
-            .to_ascii_lowercase(),
+        _ => window.label.to_ascii_lowercase(),
     }
 }
 
 /// `resets_at` epoch seconds as a plain local `HH:MM`, when it parses.
-fn usage_reset_time(window: &Value) -> Option<String> {
-    let secs = window.get("resets_at").and_then(Value::as_i64)?;
-    let stamp = chrono::DateTime::from_timestamp(secs, 0)?;
+fn usage_reset_time(secs: Option<i64>) -> Option<String> {
+    let stamp = chrono::DateTime::from_timestamp(secs?, 0)?;
     Some(
         stamp
             .with_timezone(&chrono::Local)
             .format("%H:%M")
             .to_string(),
     )
+}
+
+/// Time until `resets_at` from `now` (both epoch seconds), Orca-style:
+/// `2h 48m` at or above an hour, whole minutes below it. `None` once the
+/// reset is at or behind `now`, where the clock time says it instead.
+fn usage_countdown(resets_at: i64, now: i64) -> Option<String> {
+    let remaining = resets_at.checked_sub(now)?;
+    if remaining <= 0 {
+        return None;
+    }
+    let minutes = remaining / 60;
+    let (hours, mins) = (minutes / 60, minutes % 60);
+    if hours > 0 {
+        Some(format!("{hours}h {mins}m"))
+    } else {
+        Some(format!("{mins}m"))
+    }
+}
+
+/// The quota display and aria lines from parsed windows at `now` (epoch
+/// seconds). The visible line gains a reset countdown while the reset is
+/// still ahead; the aria always carries the exact figures and clock times.
+fn format_quota_usage(windows: &[UsageWindow], now: i64) -> Option<(String, String)> {
+    let primary = UsageWindow::primary(windows)?;
+    let mut display = format!(
+        "Codex {} · {}% used",
+        usage_window_label(primary),
+        usage_percent(primary.used_percent)
+    );
+    match primary
+        .resets_at
+        .and_then(|resets| usage_countdown(resets, now).map(|left| format!("resets in {left}")))
+    {
+        Some(countdown) => display.push_str(&format!(" · {countdown}")),
+        None => {
+            if let Some(reset) = usage_reset_time(primary.resets_at) {
+                display.push_str(&format!(" · resets {reset}"));
+            }
+        }
+    }
+    let mut aria_parts = Vec::new();
+    for window in windows {
+        let mut part = format!(
+            "{} {}% used",
+            window.key,
+            usage_percent(window.used_percent)
+        );
+        if let Some(reset) = usage_reset_time(window.resets_at) {
+            part.push_str(&format!(" (resets {reset})"));
+        }
+        if let Some(minutes) = window.window_minutes {
+            part.push_str(&format!(" [{minutes} min window]"));
+        }
+        aria_parts.push(part);
+    }
+    if aria_parts.is_empty() {
+        return None;
+    }
+    Some((display, format!("Codex quota: {}", aria_parts.join(", "))))
 }
 
 fn usage_percent(value: f64) -> String {
@@ -2161,59 +2408,32 @@ fn usage_abbrev(count: u64) -> String {
 /// Anything that is not a figure-bearing answer is `(None, None)`, which
 /// the bar renders as the explicit local-unavailable fallback — a bare
 /// `%` or `$` with no label is never produced.
+#[cfg(test)]
 fn format_usage_label(body: &Value) -> (Option<String>, Option<String>) {
+    let (display, aria, _) = format_usage_label_with_windows(body);
+    (display, aria)
+}
+
+/// As [`format_usage_label`], also returning the parsed quota windows when
+/// the answer is a quota, so the shell can cache them for the countdown
+/// tick and the usage bar. Token and unavailable answers return `None`
+/// windows — they never gain a percent or a bar.
+fn format_usage_label_with_windows(
+    body: &Value,
+) -> (Option<String>, Option<String>, Option<Vec<UsageWindow>>) {
     match body.get("status").and_then(Value::as_str) {
         Some("quota") => {
-            let Some(windows) = body.get("windows").and_then(Value::as_array) else {
-                return (None, None);
+            let Some(windows) = parse_usage_windows(body) else {
+                return (None, None, None);
             };
-            let Some(primary) = windows
-                .iter()
-                .find(|w| w.get("key").and_then(Value::as_str) == Some("primary"))
-                .or_else(|| windows.first())
-            else {
-                return (None, None);
-            };
-            let Some(used) = primary.get("used_percent").and_then(Value::as_f64) else {
-                return (None, None);
-            };
-            let mut display = format!(
-                "Codex {} · {}% used",
-                usage_window_label(primary),
-                usage_percent(used)
-            );
-            if let Some(reset) = usage_reset_time(primary) {
-                display.push_str(&format!(" · resets {reset}"));
+            match format_quota_usage(&windows, chrono::Utc::now().timestamp()) {
+                Some((display, aria)) => (Some(display), Some(aria), Some(windows)),
+                None => (None, None, None),
             }
-            let mut aria_parts = Vec::new();
-            for window in windows {
-                let Some(used) = window.get("used_percent").and_then(Value::as_f64) else {
-                    continue;
-                };
-                let key = window
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap_or("window");
-                let mut part = format!("{key} {}% used", usage_percent(used));
-                if let Some(reset) = usage_reset_time(window) {
-                    part.push_str(&format!(" (resets {reset})"));
-                }
-                if let Some(minutes) = window.get("window_minutes").and_then(Value::as_i64) {
-                    part.push_str(&format!(" [{minutes} min window]"));
-                }
-                aria_parts.push(part);
-            }
-            if aria_parts.is_empty() {
-                return (None, None);
-            }
-            (
-                Some(display),
-                Some(format!("Codex quota: {}", aria_parts.join(", "))),
-            )
         }
         Some("ok") => {
             let Some(tokens) = body.get("tokens") else {
-                return (None, None);
+                return (None, None, None);
             };
             let count = |name: &str| tokens.get(name).and_then(Value::as_u64).unwrap_or(0);
             let (input, output, cache_read, cache_creation) = (
@@ -2233,7 +2453,7 @@ fn format_usage_label(body: &Value) -> (Option<String>, Option<String>) {
             let name = match provider {
                 "claude" => "Claude session",
                 "opencode" => "OpenCode session",
-                _ => return (None, None),
+                _ => return (None, None, None),
             };
             let suffix = if provider == "claude" {
                 " (not quota)"
@@ -2251,9 +2471,9 @@ fn format_usage_label(body: &Value) -> (Option<String>, Option<String>) {
             if let Some(cost) = cost {
                 aria.push_str(&format!(", cost ${cost:.2}"));
             }
-            (Some(display), Some(aria))
+            (Some(display), Some(aria), None)
         }
-        _ => (None, None),
+        _ => (None, None, None),
     }
 }
 
@@ -2590,7 +2810,8 @@ impl Render for OrionApp {
         if review_visible {
             // Three persistent columns: sessions, conversation, review. The
             // middle column keeps the same header and the same live lens views;
-            // only the switcher and the status bar are new.
+            // the mode switcher lives in the review column's header and the
+            // status bar spans the root below all three columns.
             panels = panels
                 .children(sidebar_visible(self.sidebar_open).then(|| {
                     div()
@@ -2633,8 +2854,7 @@ impl Render for OrionApp {
                                 .child(message)
                                 .into_any_element()
                         }))
-                        .child(lens_body)
-                        .child(self.render_global_status_bar()),
+                        .child(lens_body),
                 )
                 .child(
                     div()
@@ -2671,6 +2891,33 @@ impl Render for OrionApp {
                                                     cx.notify();
                                                 })),
                                         ),
+                                )
+                                .when(
+                                    self.right_column_mode == RightColumnMode::Transcript,
+                                    |el| {
+                                        // The transcript names its agent and model
+                                        // from the same snapshot cache as the chat;
+                                        // an unreported model says so, never a guess.
+                                        let text = format!(
+                                            "{} · {}",
+                                            self.cached_agent_label,
+                                            self.cached_agent_model
+                                                .as_deref()
+                                                .unwrap_or("model unavailable")
+                                        );
+                                        el.child(
+                                            div()
+                                                .id("right-column-transcript-header")
+                                                .test_support()
+                                                .aria_label(text.clone())
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(theme.font_ui_secondary()))
+                                                .text_color(theme.token_text_muted())
+                                                .child(text),
+                                        )
+                                    },
                                 ),
                         )
                         .child(match self.right_column_mode {
@@ -2725,8 +2972,7 @@ impl Render for OrionApp {
                                 .child(message)
                                 .into_any_element()
                         }))
-                        .child(lens_body)
-                        .child(self.render_global_status_bar()),
+                        .child(lens_body),
                 );
         }
 
@@ -2782,6 +3028,7 @@ impl Render for OrionApp {
                     .child(self.render_header(window, cx)),
             )
             .child(panels)
+            .child(self.render_global_status_bar(cx))
             .child(if self.settings.update(cx, |view, _cx| view.is_open()) {
                 div()
                     .id("modal-host")
@@ -3598,6 +3845,10 @@ mod tests {
             );
             assert!(display.ends_with("(not quota)"), "{display}");
             assert!(!display.contains('$'), "{display}");
+            assert!(
+                !display.contains('%') && !display.contains("resets in"),
+                "token answers never gain a percent or a countdown: {display}"
+            );
             let aria = aria.expect("claude aria");
             assert!(aria.contains("1200000 input"), "{aria}");
 
@@ -3621,6 +3872,75 @@ mod tests {
             }
         }
     );
+
+    #[::core::prelude::v1::test]
+    fn quota_countdown_counts_to_the_reset_and_falls_back_to_the_clock() {
+        let window = |resets_at: Option<i64>| UsageWindow {
+            key: "primary".to_string(),
+            used_percent: 42.0,
+            resets_at,
+            window_minutes: Some(300),
+            label: "Primary".to_string(),
+        };
+        let now = 1_767_200_000;
+
+        let (display, aria) = format_quota_usage(&[window(Some(now + 2 * 3600 + 48 * 60))], now)
+            .expect("a future reset formats");
+        assert_eq!(display, "Codex 5h · 42% used · resets in 2h 48m");
+        assert!(
+            aria.starts_with("Codex quota: primary 42% used (resets "),
+            "aria keeps the exact clock time: {aria}"
+        );
+        assert!(aria.ends_with("[300 min window]"), "{aria}");
+
+        let (display, _) = format_quota_usage(&[window(Some(now + 25 * 60))], now)
+            .expect("a sub-hour reset formats");
+        assert!(
+            display.ends_with("resets in 25m"),
+            "under an hour the countdown is whole minutes: {display}"
+        );
+
+        // At or past the reset the countdown is gone and the clock time
+        // says it instead — never a negative or zero countdown.
+        let (display, _) = format_quota_usage(&[window(Some(now - 3600))], now)
+            .expect("a past reset still formats");
+        assert!(!display.contains("resets in"), "{display}");
+        assert!(display.contains(" · resets "), "{display}");
+
+        let (display, _) =
+            format_quota_usage(&[window(None)], now).expect("no reset still formats");
+        assert_eq!(display, "Codex 5h · 42% used");
+
+        // The tick's contract: recomputing 30s later inside the same
+        // displayed minute changes nothing; recomputing a couple of
+        // minutes later moves the countdown.
+        let resets = now + 2 * 3600 + 48 * 60;
+        let early = format_quota_usage(&[window(Some(resets))], now + 1).expect("formats");
+        let soon = format_quota_usage(&[window(Some(resets))], now + 31).expect("formats");
+        let later = format_quota_usage(&[window(Some(resets))], now + 150).expect("formats");
+        assert_eq!(early, soon, "same displayed minute, no repaint");
+        assert_ne!(early, later, "the countdown moves as the reset nears");
+    }
+
+    #[::core::prelude::v1::test]
+    fn quota_label_from_a_body_counts_to_a_future_reset() {
+        let resets_at = chrono::Utc::now().timestamp() + 2 * 3600 + 48 * 60;
+        let (display, aria) = format_usage_label(&json!({
+            "status": "quota", "kind": "quota", "provider": "codex", "session_id": "s1",
+            "windows": [
+                {"key":"primary","label":"Primary","used_percent":42.0,"resets_at":resets_at,"window_minutes":300},
+            ],
+        }));
+        let display = display.expect("quota display");
+        assert!(
+            display.ends_with("resets in 2h 48m"),
+            "the body path counts down too: {display}"
+        );
+        assert!(
+            aria.expect("quota aria").contains("(resets "),
+            "aria keeps HH:MM"
+        );
+    }
 
     /// A runtime that answers the shell's local reads and the transcript poll.
     struct ShellFixture {
@@ -3860,7 +4180,12 @@ mod tests {
         fn right_column_switches_modes_and_status_counts_are_local(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let fixture = Arc::new(ShellFixture::new());
+            let mut snapshot = shell_snapshot();
+            snapshot["panes"][0]["model"] = json!("opus");
+            let fixture = Arc::new(ShellFixture {
+                snapshot,
+                ..ShellFixture::new()
+            });
             let runtime: Arc<dyn Runtime> = fixture.clone();
             let (handle, root) = open_shell(cx, Arc::clone(&runtime));
             // Only the transcript view carries this conversation; attaching it
@@ -3887,8 +4212,15 @@ mod tests {
             );
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Review,
-                "the right column defaults to Review"
+                RightColumnMode::Transcript,
+                "the right column defaults to Transcript"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("claude · opus")
+                    .is_some())
+                    .expect("the window"),
+                "the Transcript header names the focused pane's agent and model"
             );
             let control_height = cx
                 .update_window(handle, |_, window, _| {
@@ -3903,6 +4235,22 @@ mod tests {
                 })
                 .expect("the window");
             assert_eq!(control_height, TOUCH_TARGET_PX, "the mode control is 44px");
+            let bar_width = cx
+                .update_window(handle, |_, window, _| {
+                    f32::from(
+                        window
+                            .try_find("global-status-bar")
+                            .unwrap_or_else(|| panic!("the status bar is rendered"))
+                            .bounds()
+                            .size
+                            .width,
+                    )
+                })
+                .expect("the window");
+            assert_eq!(
+                bar_width, 1280.0,
+                "the lifted status bar spans the full window width"
+            );
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
@@ -3928,9 +4276,9 @@ mod tests {
             assert!(
                 cx.update_window(handle, |_, window, _| window
                     .try_find_by_label("Read")
-                    .is_none())
+                    .is_some())
                     .expect("the window"),
-                "Review mode does not mount the transcript"
+                "the default Transcript mode renders the read-only chat's tool row"
             );
 
             let _ = cx.update_window(handle, |_, window, cx| {
@@ -3941,15 +4289,15 @@ mod tests {
 
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Transcript,
-                "the user-visible control switched to Transcript"
+                RightColumnMode::SourceControl,
+                "the user-visible control switched to Source Control"
             );
             assert!(
                 cx.update_window(handle, |_, window, _| window
                     .try_find_by_label("Read")
-                    .is_some())
+                    .is_none())
                     .expect("the window"),
-                "Transcript mode renders the read-only chat's tool row"
+                "Source Control mode does not mount the transcript"
             );
         }
     );
@@ -4076,35 +4424,29 @@ mod tests {
 
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Review,
-                "the default mode is still Review"
+                RightColumnMode::Transcript,
+                "the default mode is Transcript"
             );
             assert!(
                 cx.update_window(handle, |_, window, _| window
                     .try_find("review-column")
                     .is_some())
                     .expect("the window"),
-                "the right column is mounted in the default Review mode"
+                "the right column is mounted in the default Transcript mode"
             );
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find_by_label("Review")
+                    .try_find_by_label("Transcript")
                     .is_some())
                     .expect("the window"),
-                "Review mode still names Review on the mode control"
+                "Transcript mode names Transcript on the mode control"
             );
 
             click_mode_button(cx, handle);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Transcript,
-                "the first click reaches Transcript"
-            );
-            click_mode_button(cx, handle);
-            assert_eq!(
-                cx.update(|app| root.read(app).right_column_mode),
                 RightColumnMode::SourceControl,
-                "the second click reaches the third mode"
+                "the first click reaches Source Control"
             );
 
             assert!(
@@ -4156,6 +4498,12 @@ mod tests {
                 Vec::<String>::new(),
                 "reaching and rendering the panel issues no POST"
             );
+            click_mode_button(cx, handle);
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::Review,
+                "one more click still reaches Review"
+            );
             println!(
                 "QA source_control_mode: third mode reachable, control height={}, panel selectors present, POSTs={:?}",
                 control_height,
@@ -4174,7 +4522,6 @@ mod tests {
             let (handle, root) = open_shell(cx, runtime);
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
-            click_mode_button(cx, handle);
             click_mode_button(cx, handle);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
@@ -4262,7 +4609,6 @@ mod tests {
                 )
             });
 
-            click_mode_button(cx, handle);
             click_mode_button(cx, handle);
             cx.update_window(handle, |_, window, cx| {
                 root.update(cx, |app, cx| {
@@ -4367,7 +4713,6 @@ mod tests {
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
             click_mode_button(cx, handle);
-            click_mode_button(cx, handle);
 
             let (ready, blocked) = cx
                 .update_window(handle, |_, window, _| {
@@ -4420,7 +4765,6 @@ mod tests {
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
             click_mode_button(cx, handle);
-            click_mode_button(cx, handle);
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
@@ -4462,7 +4806,7 @@ mod tests {
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find("sidebar-header-collapse")
+                    .try_find("workspace-sidebar")
                     .is_some())
                     .expect("the window"),
                 "the sidebar is mounted at startup"
@@ -4483,7 +4827,7 @@ mod tests {
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find("sidebar-header-collapse")
+                    .try_find("workspace-sidebar")
                     .is_none())
                     .expect("the window"),
                 "a collapsed sidebar is not mounted"
@@ -4504,7 +4848,7 @@ mod tests {
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find("sidebar-header-collapse")
+                    .try_find("workspace-sidebar")
                     .is_some())
                     .expect("the window"),
                 "the header toggle restores the sidebar"
