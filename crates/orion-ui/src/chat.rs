@@ -2143,17 +2143,13 @@ impl ChatView {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(SPACE_1))
-                                .child(
-                                    div()
-                                        .size(px(8.0))
-                                        .rounded_full()
-                                        .flex_none()
-                                        .bg(if failed {
-                                            theme.indicator_blocked
-                                        } else {
-                                            theme.status_done
-                                        }),
-                                )
+                                .child(div().size(px(8.0)).rounded_full().flex_none().bg(
+                                    if failed {
+                                        theme.indicator_blocked
+                                    } else {
+                                        theme.status_done
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .text_size(px(11.0 * theme.density_scale()))

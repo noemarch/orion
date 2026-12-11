@@ -1995,7 +1995,10 @@ mod tests {
             "Claude Opus 4.5"
         );
         assert_eq!(super::short_model_label("gpt-5-codex"), "gpt-5-codex");
-        assert_eq!(super::short_model_label("Model unavailable"), "Model unavailable");
+        assert_eq!(
+            super::short_model_label("Model unavailable"),
+            "Model unavailable"
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -2009,9 +2012,15 @@ mod tests {
         model.set_access_mode("supervised".to_string());
         assert!(!model.access_is_permissive());
         model.set_access_mode("auto-accept".to_string());
-        assert!(!model.access_is_permissive(), "auto-accept still asks for commands");
+        assert!(
+            !model.access_is_permissive(),
+            "auto-accept still asks for commands"
+        );
         model.set_access_mode("full-access".to_string());
-        assert!(model.access_is_permissive(), "full access runs without prompts");
+        assert!(
+            model.access_is_permissive(),
+            "full access runs without prompts"
+        );
     }
 
     #[::core::prelude::v1::test]
