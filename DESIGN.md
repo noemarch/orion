@@ -1,7 +1,7 @@
 # Orion Design System
 
-Extracted from the shipped client (`src/styles.css`, `src/components/*`), not invented. The machine
-copy of every token is the `:root` block in `src/styles.css`; every table below mirrors it value for
+Extracted from the shipped client (`crates/orion-ui/src/theme.rs`, `src/components/*`), not invented. The machine
+copy of every token is the `:root` block in `crates/orion-ui/src/theme.rs`; every table below mirrors it value for
 value. When a component needs a value that is not here, add it to both first.
 
 ## 1. Atmosphere & Identity
@@ -49,11 +49,11 @@ Messages say only what the person needs now, not everything the app knows:
 - The resting screen is calm: a destructive control looks neutral until it asks to confirm;
   danger color is for the moment of risk.
 
-## 2. Color
+## 2. Colors
 
 ### Palette
 
-Only tokens overridden by `[data-theme="light"]` have a light value. Both columns are literal CSS.
+Only tokens with a light counterpart have a light value. Both columns are literal values from `crates/orion-ui/src/theme.rs`.
 
 <!-- BEGIN GENERATED THEMES -->
 | Role | Token | Dark | Light |
@@ -184,37 +184,31 @@ The glass tokens are expressions over the palette above, not colors of their own
 
 `--pdf-page` is the one color with the same value in both columns, on purpose: a PDF page is
 paper, not UI, and the viewer (`.file-viewer-pdf`) must not tint it for the theme. It is named in
-`src/styles.css` under the same note and no theme or palette block overrides it.
+under the same note and no theme or palette block overrides it.
 
 ### Themes
 
-`settings.darkTheme` and `settings.lightTheme` (both `amber`, the Quiet Slate base, by default) name
-the theme each mode draws. The resolved entry is written as `data-theme` (its mode) and
-`data-palette` (its id). Any theme can be picked on either side. Picking one half of a orion pair
+The theme preference (`dark`, `light`, or `system`) selects the mode, and the token groups in
+`crates/orion-ui/src/theme.rs` supply its values. Any theme can be picked on either side. Picking
+one half of a orion pair
 also sets the other side to its sibling, but only while that side still holds `amber` (the default,
 even if picked by hand), `codex` (the default before it) or the sibling of the previous pick; any
 other value is kept. A dark theme picked for light mode still draws dark.
 The themes are the Quiet Slate base (`amber`), charcoal, codex and catppuccin plus orion's
 built-ins; orion's `terminal` theme is not offered. The tables above are the base blocks; every
-other theme overrides them in a `[data-theme][data-palette]` block of `src/styles.css`.
+other theme overrides them in its token group in `crates/orion-ui/src/theme.rs`.
 
-The theme blocks of `src/styles.css` are the theme table and the one place a theme color is
-edited: `:root` is the dark Quiet Slate base, `[data-theme="light"]` is the light base and
-`[data-theme="<mode>"][data-palette="<id>"]` is every other entry. `bun run generate:themes`
-(`scripts/generate-themes.ts`) reads them and writes the copies: `src/lib/themes.generated.ts`
-(the supported entries with their roles, xterm colors and panel color), the base table above
-between its `GENERATED THEMES` markers, the `theme-color` tag in `index.html` and the manifest's
-`theme_color` and `background_color`. Never edit those copies by hand; `--check` fails when one
-is stale. The tables list the base's UI roles and every light row's terminal ANSI colours; read
-another theme's UI values in its block. A orion theme
-starts from `bun scripts/orion-theme-proposal.ts`. Every role whose value differs from the raw
-orion mapping (`mapTheme`), including repairs the proposal tool already made, is listed in
-`scripts/orion-theme-overrides.ts` with its dE and reason; every entry passes AA on its
-committed hex.
+The token groups in `crates/orion-ui/src/theme.rs` are the theme table and the one place a theme
+color is edited: the dark group is the base, the light group its counterpart, and every other
+entry a further group in the same file. Values are written directly in theme.rs with no
+generation step, and the drift tests (`cargo test -p orion-ui --lib theme`) fail when the
+table above and the code disagree. The tables list the base's UI roles and every light
+row's terminal ANSI colours; read another theme's UI values in its group. Every entry
+passes AA on its committed hex.
 
 `--bubble-border` is the edge of the chat's user bubble, one quiet rounded card. It is
 `transparent` where `--bg-elevated` alone parts the bubble from `--bg`: dark charcoal. It is `var(--border)` where the two surfaces sit close:
-the dark and light Quiet Slate base blocks and every light theme (the `[data-theme="light"]` block
+the dark and light Quiet Slate base blocks and every light theme (the light token group
 sets it for all palettes), and dark Catppuccin, whose elevated surface is darker than its canvas.
 
 - **Charcoal** is a neutral Ghostty-style dark: near-black canvas, a slightly lighter panel and
@@ -236,7 +230,7 @@ sets it for all palettes), and dark Catppuccin, whose elevated surface is darker
 
 ### Orion theme pair notes
 
-Theme colors remain authored only in `src/styles.css`; the notes here describe deviations, not
+Theme colors remain authored only in `crates/orion-ui/src/theme.rs`; the notes here describe deviations, not
 another color table. Catppuccin Latte is a second selector on the existing legacy light block.
 Its proposal is deliberately not applied: the permanent legacy oracle takes precedence over the
 orion mapping, including existing surface, accent, cursor, status and syntax choices.
@@ -424,11 +418,9 @@ pre-fill. The CSS blocks remain the color source; explicit repairs are recorded 
 
 ### Terminal theme
 
-xterm.js reads a JavaScript theme, not CSS, so `bun run generate:themes` copies these four tokens
-of every supported entry into `src/lib/themes.generated.ts`, and `terminalTheme()` hands them to
-xterm (`settings.test.ts` checks the match).
-
-The base dark and light values are generated in the Terminal rows of the table above.
+The terminal palette lives in `crates/orion-ui/src/theme.rs` with the other tokens, and the
+terminal surface reads it from there (the theme drift tests check the table above against
+the code). The base dark and light values are the Terminal rows of the table above.
 
 The xterm keys are `background` for `--term-bg`, `foreground` for `--term-fg`, `cursor` for
 `--term-cursor` and `selectionBackground` for `--term-selection`.
@@ -451,7 +443,7 @@ The base values of `--syntax-keyword`, `--syntax-string`, `--syntax-number`, `--
 `--syntax-variable` and `--syntax-meta` are generated in the Syntax rows of the table above.
 
 Charcoal and Catppuccin set their own six (and Catppuccin its `--syntax-function`) in their
-blocks of `src/styles.css`.
+blocks of `crates/orion-ui/src/theme.rs`.
 
 ### File viewer
 
@@ -459,7 +451,7 @@ blocks of `src/styles.css`.
   size in the header's meta line becomes `256 KB of 1.3 MB`, always beside a warning icon so the
   color is not the only sign. It is the notice rose, at least 4.5:1 on
   `--bg`, `--bg-panel` and `--bg-elevated` (see `--notice` in the generated table). Charcoal and Catppuccin
-  (its yellow) set theirs in their blocks of `src/styles.css`.
+  (its yellow) set theirs in their blocks of `crates/orion-ui/src/theme.rs`.
 - The header's meta line (size, folder) is `--fs-xs`. A file that cannot be previewed says so in
   one sentence ("This file can't be previewed here. Download it to open it.") over its type and
   size as a dim mono `--fs-xs` line; "Opening…" is a `role="status"` note that is in the document from
@@ -468,7 +460,7 @@ blocks of `src/styles.css`.
 - `--line-number` colors the line numbers beside code: tertiary text, quieter than the code. It is
   `--text-dim`, except in Catppuccin, whose `--text-dim` (subtext1) is nearly `--text`: Mocha uses
   overlay2 and Latte subtext0 darkened to stay AA on `--bg`, as set in its blocks of
-  `src/styles.css`.
+  `crates/orion-ui/src/theme.rs`.
 
 ### Rules
 - Muted rose is the one chrome accent. Accent (focus, the chosen lens, the chosen sidebar/agent
@@ -480,14 +472,15 @@ blocks of `src/styles.css`.
   unknown draw no glyph and keep their label for assistive tech; elsewhere unknown uses dim text
   and a dashed badge edge.
 - Tints are named tokens; components do not introduce ad hoc translucent state colors.
-- `theme: "system"` follows `prefers-color-scheme`; `src/lib/settings.ts` writes the resolved
-  `data-theme`, `color-scheme`, and matching PWA `<meta name="theme-color">`.
+- `theme: "system"` follows the OS color scheme; the preferences store in
+  `crates/orion-ui/src/settings.rs` writes the resolved theme. There is no `data-theme`
+  attribute or PWA meta in the GPUI shell.
 
 ## 3. Typography
 
 ### Scale
 
-The values are the ones in `src/styles.css`. Every token but `--fs-input` is `calc(<size> * var(--ui-scale))`:
+The values are the ones in `crates/orion-ui/src/theme.rs`. Every token but `--fs-input` is `calc(<size> * var(--ui-scale))`:
 `--ui-scale` is the interface size factor, which Settings → Appearance → Interface font size writes on
 `<html>` (the chosen body size over the density's, `1` until chosen), so the whole scale follows it, while
 `--fs-input` stays the floor under which iOS Safari zooms a focused field.
@@ -538,7 +531,7 @@ The values are the ones in `src/styles.css`. Every token but `--fs-input` is `ca
   the device's face almost throughout. The app ships no Japanese or Chinese face.
 - JetBrains Mono regular is the code face of the chat and the chrome, loaded under the family
   name `"JetBrains Mono Web"`. The name is the app's own so that the terminal never takes it:
-  xterm's stack (`src/lib/fontFamily.ts`) names `"JetBrains Mono"`, sizes every cell from the
+  the terminal's stack names `"JetBrains Mono"`, sizes every cell from the
   first font that matches, and keeps meaning the copy installed on the device.
 - Chat reading scale: prose, the user's bubble and live narration are `--fs-chat` on
   `--lh-prose`; `strong` is `--fw-semibold` in `--text-strong`; inline code and code file chips
@@ -550,18 +543,14 @@ The values are the ones in `src/styles.css`. Every token but `--fs-input` is `ca
   chosen, it is drawn as itself whatever the interface size.
 
 ### Line breaking
-- The UI language is `<html lang>` (`lib/settings.ts`), and `src/styles.css` keys the breaking
-  on it, on `body` alone, so every text inherits it once and no descendant sets it again. Korean
-  (`html:lang(ko)`) is `word-break: keep-all`: a word moves to the next line whole, at a space or
-  punctuation, never as "시도하 / 세요.". Japanese and Chinese (`html:is(:lang(ja), :lang(zh))`)
-  are `line-break: strict`: no line starts with closing punctuation or a small kana (。」ょ).
-  English keeps the browser's defaults. Chat prose in another language follows the UI language.
-- `pre`, `code`, `kbd`, `samp`, the terminal (`.xterm`) and the two text boxes (`.composer-text`,
-  `.terminal-input-text`) reset to `word-break: normal; line-break: auto`, and their children
-  inherit that: a path, a command or a terminal cell is not a word. `overflow-wrap` is no part of
-  the rule; the chat's and the composer's own rules keep it. The file viewer's virtualized source
-  rows live in `@pierre/diffs`' shadow root, which document CSS does not reach: they inherit
-  `body`'s value.
+- Text breaking follows the platform text layout (GPUI shapes text with the system shaping
+  engine); there is no `<html lang>` or CSS `word-break` keying in the GPUI shell. Korean
+  keeps a word whole at spaces and punctuation, never splitting it; Japanese and Chinese
+  lines never start with closing punctuation or a small kana; other languages follow the
+  shaping engine defaults. Chat prose in another language follows the UI language.
+- Code, commands, paths and terminal cells are shaped with normal line breaking (a path, a
+  command or a terminal cell is not a word); the file viewer's source rows inherit the
+  container's breaking.
 - `text-wrap: balance` on `.modal-title`, `.composer-greeting-title` and a Settings group's
   caption (`.settings-section h3`): a title that wraps takes even lines, never a full line over a
   one-word stub.
@@ -603,12 +592,12 @@ The values are the ones in `src/styles.css`. Every token but `--fs-input` is `ca
 - New agents (Settings → Integrations): `claudeLaunchMode` (`--permission-mode`: `acceptEdits`,
   `auto`, `plan`, `dontAsk`, `bypassPermissions`) and `codexLaunchMode` (`readOnly`, `auto`,
   `fullAccess`, each a `--sandbox` and `--ask-for-approval` pair) become the `agent.args` the new
-  workspace, tab and worktree dialogs send (src/lib/agentLaunchMode.ts). `default` (the default)
+  workspace, tab and worktree dialogs send (`crates/orion-core/src/access.rs`). `default` (the default)
   adds nothing, so the agent's own configuration decides. Both are shared across devices.
   The viewer loads a Markdown file's first 256 KB through one bounded streaming reader, with abort
   on close or navigation and a 5 s deadline; any other text that fits 256 KB reads whole under the
   same budget, and a larger one reads up to 8 MB and 200 000 lines with a 30 s deadline
-  (`readBudget`, src/lib/sourcePreview.ts). Partial text ends at the last whole line when one
+  (`readBudget`). Partial text ends at the last whole line when one
   exists; the response's Content-Range supplies the total, and an empty 416 opens empty. A cut is
   told in the header: by size (`8 MB of 9 MB`) when the bytes ended it, by lines when the cap did.
   A cut prefix is shown to its last complete line (the reader's line count): the row after its
@@ -716,7 +705,7 @@ Comfortable values are `:root`; the final column is the complete compact overrid
 ### In-app alert
 
 One set for both themes: the card is island black wherever it shows. Values are generated in the
-Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
+Alert rows of the table above from the `--droplet-*` roles in `crates/orion-ui/src/theme.rs`.
 
 | Token | Usage |
 |-------|-------|
@@ -733,7 +722,7 @@ Outside the app the same wait is said by the browser's own chrome, never by a ne
 ours: the tab title leads with the count (`(2) checkout-api · Orion`) and the installed app's
 badge (`navigator.setAppBadge`) carries the number. Both are the OS's type and the OS's dot, both
 are absent at zero, and both count only agents waiting on the user, never finished work.
-(`src/lib/attention.ts`.)
+(`crates/orion-ui/src/session_status.rs`.)
 
 ### Shell
 - `.app` is a full-viewport column: `.app-header` over `.app-body`; the body is sidebar plus
@@ -825,18 +814,19 @@ are absent at zero, and both count only agents waiting on the user, never finish
 
 ## 5. Components
 
-HeroUI v3 owns the shared controls' anatomy, sizing, states, focus and motion: its stylesheet is
-loaded in `src/tailwind-orion.css`, and `src/lib/heroui-theme.css` points its theme variables at
-Orion's tokens (never `--accent: var(--border)`-style self-references — Orion owns those names),
-so every HeroUI control draws in the current palette while HeroUI's own geometry shows. Orion
-keeps its own chrome primitives (`.icon-button`, `.segmented`, `.orion-badge`, `.orion-menu`,
-`.modal`), and no component stylesheet paints over a HeroUI slot class.
+gpui-kit owns the shared controls' anatomy, sizing, states, focus and motion: the
+`sync_gpui_kit` bridge in `crates/orion-ui/src/theme.rs` maps Orion's tokens onto the
+kit's theme, so every kit control draws in the current palette while the kit's own
+geometry shows. Orion keeps its own chrome primitives (`.icon-button`, `.segmented`,
+`.orion-badge`, `.orion-menu`, `.modal`), and no component stylesheet paints over a kit slot
+class.
 
-### Button (HeroUI `.button`, `.icon-button`)
-- Text actions are HeroUI's Button (`src/lib/heroui/orion-components.tsx` maps Orion's semantic
-  variants onto its own: `primary`, `secondary`, `ghost`, `outline`, `tertiary`, `danger`, plus
-  `icon` for a square icon-only action). HeroUI owns the anatomy, sizing, states and focus; the
-  pill radius, heights and hover come from its stylesheet, colored by the bridge's tokens.
+### Button (gpui-kit `.button`, `.icon-button`)
+- Text actions are gpui-kit's Button (Orion uses `gpui_kit::component::Button` with semantic
+  variants: `primary`, `secondary`, `ghost`, `outline`, `tertiary`, `danger`, plus `icon` for a
+  square icon-only action). gpui-kit owns the anatomy, sizing, states and focus; the pill
+  radius, heights and hover come from the kit, colored by the theme bridge tokens in
+  `crates/orion-ui/src/theme.rs`.
   A destructive action that asks twice (Settings → Phone & devices, Revoke) is a neutral
   `.icon-button` (the trash glyph, named "Revoke {name}") at rest and becomes a danger button
   with its "Revoke?" label only while it asks to confirm; the same element through both steps,
@@ -1280,7 +1270,7 @@ keeps its own chrome primitives (`.icon-button`, `.segmented`, `.orion-badge`, `
   cut from its start. The files sit under the folders they are in (lib/changeTree.ts): a
   `.repo-change-folder` button row (caret, `--accent` folder glyph, name, and the count of files
   below it in `.repo-change-folder-count`) stands where its first file was listed, a folder holding
-  nothing but one folder joins it into one row (`src/components/diffs`), every folder starts open,
+  nothing but one folder joins it into one row (`crates/orion-ui/src/review_pane.rs` and `diff_view.rs`), every folder starts open,
   a tap folds it (kept across Refresh and scope changes), and an icon button beside Refresh folds
   or opens them all. Each level moves its rows in by `--depth` steps of `--repo-change-indent`, in
   nested lists. One `.repo-change` row per file, like the folder browser's rows (only file rows
@@ -1395,7 +1385,7 @@ keeps its own chrome primitives (`.icon-button`, `.segmented`, `.orion-badge`, `
   the lane on its stack as one length, and a file viewer over the app measures the pane that
   opened it and writes the same on itself for its Markdown preview (both `lib/chatLane.ts`),
   `min(max(820px, 60rem), <the pane's share>px)` (`chatLaneLength`,
-  `lib/settings.ts`); `--chat-w` never holds that percentage, because each column would resolve
+  `crates/orion-ui/src/settings.rs`); `--chat-w` never holds that percentage, because each column would resolve
   it against its own box and they would differ by their gutters.
   The ceiling is in rem because Wide is (`72rem`), and it stays `60rem` inside the length, so
   Default is never wider than Wide at a root font of 11.4px and up, also when that size changes
@@ -1739,7 +1729,7 @@ keeps its own chrome primitives (`.icon-button`, `.segmented`, `.orion-badge`, `
   back out with it. They stay in the document, clipped the way `data-model="out"` clips them (never
   `display: none`), so assistive tech always reads them; the row is measured with everything drawn
   (`data-measuring`), so a name hidden at rest never reads as clipped and steps out for good.
-- The model is drawn by name only where its id is one `modelLabel` (`src/lib/modelName.ts`) can
+- The model is drawn by name only where its id is one `modelLabel` (the composer's model naming in `crates/orion-ui/src/composer.rs`) can
   name for certain, from the vendor's own regular naming and matched whole:
   `claude-<family>-<major>[-<minor>]`, also behind `anthropic/`, is `<Family> <major>.<minor>`
   (`Opus 5.5`, `Sonnet 5`); `gpt-<version>` is `GPT-<version>` and `gpt-<version>-sol` is `GPT-<version>-Sol`, as
@@ -1755,7 +1745,7 @@ keeps its own chrome primitives (`.icon-button`, `.segmented`, `.orion-badge`, `
   a `640px` card), then the reasoning level and model name according to the measured row. A long
   identifier can shorten inside the pill; the context ring remains visible: a name that would
   be cut to its floor (the `3ch` the box keeps) steps out whole instead, with its mark and its
-  pill (`composerLabelDraw`, `src/lib/composerLabelFit.ts`, measured again with the level
+  pill (measured again with the level
   stepped out), so the ring stands alone and whole on a `320px` phone rather than being cut by
   the pill's edge. The row is measured
   again after fonts arrive and the context label opens or closes. The input card keeps one row
@@ -1812,7 +1802,7 @@ keeps its own chrome primitives (`.icon-button`, `.segmented`, `.orion-badge`, `
   `Send held input` and `Discard held input`, as the terminal lens's held-input row; a clipped
   `Input held:` stays in the row for its `role="status"` words. Top to bottom
   the rows are the plain notice, then the urgent ones, then the activity (the held input) nearest
-  the card, as t3code's composer banner stack orders them (`src/lib/composerNotices.ts`). A
+  the card, as t3code's composer banner stack orders them (the composer notice stack in `crates/orion-ui/src/composer.rs`). A
   dismissal lasts while the notice stands and says the same thing; it is forgotten once the
   notice goes or changes its words, so the next one shows again, and another pane's dismissals
   never carry over. With no input card (view
@@ -2112,7 +2102,7 @@ keeps its own chrome primitives (`.icon-button`, `.segmented`, `.orion-badge`, `
 
 ### Timing
 
-The values are the ones in `src/styles.css`.
+The values are the ones in `crates/orion-ui/src/theme.rs`.
 
 | Type | Token | Value | Usage |
 |------|-------|-------|-------|
@@ -2180,8 +2170,8 @@ The values are the ones in `src/styles.css`.
   word, Loading PCs… / workspaces… / agents… / conversation…, the chat's Waiting for the PC…, Opening link…,
   Opening…, Sending your answer…, Waiting for terminal input…) is one persistent container: in the
   document from its owner's first render, clipped while empty (`.visually-hidden`, never
-  `display: none`), its words set a frame after mount through `useAnnouncedText`
-  (`src/lib/useAnnouncedText.ts`) - a live region that appears together with its content is not
+  `display: none`), its words are set a frame after mount
+   - a live region that appears together with its content is not
   announced. The container outlives what replaces its words (a PC's state line stays, empty, while
   the PC's notice shows), and the terminal's wait is drawn only for a selected pane. Agent state
   has text plus color. Compact sidebar states add distinct glyphs and keep their text accessible;
@@ -2220,6 +2210,6 @@ The values are the ones in `src/styles.css`.
 
 | Item | Location | Why accepted | Exit |
 |------|----------|--------------|------|
-| Terminal content accessibility relies on xterm defaults | `PaneTerminal.tsx` | Screen-reader mode changes terminal DOM and input behavior | Decide with orion TUI owners |
+| Terminal content accessibility relies on xterm defaults | `crates/orion-ui/src/terminal.rs` | Screen-reader mode changes terminal DOM and input behavior | Decide with orion TUI owners |
 | Drawer has no focus trap | `.sidebar.is-open` | Closed state leaves the tab order, but open-state trapping is not implemented | Add a shared focus utility |
 | Modal focus is initialized, not fully trapped | Dialog components | Escape/scrim/close work; tab containment is not shared | Add the same focus utility |
