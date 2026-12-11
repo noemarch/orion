@@ -1822,24 +1822,36 @@ impl ChatView {
         }
 
         // The role and the time it happened: a turn without them is a rumour.
+        // A user prompt pill carries the stamp in its accessible name only —
+        // the words themselves sit calm on the card surface; an agent turn
+        // keeps the visible stamp row.
         let stamp = format_timestamp(turn.ts.as_deref().or(turn.end_ts.as_deref()));
         let role_label = if is_user {
             "You".to_string()
         } else {
             self.agent_label()
         };
-        card = card.child(
-            div()
-                .id(self.next_row_id())
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_2))
-                .text_size(px(11.0 * theme.density_scale()))
-                .text_color(theme.token_text_dim())
-                .child(div().min_w(px(0.0)).truncate().child(role_label))
-                .child(stamp),
-        );
+        if is_user {
+            let aria = if stamp.is_empty() {
+                role_label
+            } else {
+                format!("{role_label} · {stamp}")
+            };
+            card = card.aria_label(aria);
+        } else {
+            card = card.child(
+                div()
+                    .id(self.next_row_id())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SPACE_2))
+                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_color(theme.token_text_dim())
+                    .child(div().min_w(px(0.0)).truncate().child(role_label))
+                    .child(stamp),
+            );
+        }
 
         // A user turn keeps the chips it carried: the ledger row is joined by
         // the prompt text, so an older turn still shows them after a restart.
@@ -2084,7 +2096,7 @@ impl ChatView {
                             div()
                                 .text_size(px(13.0 * theme.density_scale()))
                                 .text_color(if failed {
-                                    theme.status_blocked
+                                    theme.indicator_blocked
                                 } else {
                                     theme.token_text_dim()
                                 })
@@ -2098,21 +2110,41 @@ impl ChatView {
                                 .text_size(px(11.0 * theme.density_scale()))
                                 .font_family("JetBrains Mono")
                                 .text_color(if failed {
-                                    theme.status_blocked
+                                    theme.indicator_blocked
                                 } else {
                                     theme.text_primary()
                                 })
                                 .child(command),
                         )
                         .child(
+                            // Dot plus word, never colour alone: green for
+                            // done, ruby for failed (the P1 DONE/ERROR pair).
                             div()
-                                .text_size(px(11.0 * theme.density_scale()))
-                                .text_color(if failed {
-                                    theme.status_blocked
-                                } else {
-                                    theme.token_text_dim()
-                                })
-                                .child(card.status.as_word()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SPACE_1))
+                                .child(
+                                    div()
+                                        .size(px(8.0))
+                                        .rounded_full()
+                                        .flex_none()
+                                        .bg(if failed {
+                                            theme.indicator_blocked
+                                        } else {
+                                            theme.status_done
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0 * theme.density_scale()))
+                                        .text_color(if failed {
+                                            theme.indicator_blocked
+                                        } else {
+                                            theme.token_text_dim()
+                                        })
+                                        .child(card.status.as_word()),
+                                ),
                         ),
                 ),
         );
@@ -2171,7 +2203,7 @@ impl ChatView {
                     div()
                         .id(self.next_row_id())
                         .text_size(px(11.0 * theme.density_scale()))
-                        .text_color(theme.status_blocked)
+                        .text_color(theme.indicator_blocked)
                         .child("This tool call failed."),
                 );
             }

@@ -213,7 +213,7 @@ impl Render for PromptCard {
         let prompt = self.prompt.clone();
         let pending = self.pending;
         let pending_or_sent = pending || self.answered;
-        // Rose marks the focused card alone; the resting edge is a quiet hairline.
+        // The neutral accent ring marks the focused card alone; the resting edge is a quiet hairline.
         let focused = self.focus_handle.is_focused(window);
         let mut card = div()
             .id("prompt-card")
@@ -225,7 +225,7 @@ impl Render for PromptCard {
             .rounded_md()
             .border_1()
             .border_color(if focused {
-                theme.accent_emphasis
+                theme.accent
             } else {
                 theme.border_soft
             })
@@ -246,7 +246,7 @@ impl Render for PromptCard {
                     .child(
                         Icon::new(IconName::Bot)
                             .size(px(scaled_icon_size(theme.density_scale())))
-                            .text_color(theme.accent_emphasis),
+                            .text_color(theme.accent),
                     )
                     .child(format!("{} · {}", prompt.agent, prompt.title)),
             )
