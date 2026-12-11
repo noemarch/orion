@@ -121,6 +121,8 @@ pub struct OrionApp {
     cached_live_panes: Vec<String>,
     cached_shell_panes: Vec<String>,
     cached_agent_label: String,
+    /// The focused pane's reported model, when the snapshot names one.
+    cached_agent_model: Option<String>,
     cached_has_workspaces: bool,
     cached_split_panes: Vec<String>,
     cached_workspaces: Vec<WorkspaceEntry>,
@@ -630,7 +632,7 @@ impl OrionApp {
             source_control,
             source_control_pane: None,
             review_open: true,
-            right_column_mode: RightColumnMode::Review,
+            right_column_mode: RightColumnMode::default(),
             sidebar_open: true,
             settings,
             new_workspace,
@@ -655,6 +657,7 @@ impl OrionApp {
             cached_live_panes: Vec::new(),
             cached_shell_panes: Vec::new(),
             cached_agent_label: "the agent".to_string(),
+            cached_agent_model: None,
             cached_has_workspaces: false,
             cached_split_panes: Vec::new(),
             cached_workspaces: Vec::new(),
@@ -1932,6 +1935,7 @@ impl OrionApp {
             live,
             shell_panes,
             agent_label,
+            agent_model,
             has_workspaces,
             split_panes,
             workspaces,
@@ -1976,9 +1980,8 @@ impl OrionApp {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let agent_label = focused
-                .as_deref()
-                .and_then(|pane_id| {
+            let focused_pane_field = |field: &str| {
+                focused.as_deref().and_then(|pane_id| {
                     snapshot.as_ref().and_then(|snapshot| {
                         snapshot
                             .get("panes")
@@ -1988,11 +1991,14 @@ impl OrionApp {
                                     pane.get("pane_id").and_then(Value::as_str) == Some(pane_id)
                                 })
                             })
-                            .and_then(|pane| pane.get("display_agent").and_then(Value::as_str))
+                            .and_then(|pane| pane.get(field).and_then(Value::as_str))
                             .map(str::to_string)
                     })
                 })
+            };
+            let agent_label = focused_pane_field("display_agent")
                 .unwrap_or_else(|| "the agent".to_string());
+            let agent_model = focused_pane_field("model");
             let workspaces = view.workspaces();
             let has_workspaces = !workspaces.is_empty();
             let focused_ws = workspaces
@@ -2019,6 +2025,7 @@ impl OrionApp {
                 live,
                 shell_panes,
                 agent_label,
+                agent_model,
                 has_workspaces,
                 split_panes,
                 workspaces,
@@ -2030,6 +2037,7 @@ impl OrionApp {
         self.cached_live_panes = live;
         self.cached_shell_panes = shell_panes;
         self.cached_agent_label = agent_label;
+        self.cached_agent_model = agent_model;
         self.cached_has_workspaces = has_workspaces;
         self.cached_split_panes = split_panes;
         self.cached_workspaces = workspaces;
@@ -2670,6 +2678,33 @@ impl Render for OrionApp {
                                                     cx.notify();
                                                 })),
                                         ),
+                                )
+                                .when(
+                                    self.right_column_mode == RightColumnMode::Transcript,
+                                    |el| {
+                                        // The transcript names its agent and model
+                                        // from the same snapshot cache as the chat;
+                                        // an unreported model says so, never a guess.
+                                        let text = format!(
+                                            "{} · {}",
+                                            self.cached_agent_label,
+                                            self.cached_agent_model
+                                                .as_deref()
+                                                .unwrap_or("model unavailable")
+                                        );
+                                        el.child(
+                                            div()
+                                                .id("right-column-transcript-header")
+                                                .test_support()
+                                                .aria_label(text.clone())
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .truncate()
+                                                .text_size(px(theme.font_ui_secondary()))
+                                                .text_color(theme.token_text_muted())
+                                                .child(text),
+                                        )
+                                    },
                                 ),
                         )
                         .child(match self.right_column_mode {
@@ -3859,7 +3894,12 @@ mod tests {
         fn right_column_switches_modes_and_status_counts_are_local(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let fixture = Arc::new(ShellFixture::new());
+            let mut snapshot = shell_snapshot();
+            snapshot["panes"][0]["model"] = json!("opus");
+            let fixture = Arc::new(ShellFixture {
+                snapshot,
+                ..ShellFixture::new()
+            });
             let runtime: Arc<dyn Runtime> = fixture.clone();
             let (handle, root) = open_shell(cx, Arc::clone(&runtime));
             // Only the transcript view carries this conversation; attaching it
@@ -3886,8 +3926,15 @@ mod tests {
             );
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Review,
-                "the right column defaults to Review"
+                RightColumnMode::Transcript,
+                "the right column defaults to Transcript"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("claude · opus")
+                    .is_some())
+                    .expect("the window"),
+                "the Transcript header names the focused pane's agent and model"
             );
             let control_height = cx
                 .update_window(handle, |_, window, _| {
@@ -3927,9 +3974,9 @@ mod tests {
             assert!(
                 cx.update_window(handle, |_, window, _| window
                     .try_find_by_label("Read")
-                    .is_none())
+                    .is_some())
                     .expect("the window"),
-                "Review mode does not mount the transcript"
+                "the default Transcript mode renders the read-only chat's tool row"
             );
 
             let _ = cx.update_window(handle, |_, window, cx| {
@@ -3940,15 +3987,15 @@ mod tests {
 
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Transcript,
-                "the user-visible control switched to Transcript"
+                RightColumnMode::SourceControl,
+                "the user-visible control switched to Source Control"
             );
             assert!(
                 cx.update_window(handle, |_, window, _| window
                     .try_find_by_label("Read")
-                    .is_some())
+                    .is_none())
                     .expect("the window"),
-                "Transcript mode renders the read-only chat's tool row"
+                "Source Control mode does not mount the transcript"
             );
         }
     );
@@ -4075,35 +4122,29 @@ mod tests {
 
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Review,
-                "the default mode is still Review"
+                RightColumnMode::Transcript,
+                "the default mode is Transcript"
             );
             assert!(
                 cx.update_window(handle, |_, window, _| window
                     .try_find("review-column")
                     .is_some())
                     .expect("the window"),
-                "the right column is mounted in the default Review mode"
+                "the right column is mounted in the default Transcript mode"
             );
             assert!(
                 cx.update_window(handle, |_, window, _| window
-                    .try_find_by_label("Review")
+                    .try_find_by_label("Transcript")
                     .is_some())
                     .expect("the window"),
-                "Review mode still names Review on the mode control"
+                "Transcript mode names Transcript on the mode control"
             );
 
             click_mode_button(cx, handle);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
-                RightColumnMode::Transcript,
-                "the first click reaches Transcript"
-            );
-            click_mode_button(cx, handle);
-            assert_eq!(
-                cx.update(|app| root.read(app).right_column_mode),
                 RightColumnMode::SourceControl,
-                "the second click reaches the third mode"
+                "the first click reaches Source Control"
             );
 
             assert!(
@@ -4155,6 +4196,12 @@ mod tests {
                 Vec::<String>::new(),
                 "reaching and rendering the panel issues no POST"
             );
+            click_mode_button(cx, handle);
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::Review,
+                "one more click still reaches Review"
+            );
             println!(
                 "QA source_control_mode: third mode reachable, control height={}, panel selectors present, POSTs={:?}",
                 control_height,
@@ -4173,7 +4220,6 @@ mod tests {
             let (handle, root) = open_shell(cx, runtime);
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
-            click_mode_button(cx, handle);
             click_mode_button(cx, handle);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
@@ -4261,7 +4307,6 @@ mod tests {
                 )
             });
 
-            click_mode_button(cx, handle);
             click_mode_button(cx, handle);
             cx.update_window(handle, |_, window, cx| {
                 root.update(cx, |app, cx| {
@@ -4366,7 +4411,6 @@ mod tests {
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
             click_mode_button(cx, handle);
-            click_mode_button(cx, handle);
 
             let (ready, blocked) = cx
                 .update_window(handle, |_, window, _| {
@@ -4418,7 +4462,6 @@ mod tests {
             let (handle, root) = open_shell(cx, runtime);
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
-            click_mode_button(cx, handle);
             click_mode_button(cx, handle);
 
             assert!(

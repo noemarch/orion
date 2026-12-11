@@ -1430,6 +1430,25 @@ impl Render for ChatView {
 
         // A transcript column reads the conversation but cannot drive it: no
         // composer, and therefore no stop control. The center chat keeps both.
+        // Its one footer line names the pane's real access mode — the label
+        // the shared poll already applied to this view's composer — and says
+        // nothing while no mode has been reported.
+        if self.read_only {
+            let access_label = self.composer.read(cx).model().access_button_label();
+            if access_label != "Access mode unavailable" {
+                root = root.child(
+                    div()
+                        .id("chat-transcript-access-footer")
+                        .debug_selector(|| "chat-transcript-access-footer".to_string())
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_dim())
+                        .child(access_label),
+                );
+            }
+        }
         if !self.read_only {
             if let Some(panel) = self.render_queue(cx) {
                 root = root.child(panel);
