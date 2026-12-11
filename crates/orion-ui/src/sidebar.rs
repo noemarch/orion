@@ -402,6 +402,19 @@ impl WorkspaceSidebar {
         self.last_body.as_deref()
     }
 
+    /// How many distinct non-empty branches the current threads run on.
+    /// The status bar shows the count only when there is at least one;
+    /// empty or missing branch names never count.
+    pub fn branch_count(&self) -> usize {
+        let mut seen = HashSet::new();
+        for thread in self.thread_entries() {
+            if let Some(branch) = thread.branch.as_deref().filter(|branch| !branch.is_empty()) {
+                seen.insert(branch.to_string());
+            }
+        }
+        seen.len()
+    }
+
     /// The thread rows from the last `GET /api/threads` answer. Parsing is tolerant, so one
     /// malformed record cannot blank the section.
     pub fn thread_entries(&self) -> Vec<ThreadEntry> {
@@ -2865,6 +2878,46 @@ mod tests {
                 events.borrow()
             );
             drop(subscription);
+        }
+    );
+
+    crate::orion_test!(
+        fn branch_count_counts_distinct_nonempty_thread_branches(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            // No threads answered yet: the count is zero, so the status bar
+            // omits the segment entirely.
+            let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            assert_eq!(
+                cx.update(|_, app| root.read(app).branch_count()),
+                0,
+                "no threads, no branches"
+            );
+
+            let fixture = Arc::new(TreeFixture::new(json!({
+                "workspaces": [], "tabs": [], "panes": [], "focused_pane_id": null,
+            })));
+            fixture.answer_threads(json!({ "threads": [
+                { "id": "th-1", "project_id": "pr-1", "label": "One",
+                  "branch": "thread/build", "pane": null },
+                { "id": "th-2", "project_id": "pr-1", "label": "Two",
+                  "branch": "thread/build", "pane": null },
+                { "id": "th-3", "project_id": "pr-1", "label": "Three",
+                  "branch": "feature/checkout", "pane": null },
+                { "id": "th-4", "project_id": "pr-1", "label": "Four",
+                  "branch": "", "pane": null },
+                { "id": "th-5", "project_id": "pr-1", "label": "Five", "pane": null },
+            ] }));
+            let runtime: Arc<dyn Runtime> = fixture;
+            let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert_eq!(
+                cx.update(|_, app| root.read(app).branch_count()),
+                2,
+                "duplicates, an empty name and a missing branch never count"
+            );
         }
     );
 
