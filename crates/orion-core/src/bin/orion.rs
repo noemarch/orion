@@ -16,6 +16,7 @@ use futures::{SinkExt, StreamExt};
 use orion_core::engine::auth;
 use orion_core::engine::store::Store;
 use orion_core::engine::Engine;
+use orion_core::protocol::AgentKind;
 use orion_core::runtime::{current_session, serve};
 use orion_core::service::{ServiceArgs, ServiceVerb};
 use serde_json::{json, Value};
@@ -560,9 +561,23 @@ fn mcp_readonly_annotations() -> Value {
     })
 }
 
-/// The read-only tool list for `tools/list`. Every tool in this slice is a
-/// GET over an existing engine route (Item 10c write operations are later);
-/// even a drive/owner caller gets only these reads here.
+/// Annotations for a write tool: never read-only, never idempotent (a second
+/// send/start/stop does not mean the same thing), and destructive only where
+/// the tool really ends something (`orion_stop_agent`).
+fn mcp_write_annotations(destructive: bool) -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": destructive,
+        "idempotentHint": false,
+        "openWorldHint": false,
+    })
+}
+
+/// The tool list for `tools/list`: the Item 10b reads (GET routes, every
+/// caller) plus the Item 10c core agent-control writes (`orion_send_prompt`,
+/// `orion_start_agent`, `orion_stop_agent`), which are drive/owner only —
+/// a `watch` caller is refused at the MCP layer before the engine is called
+/// (and the engine's own watch enforcement would 403 the POST besides).
 fn mcp_tools_list() -> Vec<Value> {
     let pane_id_schema = json!({
         "type": "string",
@@ -620,6 +635,60 @@ fn mcp_tools_list() -> Vec<Value> {
             },
             "annotations": mcp_readonly_annotations(),
         }),
+        json!({
+            "name": "orion_send_prompt",
+            "description": "Send a prompt to a running agent pane (drive/owner only; a watch caller is refused).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": pane_id_schema.clone(),
+                    "agent_id": { "type": "string", "description": "Alias for pane_id." },
+                    "session_id": { "type": "string", "description": "Alias for pane_id." },
+                    "text": { "type": "string", "minLength": 1, "description": "The prompt text to send (non-empty)." },
+                    "prompt": { "type": "string", "description": "Alias for text." },
+                },
+                "required": ["pane_id", "text"],
+                "additionalProperties": false,
+            },
+            "annotations": mcp_write_annotations(false),
+        }),
+        json!({
+            "name": "orion_start_agent",
+            "description": "Start an agent pane in an existing workspace (drive/owner only; a watch caller is refused). There is no create-workspace tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace_id": { "type": "string", "description": "Id of an open workspace (from orion_list_workspaces)." },
+                    "agent": {
+                        "type": "string",
+                        "enum": ["claude", "codex", "agy", "opencode", "cursor", "grok", "omp", "omo", "pi", "hermes", "devin"],
+                        "description": "Agent kind to start, as named by GET /api/agents. agent_kind/kind are accepted as aliases.",
+                    },
+                    "agent_kind": { "type": "string", "description": "Alias for agent." },
+                    "kind": { "type": "string", "description": "Alias for agent." },
+                    "name": { "type": "string", "description": "Optional pane label, forwarded as agent.name to the engine start route." },
+                },
+                "required": ["workspace_id", "agent"],
+                "additionalProperties": false,
+            },
+            "annotations": mcp_write_annotations(false),
+        }),
+        json!({
+            "name": "orion_stop_agent",
+            "description": "Stop a running agent pane by closing it (drive/owner only; a watch caller is refused). Destructive: the pane and its process tree end. Refused unless confirm is true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": pane_id_schema.clone(),
+                    "agent_id": { "type": "string", "description": "Alias for pane_id." },
+                    "session_id": { "type": "string", "description": "Alias for pane_id." },
+                    "confirm": { "type": "boolean", "description": "Must be true to stop the agent; missing or false is refused before the engine is called." },
+                },
+                "required": ["pane_id", "confirm"],
+                "additionalProperties": false,
+            },
+            "annotations": mcp_write_annotations(true),
+        }),
     ]
 }
 
@@ -632,7 +701,7 @@ fn mcp_initialize_result(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "orion", "version": env!("CARGO_PKG_VERSION") },
-        "instructions": "Read-only Orion tools. No write operations are available in this slice.",
+        "instructions": "Orion tools: read-only tools for every caller, plus drive-only write tools (orion_send_prompt, orion_start_agent, orion_stop_agent with confirm:true). A watch caller is refused for every write.",
     })
 }
 
@@ -675,8 +744,63 @@ fn mcp_pane_id(arguments: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Runs one tool over an existing engine GET route as the resolved caller, so
-/// Item 10a watch enforcement applies unchanged. `Err` is a JSON-RPC error
+/// The drive-only gate every MCP write shares, checked at the MCP layer
+/// before argument validation or any engine call, so a `watch` caller gets
+/// one clear refusal and nothing runs. The payload mirrors the engine's own
+/// 403 `forbidden` shape; `Engine::http_as` would refuse the POST besides.
+fn mcp_write_refusal(caller_role: &str) -> Option<Value> {
+    if caller_role == "drive" {
+        return None;
+    }
+    Some(mcp_tool_result(
+        json!({
+            "error": {
+                "code": "forbidden",
+                "message": "This watch device is read-only; MCP write tools require a drive device or the owner token.",
+            },
+        }),
+        true,
+    ))
+}
+
+/// The agent kind a start request names: `agent` (a wire string, or an
+/// `{ "kind": … }` object like the engine routes take), with `agent_kind`
+/// and `kind` as aliases. Only a known non-shell agent kind passes — the
+/// same vocabulary `agent_request` accepts on the engine routes.
+fn mcp_agent_kind(arguments: &Value) -> Option<AgentKind> {
+    let raw = arguments
+        .get("agent")
+        .and_then(|agent| {
+            agent
+                .as_str()
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    agent
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|kind| !kind.is_empty())
+                        .map(str::to_string)
+                })
+        })
+        .or_else(|| {
+            arguments
+                .get("agent_kind")
+                .or_else(|| arguments.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+                .map(str::to_string)
+        })?;
+    AgentKind::from_wire(&raw).filter(|kind| !kind.is_shell())
+}
+
+/// Runs one tool over an existing engine route as the resolved caller, so
+/// Item 10a watch enforcement applies unchanged. Reads are GETs; the Item
+/// 10c writes are POSTs behind the drive-only MCP-layer check above (the
+/// engine would 403 a watch POST besides). `Err` is a JSON-RPC error
 /// (code, message); `Ok` is the tool result (engine failures ride `isError`).
 fn mcp_call_tool(
     engine: &Engine,
@@ -686,6 +810,7 @@ fn mcp_call_tool(
     arguments: &Value,
 ) -> Result<Value, (i64, String)> {
     let get = |path: &str| engine.http_as("GET", path, &Value::Null, caller_role, via);
+    let post = |path: &str, body: &Value| engine.http_as("POST", path, body, caller_role, via);
     match name {
         "orion_health" => {
             let (status, body) = get("/api/health");
@@ -845,6 +970,104 @@ fn mcp_call_tool(
             let path = format!("/api/pane/usage?pane_id={}", mcp_url_component(&pane_id));
             let (status, body) = get(&path);
             Ok(mcp_tool_result(body, status != 200))
+        }
+        "orion_send_prompt" => {
+            if let Some(refusal) = mcp_write_refusal(caller_role) {
+                return Ok(refusal);
+            }
+            let Some(pane_id) = mcp_pane_id(arguments) else {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_send_prompt requires pane_id (or agent_id/session_id)."
+                        .to_string(),
+                ));
+            };
+            let text = arguments
+                .get("text")
+                .or_else(|| arguments.get("prompt"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            let Some(text) = text else {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_send_prompt requires a non-empty text (or prompt)."
+                        .to_string(),
+                ));
+            };
+            let (status, body) = post(
+                "/api/pane/message",
+                &json!({ "pane_id": pane_id, "text": text }),
+            );
+            Ok(mcp_tool_result(body, status != 200))
+        }
+        "orion_start_agent" => {
+            if let Some(refusal) = mcp_write_refusal(caller_role) {
+                return Ok(refusal);
+            }
+            let workspace_id = arguments
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let Some(workspace_id) = workspace_id else {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_start_agent requires workspace_id.".to_string(),
+                ));
+            };
+            let Some(kind) = mcp_agent_kind(arguments) else {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_start_agent requires a known agent kind in agent (or agent_kind/kind).".to_string(),
+                ));
+            };
+            let mut agent = json!({ "kind": kind.wire_kind() });
+            if let Some(label) = arguments
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|label| !label.is_empty())
+            {
+                agent["name"] = json!(label);
+            }
+            // Starts the agent in the existing workspace: the tab-create
+            // route, not workspace-create (there is no such MCP tool).
+            let (status, body) = post(
+                "/api/tab/create",
+                &json!({ "workspace_id": workspace_id, "agent": agent }),
+            );
+            Ok(mcp_tool_result(body, status != 200))
+        }
+        "orion_stop_agent" => {
+            if let Some(refusal) = mcp_write_refusal(caller_role) {
+                return Ok(refusal);
+            }
+            let Some(pane_id) = mcp_pane_id(arguments) else {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_stop_agent requires pane_id (or agent_id/session_id)."
+                        .to_string(),
+                ));
+            };
+            // The destructive confirmation is an MCP-layer rule: without
+            // confirm:true (-32602, like every other invalid-params refusal
+            // here) the engine is never called.
+            if arguments.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_stop_agent requires \"confirm\": true; the agent was not stopped.".to_string(),
+                ));
+            };
+            // There is no interrupt-only engine route; pane/close is the
+            // existing kill route (dropping the pane ends its process tree).
+            let (status, body) = post("/api/pane/close", &json!({ "pane_id": pane_id }));
+            if status != 200 {
+                return Ok(mcp_tool_result(body, true));
+            }
+            Ok(mcp_tool_result(
+                json!({ "ok": true, "pane_id": pane_id, "stopped": true }),
+                false,
+            ))
         }
         // Unknown tool: a JSON-RPC -32602 (invalid params), not a tool result.
         other => Err((-32602, format!("Invalid Params: unknown tool '{other}'."))),
@@ -1225,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tools_list_is_all_read_only() {
+    fn mcp_tools_list_marks_reads_readonly_and_writes_explicitly() {
         let engine = Engine::with_store(scratch_store("mcp-tools"));
         let request = json!({ "jsonrpc": "2.0", "id": "list-1", "method": "tools/list" });
         let answer = mcp_dispatch_one(&engine, "drive", "owner", &request).expect("answers");
@@ -1243,16 +1466,127 @@ mod tests {
                 "orion_list_agents",
                 "orion_get_transcript",
                 "orion_list_devices",
-                "orion_get_pane_usage"
+                "orion_get_pane_usage",
+                "orion_send_prompt",
+                "orion_start_agent",
+                "orion_stop_agent"
             ]
         );
+        // No create-workspace/close-pane tool rides along with the writes.
+        assert!(!names.contains(&"orion_create_workspace"), "{names:?}");
+        assert!(!names.contains(&"orion_close_pane"), "{names:?}");
         for tool in tools {
             let annotations = &tool["annotations"];
-            assert_eq!(annotations["readOnlyHint"], true, "{tool}");
-            assert_eq!(annotations["destructiveHint"], false, "{tool}");
-            assert_eq!(annotations["idempotentHint"], true, "{tool}");
+            let name = tool["name"].as_str().expect("tool name");
+            if matches!(name, "orion_send_prompt" | "orion_start_agent") {
+                assert_eq!(annotations["readOnlyHint"], false, "{tool}");
+                assert_eq!(annotations["destructiveHint"], false, "{tool}");
+                assert_eq!(annotations["idempotentHint"], false, "{tool}");
+            } else if name == "orion_stop_agent" {
+                assert_eq!(annotations["readOnlyHint"], false, "{tool}");
+                assert_eq!(annotations["destructiveHint"], true, "{tool}");
+                assert_eq!(annotations["idempotentHint"], false, "{tool}");
+                // The confirmation rule is visible in the schema a client reads.
+                let required = tool["inputSchema"]["required"]
+                    .as_array()
+                    .expect("required fields");
+                assert!(
+                    required.iter().any(|field| field == "confirm"),
+                    "stop requires confirm: {tool}"
+                );
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["confirm"]["type"],
+                    "boolean"
+                );
+            } else {
+                assert_eq!(annotations["readOnlyHint"], true, "{tool}");
+                assert_eq!(annotations["destructiveHint"], false, "{tool}");
+                assert_eq!(annotations["idempotentHint"], true, "{tool}");
+            }
             assert!(tool["inputSchema"].is_object(), "{tool}");
         }
+    }
+
+    #[test]
+    fn mcp_write_tools_refuse_watch_callers_before_engine() {
+        let engine = Engine::with_store(scratch_store("mcp-write-watch"));
+        for (name, arguments) in [
+            (
+                "orion_send_prompt",
+                json!({ "pane_id": "missing", "text": "hi" }),
+            ),
+            (
+                "orion_start_agent",
+                json!({ "workspace_id": "missing", "agent": "claude" }),
+            ),
+            (
+                "orion_stop_agent",
+                json!({ "pane_id": "missing", "confirm": true }),
+            ),
+        ] {
+            let answer = mcp_call(&engine, "watch", "device", name, arguments);
+            assert_eq!(answer["result"]["isError"], true, "{name}: {answer}");
+            let payload = mcp_call_text(&answer);
+            assert_eq!(payload["error"]["code"], "forbidden", "{name}: {payload}");
+            assert!(
+                payload["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("watch")),
+                "{name}: {payload}"
+            );
+            assert!(answer.get("error").is_none(), "{name}: {answer}");
+        }
+    }
+
+    #[test]
+    fn mcp_write_tools_validate_arguments_before_engine() {
+        let engine = Engine::with_store(scratch_store("mcp-write-params"));
+        // Unknown and shell agent kinds are -32602 before any engine call
+        // (an engine call would answer a 404 workspace tool error instead).
+        for arguments in [
+            json!({ "workspace_id": "missing", "agent": "bogus-kind" }),
+            json!({ "workspace_id": "missing", "agent": "pwsh" }),
+            json!({ "agent": "claude" }),
+        ] {
+            let answer = mcp_call(&engine, "drive", "owner", "orion_start_agent", arguments);
+            assert_eq!(answer["error"]["code"], -32602, "{answer}");
+        }
+        // Empty/missing prompt text and a missing pane are -32602 too.
+        for arguments in [
+            json!({ "pane_id": "missing", "text": "   " }),
+            json!({ "pane_id": "missing" }),
+            json!({ "text": "hi" }),
+        ] {
+            let answer = mcp_call(&engine, "drive", "owner", "orion_send_prompt", arguments);
+            assert_eq!(answer["error"]["code"], -32602, "{answer}");
+        }
+    }
+
+    #[test]
+    fn mcp_stop_agent_requires_confirm_true_before_engine() {
+        let engine = Engine::with_store(scratch_store("mcp-stop-confirm"));
+        // Missing/false confirm is a JSON-RPC -32602 (the documented choice);
+        // had the engine run, an unknown pane would be a tool-error 404.
+        for arguments in [
+            json!({ "pane_id": "missing" }),
+            json!({ "pane_id": "missing", "confirm": false }),
+        ] {
+            let answer = mcp_call(&engine, "drive", "owner", "orion_stop_agent", arguments);
+            assert_eq!(answer["error"]["code"], -32602, "{answer}");
+        }
+        // With confirm:true the stop reaches the engine, which answers its
+        // own 404 pane-not-found as a tool-result error for this fake pane.
+        let answer = mcp_call(
+            &engine,
+            "drive",
+            "owner",
+            "orion_stop_agent",
+            json!({ "pane_id": "missing", "confirm": true }),
+        );
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert!(answer.get("error").is_none(), "{answer}");
+        let payload = mcp_call_text(&answer);
+        assert_eq!(payload["error"]["code"], "pane_not_found", "{payload}");
     }
 
     #[test]

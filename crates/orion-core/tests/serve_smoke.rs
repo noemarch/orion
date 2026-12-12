@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use orion_core::agents::find_in_path;
 use serde_json::Value;
 
 struct Server {
@@ -366,7 +367,8 @@ fn serve_mcp_readonly_tools_behind_the_device_token_gate() {
         "a notification answers no body: {response}"
     );
 
-    // tools/list offers only read-only tools, even to a watch device.
+    // tools/list: the six read-only tools, plus the Item 10c write tools
+    // (drive-only; the write-tool behaviour is proven by the next test).
     let list = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
     let response = rpc(watch, &list);
     assert_eq!(status_line(&response), 200, "tools/list: {response}");
@@ -384,13 +386,27 @@ fn serve_mcp_readonly_tools_behind_the_device_token_gate() {
             "orion_list_agents",
             "orion_get_transcript",
             "orion_list_devices",
-            "orion_get_pane_usage"
+            "orion_get_pane_usage",
+            "orion_send_prompt",
+            "orion_start_agent",
+            "orion_stop_agent"
         ]
     );
     for tool in tools {
-        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
-        assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
-        assert_eq!(tool["annotations"]["idempotentHint"], true, "{tool}");
+        let name = tool["name"].as_str().expect("tool name");
+        if name == "orion_stop_agent" {
+            assert_eq!(tool["annotations"]["readOnlyHint"], false, "{tool}");
+            assert_eq!(tool["annotations"]["destructiveHint"], true, "{tool}");
+            assert_eq!(tool["annotations"]["idempotentHint"], false, "{tool}");
+        } else if matches!(name, "orion_send_prompt" | "orion_start_agent") {
+            assert_eq!(tool["annotations"]["readOnlyHint"], false, "{tool}");
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+            assert_eq!(tool["annotations"]["idempotentHint"], false, "{tool}");
+        } else {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+            assert_eq!(tool["annotations"]["idempotentHint"], true, "{tool}");
+        }
     }
 
     // orion_health reports the resolved caller: watch via device.
@@ -457,4 +473,196 @@ fn serve_mcp_readonly_tools_behind_the_device_token_gate() {
         401,
         "bad credential on /mcp: {response}"
     );
+}
+
+#[test]
+fn serve_mcp_write_tools_behind_the_device_token_gate() {
+    let server = start_server_with_env(&[("ORION_TOKEN", "owner-secret")]);
+    let owner = Some("owner-secret");
+
+    // Pair one watch and one drive device, exactly like the real flow.
+    let pair = |role: &str| -> String {
+        let response = request_with_token(
+            "POST",
+            "/api/devices/pair/start",
+            server.port,
+            owner,
+            "null",
+        );
+        assert_eq!(status_line(&response), 200, "pair/start: {response}");
+        let code = json_body(&response)["code"]
+            .as_str()
+            .expect("pairing code")
+            .to_string();
+        let exchange =
+            serde_json::json!({ "code": code, "label": "Phone", "role": role }).to_string();
+        let response =
+            request_with_token("POST", "/api/devices/pair", server.port, None, &exchange);
+        assert_eq!(status_line(&response), 200, "pair exchange: {response}");
+        json_body(&response)["token"]
+            .as_str()
+            .expect("device token")
+            .to_string()
+    };
+    let watch_token = pair("watch");
+    let drive_token = pair("drive");
+    let watch = Some(watch_token.as_str());
+    let drive = Some(drive_token.as_str());
+
+    let mut next_id = 100;
+    let mut call = |token: Option<&str>, name: &str, arguments: Value| -> (u16, Value) {
+        next_id += 1;
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": next_id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        let response = request_with_token("POST", "/mcp", server.port, token, &request.to_string());
+        (status_line(&response), json_body(&response))
+    };
+    let tool_payload = |answer: &Value| -> Value {
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text content");
+        serde_json::from_str(text).expect("tool payload is JSON text")
+    };
+
+    // A watch token is refused for every write tool (403-derived tool
+    // error), while its reads still work.
+    for (name, arguments) in [
+        (
+            "orion_send_prompt",
+            serde_json::json!({ "pane_id": "missing", "text": "hi" }),
+        ),
+        (
+            "orion_start_agent",
+            serde_json::json!({ "workspace_id": "missing", "agent": "claude" }),
+        ),
+        (
+            "orion_stop_agent",
+            serde_json::json!({ "pane_id": "missing", "confirm": true }),
+        ),
+    ] {
+        let (status, answer) = call(watch, name, arguments);
+        assert_eq!(status, 200, "{name}: {answer}");
+        assert_eq!(answer["result"]["isError"], true, "{name}: {answer}");
+        let payload = tool_payload(&answer);
+        assert_eq!(payload["error"]["code"], "forbidden", "{name}: {payload}");
+    }
+    let (status, answer) = call(watch, "orion_health", serde_json::json!({}));
+    assert_eq!(status, 200, "watch read still works: {answer}");
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(tool_payload(&answer)["auth"]["role"], "watch");
+
+    // No credential on a write call is 401 with the gate on, like /api.
+    let (status, _) = call(
+        None,
+        "orion_send_prompt",
+        serde_json::json!({ "pane_id": "missing", "text": "hi" }),
+    );
+    assert_eq!(status, 401, "no credential on a write tools/call");
+
+    // The agent-flow half needs a real agent CLI on PATH, like the other
+    // agent smoke tests; without one it skips rather than fails.
+    let kind = ["opencode", "claude"]
+        .into_iter()
+        .find(|command| find_in_path(command).is_some());
+    let Some(kind) = kind else {
+        eprintln!("skipped: no supported agent CLI on PATH for the MCP write flow");
+        return;
+    };
+
+    // Fixture: the owner opens a workspace (this starts its own agent pane,
+    // cleaned up at the end); MCP start_agent adds a pane inside it.
+    let dir = std::env::temp_dir().join(format!("orion-mcp-writes-{}", uuid::Uuid::new_v4()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).expect("project directory");
+    let body = serde_json::json!({
+        "cwd": project.to_string_lossy(),
+        "label": "mcp-writes",
+        "agent": { "kind": kind },
+    })
+    .to_string();
+    let response = request_with_token("POST", "/api/workspace/create", server.port, owner, &body);
+    assert_eq!(status_line(&response), 200, "fixture workspace: {response}");
+    let fixture = json_body(&response);
+    let workspace_id = fixture["workspace_id"]
+        .as_str()
+        .expect("workspace id")
+        .to_string();
+    let fixture_pane_id = fixture["pane_id"]
+        .as_str()
+        .expect("fixture pane id")
+        .to_string();
+
+    // Drive device: start an agent in the existing workspace over MCP.
+    let (status, answer) = call(
+        drive,
+        "orion_start_agent",
+        serde_json::json!({ "workspace_id": workspace_id, "agent": kind }),
+    );
+    assert_eq!(status, 200, "start_agent: {answer}");
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    let started = tool_payload(&answer);
+    assert_eq!(started["agent_started"], true, "{started}");
+    let pane_id = started["pane_id"]
+        .as_str()
+        .expect("started pane id")
+        .to_string();
+
+    // Drive device: send a prompt to the new pane.
+    let (status, answer) = call(
+        drive,
+        "orion_send_prompt",
+        serde_json::json!({ "pane_id": pane_id, "text": "hello from the MCP write test" }),
+    );
+    assert_eq!(status, 200, "send_prompt: {answer}");
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+
+    // Stop without confirm is refused before the engine: the pane survives.
+    let (status, answer) = call(
+        drive,
+        "orion_stop_agent",
+        serde_json::json!({ "pane_id": pane_id }),
+    );
+    assert_eq!(status, 200, "stop without confirm: {answer}");
+    assert_eq!(answer["error"]["code"], -32602, "{answer}");
+    let response = request_with_token("GET", "/api/session", server.port, owner, "");
+    assert_eq!(
+        status_line(&response),
+        200,
+        "session after refused stop: {response}"
+    );
+    let panes = json_body(&response)["snapshot"]["panes"]
+        .as_array()
+        .expect("panes")
+        .clone();
+    assert!(
+        panes.iter().any(|pane| pane["pane_id"] == pane_id),
+        "the unconfirmed stop must not reach the engine: {panes:?}"
+    );
+
+    // Stop with confirm:true succeeds and the pane is gone.
+    let (status, answer) = call(
+        drive,
+        "orion_stop_agent",
+        serde_json::json!({ "pane_id": pane_id, "confirm": true }),
+    );
+    assert_eq!(status, 200, "stop with confirm: {answer}");
+    assert_eq!(answer["result"]["isError"], false, "{answer}");
+    assert_eq!(tool_payload(&answer)["stopped"], true, "{answer}");
+    let response = request_with_token("GET", "/api/session", server.port, owner, "");
+    let panes = json_body(&response)["snapshot"]["panes"]
+        .as_array()
+        .expect("panes")
+        .clone();
+    assert!(
+        !panes.iter().any(|pane| pane["pane_id"] == pane_id),
+        "the confirmed stop ends the pane: {panes:?}"
+    );
+
+    // Clean up the fixture agent this test started via REST.
+    let body = serde_json::json!({ "pane_id": fixture_pane_id }).to_string();
+    let response = request_with_token("POST", "/api/pane/close", server.port, owner, &body);
+    assert_eq!(status_line(&response), 200, "fixture cleanup: {response}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
