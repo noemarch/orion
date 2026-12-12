@@ -62,8 +62,14 @@ and updates) is merged into `main` at `d88a8f7`: `orion service install|status|u
 the runtime daemon as a hidden per-user logon scheduled task, `orion daemon --session` selects the
 runtime session, and the Settings About page gains a manual opt-in Check for updates (one GitHub
 release request per click, GET cache-only, no auto-download or replacement by ADR). Its gate is
-recorded in `docs/visual/2026-12-09-background-service-evidence.md`. All milestones 1-9 are done;
-item 10 (remote access, devices, guest links, MCP, voice, snapshots, browser import) stays deferred.
+recorded in `docs/visual/2026-12-09-background-service-evidence.md`. All milestones 1-9 are done.
+Item 10a (remote-access foundation hardening) is done on branch
+`item-10a-device-foundation` (backend enforcement at `f4f134a`, the Settings Devices page at
+`5eace82`): `watch` device tokens are enforced read-only at the gateway/engine (403 on
+mutations, Observe-locked WebSocket), `drive` and the owner token keep full access, health reports
+the caller's role, and `last_seen_at` advances on device auth; its gate is recorded in
+`docs/visual/2026-12-12-item10a-devices-evidence.md`. The rest of item 10 (guest links, MCP, voice,
+snapshots, browser import) stays deferred.
 
 ## Map
 
@@ -114,7 +120,9 @@ Item 10 is explicitly deferred pending a decision: remote access, devices, guest
 outside agents, voice input, SnapShots, visual replies, and browser import. Much of this already
 exists in Orion — `orion serve`, the Axum gateway, `engine/devices.rs`, `engine/tailscale.rs`,
 `engine/push.rs`, and pairing — so it must not be ripped out while the nine targets above are
-built. It is out of scope for this plan, not a gap to fill.
+built. It is out of scope for this plan, not a gap to fill. Exception: item 10a (above) landed the
+device-foundation hardening — enforced watch/drive roles, health role reporting, `last_seen_at`,
+and a Settings → Devices page — without touching that deferred scope.
 
 ## Excluded: telemetry
 

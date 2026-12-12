@@ -6,9 +6,12 @@ flow; no account or cloud service is involved.
 ## Desktop
 
 1. Open Orion → Settings → Devices → "Pair new device".
-2. A 6-digit code is shown, valid for a few minutes.
+2. A 6-digit code is shown, valid for ten minutes.
 3. On the phone, open `https://<host>.ts.net/` (or the LAN URL) and enter the
-   code. The device token is stored on both sides.
+   code, choosing `watch` (read-only) or `drive` (full access) for the
+   exchange. The device token is stored on both sides; only its hash is
+   stored on this PC. Revoke a device any time from the same Devices page
+   (the revoke asks for a confirming click).
 
 ## Headless (`orion serve`)
 
