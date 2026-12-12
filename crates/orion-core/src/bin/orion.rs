@@ -230,6 +230,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut app = Router::new()
         .route("/ws", get(ws_handler))
+        .route("/mcp", get(mcp_get_handler).post(mcp_post_handler))
         .route("/api/machines/events", get(events_handler))
         .route("/api/auth", any(auth_handler))
         .route("/api/{*path}", any(api_handler))
@@ -528,6 +529,478 @@ fn unauthorized(state: &AppState, headers: &axum::http::HeaderMap, path: &str) -
     }
 }
 
+/// MCP protocol versions this MVP answers, newest first. Negotiation echoes
+/// the client's version when it is in this list, otherwise the newest entry.
+const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_LATEST_PROTOCOL_VERSION: &str = "2025-06-18";
+/// Transcript tool: default and maximum turns kept from the tail.
+const MCP_DEFAULT_TAIL: u64 = 20;
+const MCP_MAX_TAIL: u64 = 100;
+/// Transcript tool: serialized payload cap; oldest turns drop until it fits.
+const MCP_MAX_TRANSCRIPT_BYTES: usize = 64 * 1024;
+
+fn mcp_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn mcp_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message },
+    })
+}
+
+fn mcp_readonly_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+    })
+}
+
+/// The read-only tool list for `tools/list`. Every tool in this slice is a
+/// GET over an existing engine route (Item 10c write operations are later);
+/// even a drive/owner caller gets only these reads here.
+fn mcp_tools_list() -> Vec<Value> {
+    let pane_id_schema = json!({
+        "type": "string",
+        "description": "Id of an open Orion pane (from orion_list_agents). agent_id/session_id are accepted as aliases.",
+    });
+    vec![
+        json!({
+            "name": "orion_health",
+            "description": "Orion health and the caller's resolved auth role/via (owner, device, or local).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": mcp_readonly_annotations(),
+        }),
+        json!({
+            "name": "orion_list_workspaces",
+            "description": "Open workspaces (id, label, focused, pane/tab counts, aggregate agent status).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": mcp_readonly_annotations(),
+        }),
+        json!({
+            "name": "orion_list_agents",
+            "description": "Running agent panes (pane id, workspace, agent kind, status, focused). No prompts or secrets.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": mcp_readonly_annotations(),
+        }),
+        json!({
+            "name": "orion_get_transcript",
+            "description": "The tail of a pane's transcript (structured turns, capped).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": pane_id_schema.clone(),
+                    "agent_id": { "type": "string", "description": "Alias for pane_id." },
+                    "session_id": { "type": "string", "description": "Alias for pane_id." },
+                    "tail": { "type": "integer", "minimum": 1, "maximum": MCP_MAX_TAIL, "default": MCP_DEFAULT_TAIL, "description": "How many of the newest turns to return." },
+                },
+                "required": ["pane_id"],
+                "additionalProperties": false,
+            },
+            "annotations": mcp_readonly_annotations(),
+        }),
+        json!({
+            "name": "orion_list_devices",
+            "description": "Paired devices (label, role, paired and last-seen times only; never token hashes).",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": mcp_readonly_annotations(),
+        }),
+        json!({
+            "name": "orion_get_pane_usage",
+            "description": "Local provider usage for one pane, from GET /api/pane/usage.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pane_id": pane_id_schema },
+                "required": ["pane_id"],
+                "additionalProperties": false,
+            },
+            "annotations": mcp_readonly_annotations(),
+        }),
+    ]
+}
+
+fn mcp_initialize_result(params: &Value) -> Value {
+    let requested = params.get("protocolVersion").and_then(Value::as_str);
+    let version = requested
+        .filter(|version| MCP_PROTOCOL_VERSIONS.contains(version))
+        .unwrap_or(MCP_LATEST_PROTOCOL_VERSION);
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": { "listChanged": false } },
+        "serverInfo": { "name": "orion", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": "Read-only Orion tools. No write operations are available in this slice.",
+    })
+}
+
+fn mcp_tool_result(payload: Value, is_error: bool) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": payload.to_string() }],
+        "isError": is_error,
+    })
+}
+
+fn mcp_pick_fields(value: &Value, fields: &[&str]) -> Value {
+    let mut picked = serde_json::Map::new();
+    for field in fields {
+        if let Some(entry) = value.get(*field) {
+            picked.insert((*field).to_string(), entry.clone());
+        }
+    }
+    Value::Object(picked)
+}
+
+fn mcp_url_component(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn mcp_pane_id(arguments: &Value) -> Option<String> {
+    ["pane_id", "agent_id", "session_id"]
+        .iter()
+        .filter_map(|key| arguments.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// Runs one tool over an existing engine GET route as the resolved caller, so
+/// Item 10a watch enforcement applies unchanged. `Err` is a JSON-RPC error
+/// (code, message); `Ok` is the tool result (engine failures ride `isError`).
+fn mcp_call_tool(
+    engine: &Engine,
+    caller_role: &str,
+    via: &str,
+    name: &str,
+    arguments: &Value,
+) -> Result<Value, (i64, String)> {
+    let get = |path: &str| engine.http_as("GET", path, &Value::Null, caller_role, via);
+    match name {
+        "orion_health" => {
+            let (status, body) = get("/api/health");
+            Ok(mcp_tool_result(body, status != 200))
+        }
+        "orion_list_workspaces" => {
+            let (status, body) = get("/api/session");
+            if status != 200 {
+                return Ok(mcp_tool_result(body, true));
+            }
+            let workspaces = body
+                .get("snapshot")
+                .and_then(|snapshot| snapshot.get("workspaces"))
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            Ok(mcp_tool_result(json!({ "workspaces": workspaces }), false))
+        }
+        "orion_list_agents" => {
+            let (status, body) = get("/api/session");
+            if status != 200 {
+                return Ok(mcp_tool_result(body, true));
+            }
+            let agents = body
+                .get("snapshot")
+                .and_then(|snapshot| snapshot.get("agents"))
+                .and_then(Value::as_array)
+                .map(|agents| {
+                    agents
+                        .iter()
+                        .map(|agent| {
+                            mcp_pick_fields(
+                                agent,
+                                &[
+                                    "pane_id",
+                                    "workspace_id",
+                                    "tab_id",
+                                    "agent",
+                                    "agent_kind",
+                                    "agent_status",
+                                    "focused",
+                                    "model",
+                                ],
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok(mcp_tool_result(json!({ "agents": agents }), false))
+        }
+        "orion_get_transcript" => {
+            let Some(pane_id) = mcp_pane_id(arguments) else {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_get_transcript requires pane_id (or agent_id/session_id).".to_string(),
+                ));
+            };
+            let tail = arguments
+                .get("tail")
+                .or_else(|| arguments.get("tail_limit"))
+                .or_else(|| arguments.get("limit"))
+                .and_then(Value::as_u64)
+                .unwrap_or(MCP_DEFAULT_TAIL)
+                .clamp(1, MCP_MAX_TAIL) as usize;
+            let path = format!(
+                "/api/pane/conversation?pane_id={}",
+                mcp_url_component(&pane_id)
+            );
+            let (status, body) = get(&path);
+            if status != 200 {
+                return Ok(mcp_tool_result(body, true));
+            }
+            let mut payload = if body.is_object() { body } else { json!({}) };
+            let turns = payload
+                .get("turns")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let total = turns.len();
+            let kept: Vec<Value> = if total > tail {
+                turns[total - tail..].to_vec()
+            } else {
+                turns
+            };
+            payload["turns"] = json!(kept);
+            payload["pane_id"] = json!(pane_id);
+            payload["tail_limit"] = json!(tail);
+            payload["total_turns"] = json!(total);
+            payload["truncated"] = json!(total > tail);
+            // Cap the serialized payload: oldest turns (then the sent ledger)
+            // drop first, and the answer says it was truncated.
+            while serde_json::to_string(&payload)
+                .map(|text| text.len())
+                .unwrap_or(0)
+                > MCP_MAX_TRANSCRIPT_BYTES
+            {
+                let dropped_turn = payload
+                    .get_mut("turns")
+                    .and_then(Value::as_array_mut)
+                    .is_some_and(|turns| {
+                        if turns.is_empty() {
+                            false
+                        } else {
+                            turns.remove(0);
+                            true
+                        }
+                    });
+                if dropped_turn {
+                    payload["truncated"] = json!(true);
+                    continue;
+                }
+                if let Some(sent) = payload.get_mut("sent").and_then(Value::as_array_mut) {
+                    if !sent.is_empty() {
+                        sent.clear();
+                        payload["truncated"] = json!(true);
+                        continue;
+                    }
+                }
+                break;
+            }
+            Ok(mcp_tool_result(payload, false))
+        }
+        "orion_list_devices" => {
+            let (status, body) = get("/api/devices");
+            if status != 200 {
+                return Ok(mcp_tool_result(body, true));
+            }
+            // Defensive projection: label/role/paired/last-seen only, so no
+            // token/hash material can ride along even if the route changes.
+            let devices = body
+                .get("devices")
+                .and_then(Value::as_array)
+                .map(|devices| {
+                    devices
+                        .iter()
+                        .map(|device| {
+                            let mut projected =
+                                mcp_pick_fields(device, &["id", "label", "role", "last_seen_at"]);
+                            if let Some(paired) = device.get("created_at") {
+                                projected["paired_at"] = paired.clone();
+                            } else if let Some(paired) = device.get("paired_at") {
+                                projected["paired_at"] = paired.clone();
+                            }
+                            projected
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Ok(mcp_tool_result(json!({ "devices": devices }), false))
+        }
+        "orion_get_pane_usage" => {
+            let Some(pane_id) = mcp_pane_id(arguments) else {
+                return Err((
+                    -32602,
+                    "Invalid Params: orion_get_pane_usage requires pane_id (or agent_id/session_id).".to_string(),
+                ));
+            };
+            let path = format!("/api/pane/usage?pane_id={}", mcp_url_component(&pane_id));
+            let (status, body) = get(&path);
+            Ok(mcp_tool_result(body, status != 200))
+        }
+        // Unknown tool: a JSON-RPC -32602 (invalid params), not a tool result.
+        other => Err((-32602, format!("Invalid Params: unknown tool '{other}'."))),
+    }
+}
+
+/// Dispatches one JSON-RPC object. A request without `id` is a notification
+/// (for example `notifications/initialized`) and answers `None`.
+fn mcp_dispatch_one(
+    engine: &Engine,
+    caller_role: &str,
+    via: &str,
+    request: &Value,
+) -> Option<Value> {
+    let Some(object) = request.as_object() else {
+        return Some(mcp_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected a JSON-RPC object.",
+        ));
+    };
+    let id = object.get("id")?.clone();
+    let method = match object.get("method").and_then(Value::as_str) {
+        Some(method) => method.to_string(),
+        None => {
+            return Some(mcp_error(
+                id,
+                -32600,
+                "Invalid Request: method is required.",
+            ))
+        }
+    };
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    match method.as_str() {
+        "initialize" => Some(mcp_result(id, mcp_initialize_result(&params))),
+        "ping" => Some(mcp_result(id, json!({}))),
+        "tools/list" => Some(mcp_result(id, json!({ "tools": mcp_tools_list() }))),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(mcp_error(
+                    id,
+                    -32602,
+                    "Invalid Params: tools/call requires a tool name.",
+                ));
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if arguments != Value::Null && !arguments.is_object() {
+                return Some(mcp_error(
+                    id,
+                    -32602,
+                    "Invalid Params: tools/call arguments must be an object.",
+                ));
+            }
+            let arguments = if arguments.is_null() {
+                json!({})
+            } else {
+                arguments
+            };
+            match mcp_call_tool(engine, caller_role, via, name, &arguments) {
+                Ok(result) => Some(mcp_result(id, result)),
+                Err((code, message)) => Some(mcp_error(id, code, &message)),
+            }
+        }
+        other => Some(mcp_error(
+            id,
+            -32601,
+            &format!("Method not found: {other}."),
+        )),
+    }
+}
+
+/// Dispatches a single request or a JSON-RPC batch. The caller passes role/via
+/// resolved once per HTTP request, so a batch never re-touches a device.
+fn mcp_dispatch(engine: &Engine, caller_role: &str, via: &str, request: &Value) -> Option<Value> {
+    if let Some(items) = request.as_array() {
+        if items.is_empty() {
+            return Some(mcp_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: empty batch.",
+            ));
+        }
+        let responses: Vec<Value> = items
+            .iter()
+            .filter_map(|item| mcp_dispatch_one(engine, caller_role, via, item))
+            .collect();
+        if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        }
+    } else {
+        mcp_dispatch_one(engine, caller_role, via, request)
+    }
+}
+
+async fn mcp_get_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    if unauthorized(&state, &headers, "/mcp") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": { "code": "unauthorized", "message": "token required" } })),
+        )
+            .into_response();
+    }
+    // MVP limitation: Streamable HTTP GET (server-initiated streams) is not
+    // served; notifications ride POST responses and this endpoint is stateless.
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(mcp_error(
+            Value::Null,
+            -32601,
+            "Method Not Allowed: GET /mcp is not supported in this POST-only MVP; send JSON-RPC requests with POST.",
+        )),
+    )
+        .into_response()
+}
+
+async fn mcp_post_handler(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if unauthorized(&state, &headers, "/mcp") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": { "code": "unauthorized", "message": "token required" } })),
+        )
+            .into_response();
+    }
+    // Resolve the caller (and its device touch) once per HTTP request, never
+    // per JSON-RPC message in a batch.
+    let (role, via) = resolve_caller(&state, &headers);
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(mcp_error(Value::Null, -32700, "Parse error.")),
+            )
+                .into_response()
+        }
+    };
+    match mcp_dispatch(&state.engine, &role, &via, &request) {
+        // Single (or all-notification) request: 202 with no body, as for
+        // `notifications/initialized`.
+        None => StatusCode::ACCEPTED.into_response(),
+        Some(answer) => (StatusCode::OK, Json(answer)).into_response(),
+    }
+}
+
 async fn events_handler(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -696,6 +1169,207 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         Store::at(dir)
+    }
+
+    fn pair_device(engine: &Engine, role: &str) -> String {
+        let (_, issued) = engine.http("POST", "/api/devices/pair/start", &Value::Null);
+        let code = issued["code"].as_str().expect("code");
+        let (_, paired) = engine.http(
+            "POST",
+            "/api/devices/pair",
+            &json!({ "code": code, "label": "Phone", "role": role }),
+        );
+        paired["token"].as_str().expect("token").to_string()
+    }
+
+    fn mcp_call(engine: &Engine, role: &str, via: &str, name: &str, arguments: Value) -> Value {
+        let request = json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        mcp_dispatch_one(engine, role, via, &request).expect("a tools/call answers")
+    }
+
+    fn mcp_call_text(answer: &Value) -> Value {
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        serde_json::from_str(text).expect("tool payload is JSON text")
+    }
+
+    #[test]
+    fn mcp_initialize_negotiates_and_names_the_server() {
+        let engine = Engine::with_store(scratch_store("mcp-init"));
+        let mut request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } },
+        });
+        let answer = mcp_dispatch_one(&engine, "watch", "device", &request).expect("answers");
+        assert_eq!(answer["id"], 1);
+        assert_eq!(
+            answer["result"]["protocolVersion"], "2025-03-26",
+            "supported version echoes"
+        );
+        assert_eq!(answer["result"]["serverInfo"]["name"], "orion");
+        assert!(answer["result"]["serverInfo"]["version"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()));
+        assert!(answer["result"]["capabilities"]["tools"].is_object());
+
+        request["params"]["protocolVersion"] = json!("1999-01-01");
+        let answer = mcp_dispatch_one(&engine, "watch", "device", &request).expect("answers");
+        assert_eq!(
+            answer["result"]["protocolVersion"], MCP_LATEST_PROTOCOL_VERSION,
+            "an unsupported version gets the newest supported one"
+        );
+    }
+
+    #[test]
+    fn mcp_tools_list_is_all_read_only() {
+        let engine = Engine::with_store(scratch_store("mcp-tools"));
+        let request = json!({ "jsonrpc": "2.0", "id": "list-1", "method": "tools/list" });
+        let answer = mcp_dispatch_one(&engine, "drive", "owner", &request).expect("answers");
+        assert_eq!(answer["id"], "list-1");
+        let tools = answer["result"]["tools"].as_array().expect("tools");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "orion_health",
+                "orion_list_workspaces",
+                "orion_list_agents",
+                "orion_get_transcript",
+                "orion_list_devices",
+                "orion_get_pane_usage"
+            ]
+        );
+        for tool in tools {
+            let annotations = &tool["annotations"];
+            assert_eq!(annotations["readOnlyHint"], true, "{tool}");
+            assert_eq!(annotations["destructiveHint"], false, "{tool}");
+            assert_eq!(annotations["idempotentHint"], true, "{tool}");
+            assert!(tool["inputSchema"].is_object(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn mcp_unknown_tool_and_method_are_json_rpc_errors() {
+        let engine = Engine::with_store(scratch_store("mcp-unknown"));
+        // Unknown tool: JSON-RPC -32602 (documented choice, not a tool result).
+        let answer = mcp_call(
+            &engine,
+            "watch",
+            "device",
+            "orion_kill_everything",
+            json!({}),
+        );
+        assert_eq!(answer["error"]["code"], -32602, "{answer}");
+        // Missing required tool argument is also -32602.
+        let answer = mcp_call(
+            &engine,
+            "watch",
+            "device",
+            "orion_get_transcript",
+            json!({}),
+        );
+        assert_eq!(answer["error"]["code"], -32602, "{answer}");
+        // Unknown method: -32601.
+        let request = json!({ "jsonrpc": "2.0", "id": 9, "method": "resources/list" });
+        let answer = mcp_dispatch_one(&engine, "watch", "device", &request).expect("answers");
+        assert_eq!(answer["error"]["code"], -32601, "{answer}");
+        // Ping answers an empty result.
+        let request = json!({ "jsonrpc": "2.0", "id": 10, "method": "ping" });
+        let answer = mcp_dispatch_one(&engine, "watch", "device", &request).expect("answers");
+        assert_eq!(answer["result"], json!({}));
+    }
+
+    #[test]
+    fn mcp_notifications_answer_nothing_and_batches_skip_them() {
+        let engine = Engine::with_store(scratch_store("mcp-notify"));
+        let notification = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        assert!(
+            mcp_dispatch_one(&engine, "watch", "device", &notification).is_none(),
+            "a notification has no response (the HTTP layer answers 202)"
+        );
+        let batch = json!([
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": 3, "method": "ping" },
+        ]);
+        let answer = mcp_dispatch(&engine, "watch", "device", &batch).expect("batch answers");
+        let items = answer.as_array().expect("batch array");
+        assert_eq!(items.len(), 1, "the notification rides no response");
+        assert_eq!(items[0]["id"], 3);
+        // An all-notification batch is still just a 202 at the HTTP layer.
+        let batch = json!([{ "jsonrpc": "2.0", "method": "notifications/initialized" }]);
+        assert!(mcp_dispatch(&engine, "watch", "device", &batch).is_none());
+    }
+
+    #[test]
+    fn mcp_tools_report_the_resolved_caller_and_hide_device_secrets() {
+        let engine = Engine::with_store(scratch_store("mcp-caller"));
+        let watch_token = pair_device(&engine, "watch");
+
+        let health = mcp_call_text(&mcp_call(
+            &engine,
+            "watch",
+            "device",
+            "orion_health",
+            json!({}),
+        ));
+        assert_eq!(
+            health["auth"]["role"], "watch",
+            "health names the caller: {health}"
+        );
+        assert_eq!(health["auth"]["via"], "device");
+
+        let owner_health = mcp_call_text(&mcp_call(
+            &engine,
+            "drive",
+            "owner",
+            "orion_health",
+            json!({}),
+        ));
+        assert_eq!(owner_health["auth"]["role"], "drive");
+        assert_eq!(owner_health["auth"]["via"], "owner");
+
+        let devices = mcp_call_text(&mcp_call(
+            &engine,
+            "watch",
+            "device",
+            "orion_list_devices",
+            json!({}),
+        ));
+        let listed = devices["devices"].as_array().expect("devices");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["label"], "Phone");
+        assert_eq!(listed[0]["role"], "watch");
+        assert!(
+            listed[0]["paired_at"].as_str().is_some(),
+            "paired time rides along"
+        );
+        assert!(listed[0]["last_seen_at"].is_string());
+        let rendered = devices.to_string();
+        assert!(!rendered.contains(&watch_token), "no token material leaks");
+        assert!(!rendered.contains("token_hash"), "no hash material leaks");
+
+        // An unknown pane is a tool-result error, not a JSON-RPC failure.
+        let answer = mcp_call(
+            &engine,
+            "watch",
+            "device",
+            "orion_get_transcript",
+            json!({ "pane_id": "missing-pane" }),
+        );
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        assert!(answer.get("error").is_none(), "{answer}");
+
+        for name in ["orion_list_workspaces", "orion_list_agents"] {
+            let answer = mcp_call(&engine, "watch", "device", name, json!({}));
+            assert_eq!(answer["result"]["isError"], false, "{name}: {answer}");
+        }
     }
 
     #[test]

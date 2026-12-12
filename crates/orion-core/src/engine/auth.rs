@@ -69,7 +69,9 @@ fn percent_decode(value: &str) -> String {
 
 /// Whether a request is allowed without credentials (loopback on desktop is always local).
 pub fn requires_auth(path: &str) -> bool {
-    if path == "/ws" {
+    // The MCP endpoint (Item 10b) has no exemptions: the same device-token
+    // gate as `/api/*` applies, so `/mcp` never rides the anonymous routes.
+    if path == "/ws" || path == "/mcp" {
         return true;
     }
     if !path.starts_with("/api/") {
@@ -186,6 +188,7 @@ mod tests {
     fn auth_requires_everything_except_health_auth_and_pairing() {
         assert!(requires_auth("/api/pane/read"));
         assert!(requires_auth("/ws"));
+        assert!(requires_auth("/mcp"), "MCP has no anonymous exemption");
         assert!(!requires_auth("/api/health"));
         assert!(!requires_auth("/api/auth"));
         assert!(!requires_auth("/api/devices/pair"));

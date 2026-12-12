@@ -301,3 +301,160 @@ fn serve_enforces_watch_read_only_and_owner_drive_access() {
         "watch ws subscribes: {response}"
     );
 }
+
+#[test]
+fn serve_mcp_readonly_tools_behind_the_device_token_gate() {
+    let server = start_server_with_env(&[("ORION_TOKEN", "owner-secret")]);
+    let owner = Some("owner-secret");
+
+    // Pair a watch device as the owner, exactly like the real pairing flow.
+    let response = request_with_token(
+        "POST",
+        "/api/devices/pair/start",
+        server.port,
+        owner,
+        "null",
+    );
+    assert_eq!(status_line(&response), 200, "pair/start: {response}");
+    let code = json_body(&response)["code"]
+        .as_str()
+        .expect("pairing code")
+        .to_string();
+    let exchange = format!(r#"{{"code":"{code}","label":"Phone","role":"watch"}}"#);
+    let response = request_with_token("POST", "/api/devices/pair", server.port, None, &exchange);
+    assert_eq!(status_line(&response), 200, "pair exchange: {response}");
+    let watch_token = json_body(&response)["token"]
+        .as_str()
+        .expect("watch token")
+        .to_string();
+    let watch = Some(watch_token.as_str());
+
+    let rpc = |token: Option<&str>, request: &Value| -> String {
+        request_with_token("POST", "/mcp", server.port, token, &request.to_string())
+    };
+
+    // initialize negotiates the protocol version and names the server.
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "serve-smoke", "version": "0" }
+        }
+    });
+    let response = rpc(watch, &initialize);
+    assert_eq!(status_line(&response), 200, "initialize: {response}");
+    let answer = json_body(&response);
+    assert_eq!(
+        answer["result"]["protocolVersion"], "2025-06-18",
+        "{answer}"
+    );
+    assert_eq!(answer["result"]["serverInfo"]["name"], "orion", "{answer}");
+
+    // notifications/initialized is a 202 with no body.
+    let notification =
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    let response = rpc(watch, &notification);
+    assert_eq!(
+        status_line(&response),
+        202,
+        "initialized notification: {response}"
+    );
+    let (_, body) = response.split_once("\r\n\r\n").expect("http split");
+    assert!(
+        body.trim().is_empty(),
+        "a notification answers no body: {response}"
+    );
+
+    // tools/list offers only read-only tools, even to a watch device.
+    let list = serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
+    let response = rpc(watch, &list);
+    assert_eq!(status_line(&response), 200, "tools/list: {response}");
+    let answer = json_body(&response);
+    let tools = answer["result"]["tools"].as_array().expect("tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "orion_health",
+            "orion_list_workspaces",
+            "orion_list_agents",
+            "orion_get_transcript",
+            "orion_list_devices",
+            "orion_get_pane_usage"
+        ]
+    );
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{tool}");
+        assert_eq!(tool["annotations"]["idempotentHint"], true, "{tool}");
+    }
+
+    // orion_health reports the resolved caller: watch via device.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": { "name": "orion_health", "arguments": {} }
+    });
+    let response = rpc(watch, &call);
+    assert_eq!(status_line(&response), 200, "orion_health: {response}");
+    let answer = json_body(&response);
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    let health: Value = serde_json::from_str(text).expect("health payload");
+    assert_eq!(health["auth"]["role"], "watch", "{health}");
+    assert_eq!(health["auth"]["via"], "device", "{health}");
+
+    // orion_list_devices works and carries no token/hash material.
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": { "name": "orion_list_devices", "arguments": {} }
+    });
+    let response = rpc(watch, &call);
+    assert_eq!(
+        status_line(&response),
+        200,
+        "orion_list_devices: {response}"
+    );
+    let answer = json_body(&response);
+    let text = answer["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    let devices: Value = serde_json::from_str(text).expect("devices payload");
+    assert_eq!(devices["devices"][0]["label"], "Phone", "{devices}");
+    assert_eq!(devices["devices"][0]["role"], "watch", "{devices}");
+    assert!(
+        !text.contains(&watch_token),
+        "no token material leaks: {devices}"
+    );
+    assert!(
+        !text.contains("token_hash"),
+        "no hash material leaks: {devices}"
+    );
+
+    // GET /mcp is the documented POST-only MVP limitation: 405 + JSON-RPC error.
+    let response = request_with_token("GET", "/mcp", server.port, watch, "");
+    assert_eq!(status_line(&response), 405, "GET /mcp: {response}");
+    let answer = json_body(&response);
+    assert!(
+        answer["error"]["code"].is_number(),
+        "JSON-RPC error rides the 405: {answer}"
+    );
+
+    // With the gate on, no credential is 401 — exactly like the /api routes.
+    let response = rpc(None, &initialize);
+    assert_eq!(
+        status_line(&response),
+        401,
+        "no credential on /mcp: {response}"
+    );
+    let response = rpc(Some("not-a-real-token"), &initialize);
+    assert_eq!(
+        status_line(&response),
+        401,
+        "bad credential on /mcp: {response}"
+    );
+}
