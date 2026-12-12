@@ -68,8 +68,16 @@ Item 10a (remote-access foundation hardening) is done on branch
 `5eace82`): `watch` device tokens are enforced read-only at the gateway/engine (403 on
 mutations, Observe-locked WebSocket), `drive` and the owner token keep full access, health reports
 the caller's role, and `last_seen_at` advances on device auth; its gate is recorded in
-`docs/visual/2026-12-12-item10a-devices-evidence.md`. The rest of item 10 (guest links, MCP, voice,
-snapshots, browser import) stays deferred.
+`docs/visual/2026-12-12-item10a-devices-evidence.md`. Item 10b (MCP read-only MVP) is done on branch
+`item-10b-mcp-readonly`: a stateless, hand-rolled MCP JSON-RPC 2.0 endpoint at `POST /mcp` on the
+`orion serve` gateway (Streamable-HTTP transport, POST only — `GET /mcp` answers 405, no
+`Mcp-Session-Id` is required), authenticated by the Item 10a device-token bearer gate (owner token =
+drive, device token = its stored role, gate-off/no-token = local drive; BYO credentials on the host,
+no OAuth). Six read-only tools (`readOnlyHint`, no write tools in this slice, even for drive/owner)
+ride the existing engine GET routes via `Engine::http_as` as the resolved caller; its gate is recorded
+in `docs/visual/2026-12-12-item10b-mcp-readonly-evidence.md`. Item 10c (MCP write operations, still
+never for a `watch` token) is next. The rest of item 10 (guest links, voice, snapshots, browser
+import) stays deferred.
 
 ## Map
 
@@ -120,9 +128,11 @@ Item 10 is explicitly deferred pending a decision: remote access, devices, guest
 outside agents, voice input, SnapShots, visual replies, and browser import. Much of this already
 exists in Orion — `orion serve`, the Axum gateway, `engine/devices.rs`, `engine/tailscale.rs`,
 `engine/push.rs`, and pairing — so it must not be ripped out while the nine targets above are
-built. It is out of scope for this plan, not a gap to fill. Exception: item 10a (above) landed the
+built. It is out of scope for this plan, not a gap to fill. Exceptions: item 10a (above) landed the
 device-foundation hardening — enforced watch/drive roles, health role reporting, `last_seen_at`,
-and a Settings → Devices page — without touching that deferred scope.
+and a Settings → Devices page — without touching that deferred scope; and item 10b (above) landed
+the MCP read-only MVP — `POST /mcp` behind the same bearer gate, six read-only tools, no OAuth, no
+write tools — with MCP write operations (10c) next, never widening a `watch` token.
 
 ## Excluded: telemetry
 
