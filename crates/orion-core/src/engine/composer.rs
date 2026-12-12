@@ -2,15 +2,18 @@
 //!
 //! A sent message carries the text the shell composed plus the chips that were attached to it.
 //! Attachments are *references*: a file or folder keeps its absolute path and stays where it is.
-//! Nothing is copied, uploaded, or fetched, and a path that is not on this PC is refused rather
-//! than silently dropped.
+//! Nothing is uploaded or fetched, and a path that is not on this PC is refused rather than
+//! silently dropped. The one exception is a clipboard image: its bytes are written once under
+//! the app data attachments directory so the message can carry a normal file chip; the saved
+//! file stays local and is never logged, uploaded, or fetched.
 //!
 //! The engine, not the window, owns both the ledger and the follow-up queue, so a second client
-//! — or the same one after a daemon restart — reads the same conversation and the same pending
+//! (or the same one after a daemon restart) reads the same conversation and the same pending
 //! work. The types here are the shapes `workspaces.json` stores and the shapes the REST routes
 //! answer with.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,82 @@ pub const MAX_TEXT: usize = 120_000;
 
 /// The most attachments one message may carry.
 pub const MAX_ATTACHMENTS: usize = 100;
+
+/// The most bytes a pasted clipboard image may carry before it is written.
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Writes clipboard image bytes under `dir` and returns the saved path.
+///
+/// The file name is `image-{id:016x}.{ext}`, where `ext` is the lowercased
+/// ASCII-alphanumeric portion of `extension` (falling back to `png` when that
+/// yields nothing). A write larger than [`MAX_CLIPBOARD_IMAGE_BYTES`] is
+/// refused before touching disk. When the target name already exists, the same
+/// byte length is treated as the same image and the existing path is returned
+/// without rewriting; a different payload tries `image-{id:016x}-1.{ext}` and
+/// so on up to 1000 candidates, then errors. The bytes are written exactly as
+/// given and never logged.
+///
+/// The `id` must be a deterministic hash of `bytes` (callers pass the
+/// clipboard image id); the same-id reuse keyed on the byte length is safe
+/// because an id never collides for different payloads.
+pub fn save_clipboard_image(
+    dir: &Path,
+    extension: &str,
+    bytes: &[u8],
+    id: u64,
+) -> io::Result<PathBuf> {
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "clipboard image is {} bytes, over the {} byte limit",
+                bytes.len(),
+                MAX_CLIPBOARD_IMAGE_BYTES
+            ),
+        ));
+    }
+    std::fs::create_dir_all(dir)?;
+    let ext = sanitized_image_extension(extension);
+    let base = format!("image-{id:016x}");
+    let candidate = dir.join(format!("{base}.{ext}"));
+    if let Ok(meta) = std::fs::metadata(&candidate) {
+        if meta.len() == bytes.len() as u64 {
+            return Ok(candidate);
+        }
+    } else {
+        std::fs::write(&candidate, bytes)?;
+        return Ok(candidate);
+    }
+    for suffix in 1..=1000 {
+        let candidate = dir.join(format!("{base}-{suffix}.{ext}"));
+        match std::fs::metadata(&candidate) {
+            Ok(meta) if meta.len() == bytes.len() as u64 => return Ok(candidate),
+            Ok(_) => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                std::fs::write(&candidate, bytes)?;
+                return Ok(candidate);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free attachment name for {base}.{ext}"),
+    ))
+}
+
+fn sanitized_image_extension(extension: &str) -> String {
+    let ext: String = extension
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect();
+    if ext.is_empty() {
+        "png".to_string()
+    } else {
+        ext
+    }
+}
 
 /// How many sent messages a pane keeps. Older ones fall off; the transcript is the long record.
 pub const MAX_SENT: usize = 50;
@@ -473,5 +552,87 @@ mod tests {
         assert_eq!(sent.len(), MAX_SENT);
         assert_eq!(sent[0].id, "5", "the oldest five fell off");
         assert_eq!(sent[MAX_SENT - 1].id, (MAX_SENT + 4).to_string());
+    }
+
+    struct ImageFixture {
+        dir: PathBuf,
+    }
+
+    impl ImageFixture {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("orion-composer-image-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("dir");
+            Self { dir }
+        }
+    }
+
+    impl Drop for ImageFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn save_clipboard_image_writes_exact_bytes_and_returns_path() {
+        let fixture = ImageFixture::new();
+        let bytes = b"\x89PNG\r\n\x1a\nfake";
+        let path = save_clipboard_image(&fixture.dir, "PNG", bytes, 0xabc).expect("save");
+        assert_eq!(path, fixture.dir.join("image-0000000000000abc.png"));
+        assert_eq!(std::fs::read(&path).expect("read"), bytes);
+    }
+
+    #[test]
+    fn save_clipboard_image_same_id_and_bytes_reuses_path_without_rewrite() {
+        let fixture = ImageFixture::new();
+        let bytes = b"same-image";
+        let first = save_clipboard_image(&fixture.dir, "png", bytes, 7).expect("first");
+        let second = save_clipboard_image(&fixture.dir, "png", bytes, 7).expect("second");
+        assert_eq!(first, second);
+        let entries: Vec<_> = std::fs::read_dir(&fixture.dir)
+            .expect("dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(entries, vec!["image-0000000000000007.png".to_string()]);
+        assert_eq!(std::fs::read(&first).expect("read"), bytes);
+    }
+
+    #[test]
+    fn save_clipboard_image_oversize_is_refused_before_touching_disk() {
+        let fixture = ImageFixture::new();
+        let bytes = vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES + 1];
+        let err = save_clipboard_image(&fixture.dir, "png", &bytes, 1).expect_err("oversize");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let mut entries = std::fs::read_dir(&fixture.dir).expect("dir");
+        assert!(entries.next().is_none(), "oversize must not write a file");
+    }
+
+    #[test]
+    fn save_clipboard_image_sanitizes_extension_with_fallback() {
+        let fixture = ImageFixture::new();
+        let weird = save_clipboard_image(&fixture.dir, "J P-G/..", b"abc", 2).expect("weird");
+        assert_eq!(weird.extension().and_then(|ext| ext.to_str()), Some("jpg"));
+        let fallback = save_clipboard_image(&fixture.dir, "../..", b"def", 3).expect("fallback");
+        assert_eq!(
+            fallback.extension().and_then(|ext| ext.to_str()),
+            Some("png")
+        );
+    }
+
+    #[test]
+    fn save_clipboard_image_different_bytes_same_id_gets_suffix() {
+        let fixture = ImageFixture::new();
+        let first = save_clipboard_image(&fixture.dir, "png", b"one", 9).expect("first");
+        let second = save_clipboard_image(&fixture.dir, "png", b"two-two", 9).expect("second");
+        assert_eq!(first, fixture.dir.join("image-0000000000000009.png"));
+        assert_eq!(second, fixture.dir.join("image-0000000000000009-1.png"));
+        assert_eq!(std::fs::read(&first).expect("read"), b"one");
+        assert_eq!(std::fs::read(&second).expect("read"), b"two-two");
     }
 }

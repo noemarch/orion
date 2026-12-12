@@ -17,9 +17,11 @@ use gpui_kit::component::{Icon, IconName, Sizable, ThemeStyled};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use gpui_kit::{
-    div, px, App, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, Render, Window,
+    div, px, App, Context, FocusHandle, ImageFormat, IntoElement, KeyDownEvent, MouseButton,
+    Render, Window,
 };
-use orion_core::engine::composer::{Attachment, Delivery};
+use orion_core::engine::composer::{save_clipboard_image, Attachment, Delivery};
+use orion_core::engine::store::default_data_dir;
 use orion_core::runtime::Runtime;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -152,7 +154,9 @@ pub struct ComposerModel {
     /// How a choice reaches the pane: `in_place`, `relaunch` or `none`.
     model_switch: String,
     /// The chips the reader attached: local paths and references, never file
-    /// bytes. A chip is sent with the next message, not on its own.
+    /// bytes. A pasted clipboard image is first saved as a local file under the
+    /// app data attachments directory, then attached as a normal file chip. A
+    /// chip is sent with the next message, not on its own.
     attachments: Vec<Attachment>,
     /// What Enter does while the agent is working: queue behind the turn, or
     /// steer into it.
@@ -238,6 +242,31 @@ impl ComposerModel {
         if !duplicate {
             self.attachments.push(attachment);
         }
+    }
+
+    /// Attaches an already-saved local image file as a normal file chip.
+    fn attach_saved_image_path(&mut self, path: std::path::PathBuf) {
+        self.add_attachment(Attachment {
+            kind: orion_core::engine::composer::AttachmentKind::File,
+            path: Some(path.display().to_string()),
+            id: None,
+            label: "Pasted image".to_string(),
+        });
+    }
+
+    /// Saves clipboard image bytes under `dir` and attaches the resulting file
+    /// as a normal chip. The file is local data only; nothing is uploaded or
+    /// logged. Returns the saved path so callers can reason about the outcome.
+    pub fn attach_clipboard_image(
+        &mut self,
+        dir: &std::path::Path,
+        extension: &str,
+        bytes: &[u8],
+        id: u64,
+    ) -> std::io::Result<std::path::PathBuf> {
+        let path = save_clipboard_image(dir, extension, bytes, id)?;
+        self.attach_saved_image_path(path.clone());
+        Ok(path)
     }
 
     /// Detach the chip at `index`, when there is one.
@@ -652,6 +681,20 @@ pub fn settle_stop(model: &mut ComposerModel, result: Result<(), String>) {
     }
 }
 
+fn clipboard_image_extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
+    }
+}
+
 /// What the wire's answer to a send means: a success settles it; an error
 /// carries the engine's plain-language message, never a bare status code.
 fn message_result(result: (u16, Value)) -> Result<(), String> {
@@ -872,8 +915,9 @@ impl Composer {
         }
         let keystroke = &ev.keystroke;
         // Ctrl+V pastes what the reader copied: text lands in the draft, files
-        // and folders become chips. An image has no path on this host, so it is
-        // not attached this slice.
+        // and folders become chips. An image is saved as a local file under the
+        // app data attachments dir on a background thread, then attached as a
+        // normal file chip. No bytes are logged, uploaded, or fetched.
         if (keystroke.modifiers.control || keystroke.modifiers.platform)
             && keystroke.key.eq_ignore_ascii_case("v")
         {
@@ -886,7 +930,28 @@ impl Composer {
                         ClipboardEntry::ExternalPaths(paths) => {
                             self.add_paths(&paths.0, cx);
                         }
-                        ClipboardEntry::Image(_) => {}
+                        ClipboardEntry::Image(image) => {
+                            let ext = clipboard_image_extension(image.format).to_string();
+                            let bytes = image.bytes.clone();
+                            let id = image.id;
+                            let dir = default_data_dir().join("attachments");
+                            cx.spawn(async move |this, cx| {
+                                let saved = cx
+                                    .background_executor()
+                                    .spawn(
+                                        async move { save_clipboard_image(&dir, &ext, &bytes, id) },
+                                    )
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Ok(path) = saved {
+                                        this.model.attach_saved_image_path(path);
+                                        cx.notify();
+                                    }
+                                    // On failure no chip is added and nothing is logged.
+                                });
+                            })
+                            .detach();
+                        }
                     }
                 }
                 cx.notify();
@@ -2349,5 +2414,92 @@ mod tests {
         model.reset();
         assert!(model.attachments().is_empty());
         assert_eq!(model.delivery(), Delivery::Queue);
+    }
+
+    struct ImageFixture {
+        dir: std::path::PathBuf,
+    }
+
+    impl ImageFixture {
+        fn new() -> Self {
+            let uniq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "orion-ui-composer-image-{}-{uniq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("dir");
+            Self { dir }
+        }
+    }
+
+    impl Drop for ImageFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn attach_clipboard_image_creates_file_chip_with_path_and_label() {
+        let fixture = ImageFixture::new();
+        let mut model = ComposerModel::new();
+        let path = model
+            .attach_clipboard_image(&fixture.dir, "png", b"fake-png", 0x42)
+            .expect("attach");
+        assert!(path.exists(), "saved image should exist on disk");
+        assert_eq!(model.attachments().len(), 1);
+        let attachment = &model.attachments()[0];
+        assert_eq!(
+            attachment.kind,
+            orion_core::engine::composer::AttachmentKind::File
+        );
+        assert_eq!(
+            attachment.path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert_eq!(attachment.label, "Pasted image");
+        assert!(attachment.id.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn attach_clipboard_image_different_images_create_two_chips() {
+        let fixture = ImageFixture::new();
+        let mut model = ComposerModel::new();
+        let first = model
+            .attach_clipboard_image(&fixture.dir, "png", b"one", 1)
+            .expect("first");
+        let second = model
+            .attach_clipboard_image(&fixture.dir, "png", b"two", 2)
+            .expect("second");
+        assert_ne!(first, second);
+        assert_eq!(model.attachments().len(), 2);
+        assert_eq!(model.attachments()[0].label, "Pasted image");
+        assert_eq!(model.attachments()[1].label, "Pasted image");
+    }
+
+    #[::core::prelude::v1::test]
+    fn attach_clipboard_image_chip_survives_into_send_request() {
+        let fixture = ImageFixture::new();
+        let mut model = ComposerModel::new();
+        let path = model
+            .attach_clipboard_image(&fixture.dir, "png", b"pixels", 9)
+            .expect("attach");
+        let (text, attachments, delivery) = model
+            .begin_send_request()
+            .expect("image chip makes the message sendable");
+        assert_eq!(text, "");
+        assert_eq!(delivery, Delivery::Queue);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(
+            attachments[0].path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert_eq!(attachments[0].label, "Pasted image");
+        assert!(
+            model.attachments().is_empty(),
+            "chip is taken by the send request"
+        );
     }
 }
