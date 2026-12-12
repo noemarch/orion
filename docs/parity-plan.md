@@ -75,9 +75,15 @@ the caller's role, and `last_seen_at` advances on device auth; its gate is recor
 drive, device token = its stored role, gate-off/no-token = local drive; BYO credentials on the host,
 no OAuth). Six read-only tools (`readOnlyHint`, no write tools in this slice, even for drive/owner)
 ride the existing engine GET routes via `Engine::http_as` as the resolved caller; its gate is recorded
-in `docs/visual/2026-12-12-item10b-mcp-readonly-evidence.md`. Item 10c (MCP write operations, still
-never for a `watch` token) is next. The rest of item 10 (guest links, voice, snapshots, browser
-import) stays deferred.
+in `docs/visual/2026-12-12-item10b-mcp-readonly-evidence.md`. Item 10c (MCP write operations) is
+done: three core agent-control tools (`orion_send_prompt`, `orion_start_agent`, `orion_stop_agent`)
+join the same `POST /mcp` endpoint over the existing engine POST routes — no create-workspace or
+close-pane tool, and no other writes. Writes are drive/owner only (a `watch` caller is refused at
+the MCP layer before the engine runs; the engine's 10a enforcement would 403 besides), and the
+destructive `orion_stop_agent` refuses without `"confirm": true` (`-32602`, engine not called) and
+is annotated `destructiveHint=true`; its gate is recorded in
+`docs/visual/2026-12-12-item10c-mcp-writes-evidence.md`. The rest of item 10 (guest links, voice,
+snapshots, browser import) stays deferred.
 
 ## Map
 
@@ -132,7 +138,8 @@ built. It is out of scope for this plan, not a gap to fill. Exceptions: item 10a
 device-foundation hardening — enforced watch/drive roles, health role reporting, `last_seen_at`,
 and a Settings → Devices page — without touching that deferred scope; and item 10b (above) landed
 the MCP read-only MVP — `POST /mcp` behind the same bearer gate, six read-only tools, no OAuth, no
-write tools — with MCP write operations (10c) next, never widening a `watch` token.
+write tools — and item 10c (above) added the three drive-only core agent-control writes with the
+`confirm` rule for stop, never widening a `watch` token.
 
 ## Excluded: telemetry
 
