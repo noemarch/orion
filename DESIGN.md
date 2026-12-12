@@ -335,71 +335,58 @@ in one flex row — nothing is a portal, a `z-index` ladder or a showModal top l
 ## 5. Components
 
 Shared controls are `gpui_kit::component` (as imported in `crates/orion-ui/src`); `sync_gpui_kit`
-in `theme.rs` pushes Orion tokens into the kit theme — kit owns sizing/states/focus, Orion owns
-behavior/state; primitives sit beside their features (named below). Unless noted, clickables meet
-`TOUCH_TARGET_PX` (44px) both dimensions (exception: status-bar refresh glyph in 24px bar, §§4/8).
+in `theme.rs` pushes Orion tokens into the kit theme. Kit: sizing/states/focus.
+Orion: behavior/state; primitives sit beside their features. Clickables meet `TOUCH_TARGET_PX`
+(44px) unless noted (status-bar refresh glyph excepted, sections 4/8).
 
-- **Buttons/icon-only:** kit `Button` (`ButtonVariants`) only. Primary (near-white/black inverse;
-  one per surface), Secondary (resting choice), Ghost (quiet chrome), Text (inline). Icon-only =
-  ghost/text `Button` + icon/tooltip/accessible name. Disabled dims, never fires. Danger neutral
-  at rest — destructive confirms first; danger color only for risk/error.
-
-- **Input/Field:** kit `Input` over `InputState` (sidebar search/rename, Settings, commit
-  message, new-workspace). Drafts are local view state — never persisted unencrypted, never
-  auto-dispatched on reconnect/refocus/mode switch; the reader reviews and presses the action.
-  Secrets stay out of undo/persistence. Placeholder is dim; focus draws neutral ring/caret.
-- **Menus/pickers:** `PopupMenu`/`DropdownMenu` (kit `menu`) for composer model/access pickers,
-  `@` mentions, `/` commands and shell menus. Current choice is checked (audible to AT),
-  applies-on-restart items say so, and the label moves only when the pane accepts the choice.
-- **Tabs/segments:** `TabBar` for the workspace strip (tab, close `×`, new `+`) and diff scope
-  (staged/unstaged/all). The right column instead is one cycling button naming its current mode
-  (Transcript/Source Control/Review) — leaving Transcript is always one click.
-- **Modals:** Orion `ModalShell` (`modal_shell.rs`: scrim, panel, focus on open, Escape/close
-  returns focus to opener, blocks conversation behind) hosts New Workspace and the shell picker
-  absolute in the app root. Settings is a separate paged modal (`settings.rs`: `SettingsModal`/
-  `SettingPage`, kit `Input`/setting controls, live-applies; restart-needed rows say so). No
-  bottom sheets/drawers; narrow windows collapse columns (§4).
-
-- **Chips/badges/dots/marks:** attachment chips are 28px pills (truncated label) with `×` whose
-  hit area is 44px (removing detaches only, reads nothing); status dots 7px in sidebar rows
-  (pulse while working), dot+word in tool rows, on neutral badge grounds (old amber badge
-  retired); brand marks 22px leading cells, selected row neutral fill, never a colored rail.
-  Color never carries state alone.
-- **Feedback/empty:** kit `Alert` = one-sentence failure + recovery action (danger text for
-  errors); `Spinner` only for real work (review fetch), never decoration; empty states name what's
-  missing + the way out (chat greeting, "No workspaces yet", no-match search + Clear).
+- **Buttons/icon-only:** kit `Button`/`ButtonVariants` only (no `IconButton` type): Primary
+  (near-white/black inverse; one per surface), Secondary, Ghost, Text. Icon-only = ghost/text
+  `Button` + icon/tooltip/name. Disabled dims, never fires; danger neutral at rest, confirms
+  first; danger color only for risk/error.
+- **Input:** kit `Input` over `InputState` (search/rename, Settings, commit, new-workspace).
+  Drafts local-only: never persisted unencrypted, auto-dispatched on reconnect/refocus/mode
+  switch, or in undo for secrets; reader reviews, then acts. Placeholder dim; focus ring/caret.
+- **Menus/pickers:** kit `PopupMenu`/`DropdownMenu` (model/access, `@`, `/`, shell menus).
+  Current choice checked for AT; restart-needed items say so; label moves only on pane accept.
+- **Tabs/segments:** `TabBar` (workspace strip; diff scope staged/unstaged/all). Right column:
+  one cycling button naming Transcript/Source Control/Review; leaving Transcript is one click.
+- **Modals:** `ModalShell` (`modal_shell.rs`: scrim/panel, focus on open, Escape/close returns
+  focus to opener, blocks behind) only for New Workspace (`new_workspace.rs:595`) and shell
+  picker (`shell_picker.rs:286`). Settings separate: `SettingsModal`/`SettingPage`
+  (`settings.rs`, kit setting controls, live-applies, restart rows labelled), not `ModalShell`.
+  No sheets/drawers; narrow windows collapse columns.
+- **Chips/dots/marks:** attachment chips 28px pills, truncated label; remove detaches only
+  (44px hit area, reads nothing). Status dots 7px (pulse while working), dot+word in tool rows,
+  neutral badge grounds; brand marks 22px, selected row neutral fill, never a colored rail.
+- **Feedback:** kit `Alert` (one-sentence failure + recovery; danger text for errors), `Empty`
+  (missing + way out), `Spinner` only for real work (review fetch), never decoration.
+- **Icons/settings:** kit `Icon`/`IconName` at 18px (`scaled_icon_size`), never unicode
+  stand-ins; decorative hidden from AT. Kit setting controls live in Settings.
 
 ### Orion primitives
 
-- **Prompt card** (`prompt_card.rs`): agent menu — title/question, numbered Secondary options,
-  custom-answer toggle (mono line + Primary Answer); number keys = agent numbering, all disabled
-  while pending, failures on-card in one sentence; focused card neutral ring.
-- **Chat/tool rows** (`chat.rs`): user turns neutral cards (stamp in name only, P3); tool rows
-  fold chevron+verb+object (shell `$`), dot+word, mono output, path links, signed tinted diffs,
-  "full output in Terminal Lens" when clipped. Queue under composer lists held messages by name,
-  sends nothing itself; agent-started terminals are badge+dot cards under conversation (this pane).
+- **Prompt card** (`prompt_card.rs`): title/question, numbered Secondary options, custom-answer
+  toggle; number keys = agent numbering, all disabled while pending, failures on-card in one
+  sentence; focused card neutral ring.
+- **Chat/tool rows** (`chat.rs`): user turns neutral cards (stamp in name only); tool rows fold
+  chevron+verb+object (shell `$`), dot+word, mono output, path links, signed tinted diffs,
+  "full output in Terminal Lens" when clipped. Queue lists held messages by name, sends nothing.
 - **Review/diffs** (`review_pane.rs`/`diff_view.rs`): file list + unified diff (signs/gutters/
-  hunks/text+fills), scope `TabBar`, Re-analyze `Spinner` only while fetching; **file reader**
-  (`file_reader.rs`): bounded source, dim line numbers, failure+Retry never blank (§2 notice).
-- **Source control** (`source_control.rs`): staged/unstaged entries with status letters and stage
-  controls, local-only commit draft (never sent by a mode switch), Create PR with explicit
-  blocked states ("No repository", "No upstream configured").
+  hunks), scope `TabBar`, `Spinner` only while fetching. File reader (`file_reader.rs`):
+  bounded source, dim line numbers, failure+Retry, never blank.
+- **Source control** (`source_control.rs`): staged/unstaged entries, status letters, stage
+  controls; commit draft local-only, never sent by mode switch; Create PR blocked states explicit.
 - **Composer** (`composer.rs`): chip shelf + input; `@`, `/`, Attach, Queue/Steer, access chip
-  (amber tint only for full access, keyed to mode not label) and model chip (short name on chip,
-  full in menu/accessible name). Send/Stop are 44px; a blocked composer (prompt card up) parks
-  its draft visibly, refuses to send/stop, and the card owns the keyboard.
-- **Sidebar** (`sidebar.rs`): virtualized tree (30px headers, 48px pane/thread rows), keyboard
-  cursor, ring on cursor row only, hover row menus (inline-rename `Input`, close), pulse dots,
-  Search under app header (P2: no sidebar titlebar).
-- **Icons/terminal:** kit `Icon`/`IconName` glyphs at 18px (`scaled_icon_size`), never unicode
-  stand-ins; decorative hidden from AT, icon-only never decorative (tooltip+name above). Terminal
-  (`terminal.rs`): native grid, find bar (ghost glyphs), touch key bar, font settings; focus stays
-  in grid while key bar is used.
+  (amber only for full access, keyed to mode), model chip (short on chip, full in menu/name).
+  Send/Stop 44px; blocked composer parks draft visibly, refuses send/stop; card owns keyboard.
+- **Sidebar** (`sidebar.rs`): virtualized tree (30px headers, 48px rows), keyboard cursor, ring
+  on cursor row only, hover menus (rename `Input`, close), pulse dots, Search under app header.
+- **Terminal** (`terminal.rs`): native grid, find bar (ghost glyphs), touch key bar, font
+  settings; focus stays in grid while key bar is used.
 
-Cross-cutting: neutral focus ring, keyboard-reachable, restored to opener on modal close;
-disabled inert/quiet never color-only; destructive confirms first, neutral until then; icon-only
-= tooltip+name, status = word+color; drafts local until explicit action (no dispatch on
-reconnect/refocus/mode switch).
+Cross-cutting: 44px targets; visible neutral focus ring, keyboard-reachable, restored to opener;
+disabled inert/quiet, never color-only; destructive neutral until it confirms; icon-only =
+tooltip+name; state = word+color, never color alone; drafts local until explicit action.
 
 ## 6. Motion & Interaction
 
@@ -460,16 +447,15 @@ shadow, which belongs to no surface in this shell.
 - WCAG 2.2 AA target; document contrast only when measured in both themes on the actual surface.
   Body/placeholder 4.5:1, large text 3:1; known sub-AA pairs (faint on darkest) large/decorative
   only — state word, not tint, carries meaning.
-- Focus: neutral `focus_ring_style`; keyboard-reachable (touch key bar excepted: preserves
-  terminal focus, hardware equivalents exist); keyboard mirrors visuals (sidebar arrows/Home/End,
-  ring on cursor row only; modal → focus back to opener). Icon-only = name+tooltip; toggles
-  pressed/selected; dialogs role/modality.
-- Status/loading: persistent named elements present (empty) from first render, so words announce
-  on arrival; failures one plain sentence + recovery, in place. State = word+color (compact
+- Focus: visible neutral `focus_ring_style` ring; every action keyboard-reachable (key bar
+  excepted: keeps terminal focus, hardware keys exist); keyboard mirrors visuals (sidebar
+  arrows/Home/End, cursor-row ring; modal returns focus to opener). Icon-only = name+tooltip;
+  toggles pressed/selected; dialogs role/modality.
+- Status/loading: persistent named elements present (empty) from first render so words announce
+  on arrival; failures = one sentence + recovery, in place. State = word+color (compact
   sidebar: word in name/tooltip; elsewhere drawn).
-- Touch ≥44px (`--touch-target`) even compact (exception: status-bar refresh glyph, 24px bar P5).
-  Touch chrome (header/sidebar/tabs/key bar/menus/buttons) not text-selectable; transcript/code/
-  files/fields are; terminal pinch sizes font. Pressed button dims; list row fills.
+- Touch in buttons/menus only; rebindable `sidebar.focusSearch` one keypress away; key bar =
+  terminal input only, never app actions.
 - Motion opacity-only (dots), nothing positional; legible unanimated; decorative icons hidden (AT).
 - Shortcuts default **Mod+Shift+key** (Mod=Command Apple/Ctrl elsewhere): Settings lists/changes/
   disables them, duplicates blocked; Record keeps chords as pressed (e.g. ⌘+PageUp), OS/text
