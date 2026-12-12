@@ -173,6 +173,151 @@ fn refresh_update_status(cx: &mut App) {
     }
 }
 
+/// One paired device as the Devices page shows it: identity and role only,
+/// never the token (the engine stores only its hash and never sends it back).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PairedDevice {
+    id: String,
+    label: String,
+    role: String,
+    created_at: String,
+    last_seen_at: Option<String>,
+}
+
+fn devices_from_body(body: &Value) -> Vec<PairedDevice> {
+    let Some(rows) = body.get("devices").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let id = row.get("id").and_then(Value::as_str)?;
+            Some(PairedDevice {
+                id: id.to_string(),
+                label: row
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Device")
+                    .to_string(),
+                role: row
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("drive")
+                    .to_string(),
+                created_at: row
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                last_seen_at: row
+                    .get("last_seen_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        })
+        .collect()
+}
+
+fn device_detail_text(device: &PairedDevice) -> String {
+    let last_seen = device.last_seen_at.as_deref().unwrap_or("never");
+    format!("Paired {} · Last seen {last_seen}", device.created_at)
+}
+
+fn pairing_status_text(code: &str, expires_at: &str) -> String {
+    format!(
+        "Code {code} — enter it on the device before {expires_at}. \\
+         The device chooses watch (read-only) or drive (full access) when it exchanges the code."
+    )
+}
+
+/// Re-reads the paired-device list into the store. `GET /api/devices` is the
+/// same route the gateway serves, reached over the runtime wire like every
+/// other settings read.
+fn refresh_devices(cx: &mut App) {
+    let engine = cx.global::<SettingsStore>().engine.clone();
+    let Some(engine) = engine else {
+        return;
+    };
+    let (status, body) = engine.http("GET", "/api/devices", &Value::Null);
+    if status != 200 {
+        return;
+    }
+    let parsed = devices_from_body(&body);
+    let (changed, view_id) = {
+        let store = cx.global_mut::<SettingsStore>();
+        let changed = store.devices != parsed;
+        if changed {
+            store.devices = parsed;
+            if let Some(armed) = &store.revoke_armed {
+                if !store.devices.iter().any(|device| &device.id == armed) {
+                    store.revoke_armed = None;
+                }
+            }
+        }
+        (changed, store.view_id)
+    };
+    if changed {
+        if let Some(view_id) = view_id {
+            cx.notify(view_id);
+        }
+    }
+}
+
+/// Starts a pairing: the engine mints a 6-digit code (10-minute TTL) and the
+/// page shows it with its expiry. No token exists until a device exchanges
+/// the code, so nothing secret is rendered before then.
+fn start_pairing(cx: &mut App) {
+    let (engine, view_id) = {
+        let store = cx.global::<SettingsStore>();
+        (store.engine.clone(), store.view_id)
+    };
+    let Some(engine) = engine else {
+        return;
+    };
+    let (status, body) = engine.http("POST", "/api/devices/pair/start", &json!({}));
+    let text = if status == 200 {
+        match (
+            body.get("code").and_then(Value::as_str),
+            body.get("expires_at").and_then(Value::as_str),
+        ) {
+            (Some(code), Some(expires)) => {
+                let store = cx.global_mut::<SettingsStore>();
+                store.pairing_code = Some(code.to_string());
+                pairing_status_text(code, expires)
+            }
+            _ => "Pairing could not be started".to_string(),
+        }
+    } else {
+        "Pairing could not be started".to_string()
+    };
+    cx.global_mut::<SettingsStore>().device_status = Some(text);
+    if let Some(view_id) = view_id {
+        cx.notify(view_id);
+    }
+}
+
+/// Revokes one device (second, confirming click). The local list drops the
+/// row only after the engine answers 204, so a failed revoke stays visible.
+fn revoke_device(cx: &mut App, device_id: &str) {
+    let (engine, view_id) = {
+        let store = cx.global::<SettingsStore>();
+        (store.engine.clone(), store.view_id)
+    };
+    let Some(engine) = engine else {
+        return;
+    };
+    let (status, _) = engine.http("DELETE", &format!("/api/devices/{device_id}"), &Value::Null);
+    let store = cx.global_mut::<SettingsStore>();
+    if status == 204 {
+        store.forget_device(device_id);
+        store.device_status = Some("Device revoked".to_string());
+    } else {
+        store.device_status = Some("Revoke failed — the device is still paired".to_string());
+    }
+    if let Some(view_id) = view_id {
+        cx.notify(view_id);
+    }
+}
+
 /// A user-supplied shell path: trimmed, control characters dropped, capped at
 /// 1024 chars. Existence is checked by the engine at launch time, not here.
 fn sanitize_shell_path(value: &str) -> String {
@@ -512,6 +657,15 @@ struct SettingsStore {
     /// The last update-check status line shown on the About page, derived
     /// from the engine's cached `GET /api/orion/update` answer.
     update_status: Option<String>,
+    /// Paired devices for the Devices page (`GET /api/devices`).
+    devices: Vec<PairedDevice>,
+    /// The device whose revoke is armed (first click); a second, confirming
+    /// click revokes. A stray first click only swaps the buttons.
+    revoke_armed: Option<String>,
+    /// The pending pairing code shown while a device may exchange it.
+    pairing_code: Option<String>,
+    /// The Devices page's status line (pairing code/expiry, revoke outcome).
+    device_status: Option<String>,
 }
 
 /// The tier the Settings controls edit: the environment's settings, or the
@@ -544,6 +698,24 @@ impl SettingsStore {
         match self.scope_path() {
             Some(project) => project.to_string(),
             None => "All projects".to_string(),
+        }
+    }
+
+    /// Arms one device's revoke (first click shows the confirm state).
+    fn arm_revoke(&mut self, device_id: &str) {
+        self.revoke_armed = Some(device_id.to_string());
+    }
+
+    /// Disarms a pending revoke without touching the device list.
+    fn cancel_revoke(&mut self) {
+        self.revoke_armed = None;
+    }
+
+    /// Drops a revoked device from the shown list and disarms its confirm.
+    fn forget_device(&mut self, device_id: &str) {
+        self.devices.retain(|device| device.id != device_id);
+        if self.revoke_armed.as_deref() == Some(device_id) {
+            self.revoke_armed = None;
         }
     }
 }
@@ -670,6 +842,7 @@ impl SettingsModal {
         cx.global_mut::<SettingsStore>().engine = Some(engine);
         refresh_prefs(cx);
         refresh_update_status(cx);
+        refresh_devices(cx);
     }
 
     /// The manual update check: POST starts the engine's one fetch thread,
@@ -1122,6 +1295,200 @@ impl Render for SettingsModal {
                 }),
             ])]);
 
+        // Devices: paired phones/browsers and their watch/drive roles. The
+        // list arrives over the same Runtime::http seam as preferences; the
+        // revoke controls are ordinary buttons (keyboard tab stops inside
+        // the modal's focus trap) sized to the 44px touch target, and the
+        // destructive action needs the confirm click.
+        let (device_rows, revoke_armed, device_status) = {
+            let store = cx.global::<SettingsStore>();
+            (
+                store.devices.clone(),
+                store.revoke_armed.clone(),
+                store.device_status.clone(),
+            )
+        };
+        let mut device_items: Vec<SettingItem> = Vec::new();
+        // Two single-child items (buttons, then the status line): the kit's
+        // virtualized list measures a custom item from its first child, so a
+        // multi-child render item would truncate the status line (the same
+        // trap the About page items avoid).
+        device_items.push(SettingItem::render(|_, _, _cx| {
+            div()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("settings-device-pair")
+                        .debug_selector(|| "settings-device-pair".to_string())
+                        .primary()
+                        .label("Pair new device")
+                        .accessibility_label("Pair new device")
+                        .min_h(px(TOUCH_TARGET_PX))
+                        .min_w(px(TOUCH_TARGET_PX))
+                        .on_click(|_, _, app| start_pairing(app)),
+                )
+                .child(
+                    Button::new("settings-devices-refresh")
+                        .debug_selector(|| "settings-devices-refresh".to_string())
+                        .secondary()
+                        .label("Refresh")
+                        .accessibility_label("Refresh paired devices")
+                        .min_h(px(TOUCH_TARGET_PX))
+                        .min_w(px(TOUCH_TARGET_PX))
+                        .on_click(|_, _, app| refresh_devices(app)),
+                )
+        }));
+        device_items.push(SettingItem::render(move |_, _, _cx| {
+            let theme = Theme::current();
+            div()
+                .id("settings-device-pairing-code")
+                .debug_selector(|| "settings-device-pairing-code".to_string())
+                .text_size(px(12.0 * theme.density_scale()))
+                .text_color(theme.text_dim)
+                .child(device_status.clone().unwrap_or_else(|| {
+                    "Pairing codes last ten minutes and are exchanged once, on the device."
+                        .to_string()
+                }))
+        }));
+        if device_rows.is_empty() {
+            device_items.push(SettingItem::render(|_, _, _cx| {
+                let theme = Theme::current();
+                div()
+                    .id("settings-devices-empty")
+                    .debug_selector(|| "settings-devices-empty".to_string())
+                    .min_h(px(TOUCH_TARGET_PX))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0 * theme.density_scale()))
+                    .text_color(theme.text_dim)
+                    .child("No paired devices yet.")
+            }));
+        }
+        // The kit's virtualized list measures items wider than the content
+        // column (it does not subtract the sidebar), so a flush-right row
+        // would overflow the panel. Cap each device row to the content
+        // column width (panel − padding − sidebar − group inset).
+        let sidebar_w = if panel_w < 560.0 * scale {
+            120.0
+        } else {
+            200.0
+        } * scale;
+        let device_row_max_w = (panel_w - sidebar_w - 64.0 * scale).max(200.0 * scale);
+        for device in device_rows {
+            let armed = revoke_armed.as_deref() == Some(device.id.as_str());
+            device_items.push(SettingItem::render({
+                let device = device.clone();
+                move |_, _, _cx| {
+                    let theme = Theme::current();
+                    let scale = theme.density_scale();
+                    let id = device.id.clone();
+                    let confirm_id = id.clone();
+                    let mut actions = div().h_flex().items_center().gap_2();
+                    if armed {
+                        actions = actions
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "settings-device-revoke-confirm-{id}"
+                                )))
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("settings-device-revoke-confirm-{id}")
+                                })
+                                .danger()
+                                .label("Confirm revoke")
+                                .accessibility_label(format!("Confirm revoking {}", device.label))
+                                .min_h(px(TOUCH_TARGET_PX))
+                                .min_w(px(TOUCH_TARGET_PX))
+                                .on_click(move |_, _, app| revoke_device(app, &confirm_id)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "settings-device-revoke-cancel-{id}"
+                                )))
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("settings-device-revoke-cancel-{id}")
+                                })
+                                .secondary()
+                                .label("Cancel")
+                                .accessibility_label("Cancel revoke")
+                                .min_h(px(TOUCH_TARGET_PX))
+                                .min_w(px(TOUCH_TARGET_PX))
+                                .on_click(move |_, _, app| {
+                                    let view_id = app.global::<SettingsStore>().view_id;
+                                    app.global_mut::<SettingsStore>().cancel_revoke();
+                                    if let Some(view_id) = view_id {
+                                        app.notify(view_id);
+                                    }
+                                }),
+                            );
+                    } else {
+                        let arm_id = id.clone();
+                        actions = actions.child(
+                            Button::new(SharedString::from(format!("settings-device-revoke-{id}")))
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("settings-device-revoke-{id}")
+                                })
+                                .secondary()
+                                .label("Revoke")
+                                .accessibility_label(format!("Revoke {}", device.label))
+                                .min_h(px(TOUCH_TARGET_PX))
+                                .min_w(px(TOUCH_TARGET_PX))
+                                .on_click(move |_, _, app| {
+                                    let view_id = app.global::<SettingsStore>().view_id;
+                                    app.global_mut::<SettingsStore>().arm_revoke(&arm_id);
+                                    if let Some(view_id) = view_id {
+                                        app.notify(view_id);
+                                    }
+                                }),
+                        );
+                    }
+                    div()
+                        .id(SharedString::from(format!("settings-device-{id}")))
+                        .debug_selector(move || format!("settings-device-{id}"))
+                        .min_h(px(TOUCH_TARGET_PX))
+                        .w_full()
+                        .max_w(px(device_row_max_w))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0 * scale))
+                        .child(
+                            div()
+                                .v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.0 * scale))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0 * scale))
+                                        .text_color(theme.text_strong)
+                                        .child(SharedString::from(format!(
+                                            "{} · {}",
+                                            device.label, device.role
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0 * scale))
+                                        .text_color(theme.text_dim)
+                                        .child(device_detail_text(&device)),
+                                ),
+                        )
+                        .child(actions)
+                }
+            }));
+        }
+        let devices_page = SettingPage::new("Devices")
+            .icon(IconName::Globe)
+            .default_open(true)
+            .resettable(false)
+            .groups([SettingGroup::new()
+                .title("Paired devices")
+                .items(device_items)]);
+
         let body = div()
             .id("settings-panel")
             .debug_selector(|| "settings-panel".to_string())
@@ -1195,6 +1562,7 @@ impl Render for SettingsModal {
                             alerts_page,
                             terminal_page,
                             about_page,
+                            devices_page,
                         ])
                         .with_group_variant(GroupBoxVariant::Outline)
                         .with_size(gpui_kit::component::Size::default())
@@ -1464,6 +1832,142 @@ mod tests {
                 cx.debug_bounds("settings-update-status").is_some(),
                 "the About page draws its update status line"
             );
+        }
+    );
+
+    crate::orion_test!(
+        fn devices_page_lists_a_device_and_revokes_only_on_confirm(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            use orion_core::engine::store::Store;
+            use orion_core::Engine;
+
+            let dir =
+                std::env::temp_dir().join(format!("orion-devices-page-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let engine = Engine::with_store(Store::at(dir.clone()));
+            let (_, issued) = engine.http("POST", "/api/devices/pair/start", &Value::Null);
+            let code = issued["code"].as_str().expect("pairing code").to_string();
+            let (_, paired) = engine.http(
+                "POST",
+                "/api/devices/pair",
+                &json!({ "code": code, "label": "Phone", "role": "watch" }),
+            );
+            let device_id = paired["device"]["id"]
+                .as_str()
+                .expect("device id")
+                .to_string();
+            let runtime: Arc<dyn Runtime> = Arc::new(engine.clone());
+
+            let window = cx.open_window(
+                Size {
+                    width: px(1280.0),
+                    height: px(800.0),
+                },
+                |_window, cx| SettingsRoot {
+                    view: cx.new(SettingsModal::new),
+                    opener: cx.focus_handle(),
+                },
+            );
+            let root = window.root(cx).expect("the settings root");
+            let mut cx = gpui_kit::VisualTestContext::from_window(*window.deref(), cx);
+            cx.update(|_window, app| {
+                let view = root.read(app).view.clone();
+                view.update(app, |view, cx| {
+                    view.attach(runtime.clone(), cx);
+                    view.open_with_focus(None);
+                    cx.notify();
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+
+            // Walk the nav column until the Devices page is the one on screen
+            // (its row offset depends on the harness density).
+            let panel = cx.debug_bounds("settings-panel").expect("panel drawn");
+            for dy in (200..580).step_by(20) {
+                let row =
+                    gpui_kit::point(panel.origin.x + px(80.0), panel.origin.y + px(dy as f32));
+                cx.simulate_click(row, gpui_kit::Modifiers::none());
+                cx.run_until_parked();
+                cx.update(|window, cx| window.render_frame(cx));
+                if cx.debug_bounds("settings-device-pair").is_some() {
+                    break;
+                }
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+
+            let pair = cx
+                .debug_bounds("settings-device-pair")
+                .expect("the Pair new device button is drawn");
+            assert!(
+                f32::from(pair.size.height) >= 40.0,
+                "the pair control meets the touch target: {pair:?}"
+            );
+            // debug_bounds takes a 'static selector; leak the formatted one.
+            let revoke_selector: &'static str =
+                Box::leak(format!("settings-device-revoke-{device_id}").into_boxed_str());
+            let revoke = cx
+                .debug_bounds(revoke_selector)
+                .unwrap_or_else(|| panic!("the revoke control is drawn: {revoke_selector}"));
+            assert!(
+                f32::from(revoke.size.height) >= 40.0,
+                "the revoke control meets the touch target: {revoke:?}"
+            );
+            assert!(
+                f32::from(revoke.origin.x + revoke.size.width)
+                    <= f32::from(panel.origin.x + panel.size.width),
+                "the revoke control stays inside the panel: {revoke:?} in {panel:?}"
+            );
+
+            // First click arms the confirm; the device is still paired.
+            cx.simulate_click(revoke.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            let armed =
+                cx.update(|_window, app| app.global::<SettingsStore>().revoke_armed.clone());
+            assert_eq!(
+                armed.as_deref(),
+                Some(device_id.as_str()),
+                "the revoke click arms the confirm (revoke bounds: {revoke:?})"
+            );
+            let confirm_selector: &'static str =
+                Box::leak(format!("settings-device-revoke-confirm-{device_id}").into_boxed_str());
+            let confirm = cx
+                .debug_bounds(confirm_selector)
+                .unwrap_or_else(|| panic!("the confirm control is drawn: {confirm_selector}"));
+            let (_, listed) = engine.http("GET", "/api/devices", &Value::Null);
+            assert_eq!(
+                listed["devices"].as_array().expect("devices").len(),
+                1,
+                "arming alone must not revoke"
+            );
+
+            // Confirming revokes it in the engine and drops the row.
+            cx.simulate_click(confirm.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            let (_, listed) = engine.http("GET", "/api/devices", &Value::Null);
+            assert_eq!(
+                listed["devices"].as_array().expect("devices").len(),
+                0,
+                "the confirmed revoke reaches the engine"
+            );
+            assert!(
+                cx.debug_bounds(revoke_selector).is_none(),
+                "the revoked row is gone from the page"
+            );
+
+            // Pairing starts from the page and shows the code line.
+            let pair = cx.debug_bounds("settings-device-pair").expect("pair drawn");
+            cx.simulate_click(pair.center(), gpui_kit::Modifiers::none());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("settings-device-pairing-code").is_some(),
+                "the pairing code line is drawn after starting a pairing"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
         }
     );
 
@@ -1786,6 +2290,54 @@ mod tests {
             "a non-taxonomy error never reaches the screen verbatim"
         );
         assert!(!raw.contains("boom"), "no raw error text leaks: {raw}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn devices_parse_from_the_wire_body() {
+        let body = json!({ "devices": [
+            { "id": "d1", "label": "Phone", "role": "watch",
+              "created_at": "2026-12-01", "last_seen_at": "2026-12-10" },
+            { "id": "d2", "label": "Tablet", "role": "drive",
+              "created_at": "2026-12-02", "last_seen_at": null },
+            { "label": "no id", "role": "watch" },
+        ]});
+        let devices = devices_from_body(&body);
+        assert_eq!(devices.len(), 2, "rows without an id are skipped");
+        assert_eq!(devices[0].role, "watch");
+        assert_eq!(devices[0].last_seen_at.as_deref(), Some("2026-12-10"));
+        assert_eq!(devices[1].last_seen_at, None);
+        assert!(device_detail_text(&devices[0]).contains("Last seen 2026-12-10"));
+        assert!(device_detail_text(&devices[1]).contains("Last seen never"));
+        assert!(devices_from_body(&json!({})).is_empty());
+        assert!(pairing_status_text("123456", "2026-12-12T10:00:00Z").contains("watch"));
+        assert!(pairing_status_text("123456", "2026-12-12T10:00:00Z").contains("123456"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn revoke_arms_before_it_removes_anything() {
+        let mut store = SettingsStore {
+            devices: vec![PairedDevice {
+                id: "d1".to_string(),
+                label: "Phone".to_string(),
+                role: "watch".to_string(),
+                created_at: "2026-12-01".to_string(),
+                last_seen_at: None,
+            }],
+            ..Default::default()
+        };
+        // First click only arms the confirm state; the row stays.
+        store.arm_revoke("d1");
+        assert_eq!(store.devices.len(), 1);
+        assert_eq!(store.revoke_armed.as_deref(), Some("d1"));
+        // Cancel disarms without touching the list.
+        store.cancel_revoke();
+        assert_eq!(store.revoke_armed, None);
+        assert_eq!(store.devices.len(), 1);
+        // The confirmed path drops the row and clears the armed state.
+        store.arm_revoke("d1");
+        store.forget_device("d1");
+        assert!(store.devices.is_empty());
+        assert_eq!(store.revoke_armed, None);
     }
 
     #[::core::prelude::v1::test]
