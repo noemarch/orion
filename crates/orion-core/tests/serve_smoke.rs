@@ -95,6 +95,54 @@ fn get(path: &str, port: u16) -> String {
     response
 }
 
+fn request_with_token(
+    method: &str,
+    path: &str,
+    port: u16,
+    token: Option<&str>,
+    body: &str,
+) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects to the server");
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    // An empty body with a JSON content type is a 400 before the handler;
+    // bodyless requests (GETs) omit the body headers entirely.
+    let body_headers = if body.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        )
+    };
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{body_headers}{auth}\r\n{body}"
+    )
+    .expect("writes the request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("reads the response");
+    response
+}
+
+fn json_body(response: &str) -> Value {
+    let (_, body) = response
+        .split_once("\r\n\r\n")
+        .expect("http head/body split");
+    serde_json::from_str(body.trim()).unwrap_or(Value::Null)
+}
+
+fn status_line(response: &str) -> u16 {
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or(0)
+}
+
 fn ws_handshake(path: &str, port: u16, extra_headers: &str) -> String {
     use std::io::Read;
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects to the server");
@@ -178,5 +226,78 @@ fn serve_rejects_unauthenticated_ws_and_api_when_token_is_set() {
     assert!(
         response.contains("101") || response.contains("Switching Protocols"),
         "ws with a token should upgrade: {response}"
+    );
+}
+
+#[test]
+fn serve_enforces_watch_read_only_and_owner_drive_access() {
+    let server = start_server_with_env(&[("ORION_TOKEN", "owner-secret")]);
+    let owner = Some("owner-secret");
+
+    // The owner starts a pairing and the (unauthenticated) device exchanges
+    // the code for a watch token, exactly like the real pairing flow.
+    let response = request_with_token(
+        "POST",
+        "/api/devices/pair/start",
+        server.port,
+        owner,
+        "null",
+    );
+    assert_eq!(status_line(&response), 200, "pair/start: {response}");
+    let code = json_body(&response)["code"]
+        .as_str()
+        .expect("pairing code")
+        .to_string();
+    let exchange = format!(r#"{{"code":"{code}","label":"Phone","role":"watch"}}"#);
+    let response = request_with_token("POST", "/api/devices/pair", server.port, None, &exchange);
+    assert_eq!(status_line(&response), 200, "pair exchange: {response}");
+    let watch_token = json_body(&response)["token"]
+        .as_str()
+        .expect("watch token")
+        .to_string();
+
+    // Watch reads and health names its role.
+    let response = request_with_token("GET", "/api/session", server.port, Some(&watch_token), "");
+    assert_eq!(status_line(&response), 200, "watch may read: {response}");
+    let response = request_with_token("GET", "/api/health", server.port, Some(&watch_token), "");
+    let health = json_body(&response);
+    assert_eq!(health["auth"]["role"], "watch", "health: {health}");
+    assert_eq!(health["auth"]["via"], "device");
+
+    // Watch mutations are 403; the owner token still drives.
+    let response = request_with_token(
+        "POST",
+        "/api/pane/message",
+        server.port,
+        Some(&watch_token),
+        r#"{"pane_id":"missing","text":"hi"}"#,
+    );
+    assert_eq!(
+        status_line(&response),
+        403,
+        "watch mutation refused: {response}"
+    );
+    let response = request_with_token(
+        "PUT",
+        "/api/preferences",
+        server.port,
+        owner,
+        r#"{"settings":{"theme":"dark"}}"#,
+    );
+    assert_eq!(
+        status_line(&response),
+        200,
+        "owner still writes: {response}"
+    );
+
+    // A watch token may still open the read-only WebSocket subscription.
+    let response = ws_handshake(
+        "/ws",
+        server.port,
+        &format!("Authorization: Bearer {watch_token}\r\n"),
+    );
+    assert!(
+        response.contains("101") || response.contains("Switching Protocols"),
+        "watch ws subscribes: {response}"
     );
 }

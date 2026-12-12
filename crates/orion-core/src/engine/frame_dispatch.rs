@@ -91,11 +91,20 @@ impl FrameDispatch {
                     .get("mode")
                     .and_then(Value::as_str)
                     .unwrap_or("interact");
-                if let Some(connection) = connection {
-                    self.connections
-                        .set_role(connection, Role::parse(Some(mode)));
-                }
-                Ok(Some(json!({ "type": "role-ack", "mode": mode })))
+                let effective = match connection {
+                    // A transport-pinned role (a watch device locked to
+                    // Observe at connect) is not client-upgradable; the ack
+                    // names the role actually in effect.
+                    Some(connection) => self
+                        .connections
+                        .try_set_role_from_client(connection, Role::parse(Some(mode))),
+                    None => Role::parse(Some(mode)),
+                };
+                let effective_mode = match effective {
+                    Role::Observe => "observe",
+                    Role::Interact => "interact",
+                };
+                Ok(Some(json!({ "type": "role-ack", "mode": effective_mode })))
             }
             "presence" => {
                 if let Some(connection) = connection {
@@ -173,11 +182,15 @@ impl FrameDispatch {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "http has no path".to_string())?;
                 let body = request.get("body").cloned().unwrap_or(Value::Null);
-                let mutating = !matches!(
-                    method.to_ascii_uppercase().as_str(),
-                    "GET" | "HEAD" | "OPTIONS"
-                );
-                if mutating && path.starts_with("/api/git/") {
+                let mutating = !crate::engine::auth::is_safe_method(method);
+                // An Observe connection (including a watch device's locked
+                // connection) is read-only over the http envelope too, not
+                // only for git: credential-exchange routes stay exempt.
+                if mutating
+                    && !crate::engine::auth::watch_exempt_route(
+                        path.split('?').next().unwrap_or(path),
+                    )
+                {
                     self.connections.require_interact(connection)?;
                 }
                 let (status, body) = (self.http)(method, path, &body);
@@ -382,6 +395,62 @@ mod tests {
     }
 
     #[test]
+    fn observe_http_mutations_never_reach_the_handler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink_calls = Arc::clone(&calls);
+        let connections = Arc::new(ConnectionRegistry::new());
+        let fd = FrameDispatch::new(
+            Arc::new(SessionState::new()),
+            Arc::clone(&connections),
+            Arc::new(move |_, _, _| {
+                sink_calls.fetch_add(1, Ordering::SeqCst);
+                (200, Value::Null)
+            }),
+        );
+        let conn = connections.connect(Arc::new(|_| {}));
+        connections.lock_role_observe(&conn);
+
+        // A locked watch connection cannot upgrade itself via a role frame.
+        let ack = fd
+            .dispatch_from(
+                Some(&conn),
+                &json!({ "type": "role", "mode": "interact" }),
+                "0.0.0",
+                1,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack["mode"], "observe", "the lock wins over the client");
+
+        let err = fd
+            .dispatch_from(
+                Some(&conn),
+                &json!({
+                    "type": "http",
+                    "method": "POST",
+                    "path": "/api/workspace/create",
+                    "body": {},
+                }),
+                "0.0.0",
+                1,
+            )
+            .expect_err("observe refuses every mutating http route");
+        assert_eq!(err, "read_only");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "handler never called");
+
+        fd.dispatch_from(
+            Some(&conn),
+            &json!({ "type": "http", "method": "GET", "path": "/api/session" }),
+            "0.0.0",
+            1,
+        )
+        .expect("read-only http route is allowed")
+        .expect("answer");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn git_routes_observe_refusal_never_calls_the_http_handler() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -397,7 +466,7 @@ mod tests {
             }),
         );
         let conn = connections.connect(Arc::new(|_| {}));
-        connections.set_role(&conn, Role::Observe);
+        connections.try_set_role_from_client(&conn, Role::Observe);
 
         let err = fd
             .dispatch_from(

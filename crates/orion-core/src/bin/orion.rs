@@ -438,7 +438,10 @@ async fn api_handler(
             .into_response();
     }
     let body = body.map(|value| value.0).unwrap_or(Value::Null);
-    let (status, body) = state.engine.http(method.as_str(), path, &body);
+    let (role, via) = resolve_caller(&state, &headers);
+    let (status, body) = state
+        .engine
+        .http_as(method.as_str(), path, &body, &role, &via);
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     // A raw-text body lets `/api/fs/file` hand the file itself to the viewer instead of JSON.
     if let Some(text) = body.get("__raw_text__").and_then(Value::as_str) {
@@ -477,6 +480,37 @@ async fn auth_handler(
     }
 }
 
+fn presented_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let header_map: std::collections::HashMap<String, String> = headers
+        .iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
+        .collect();
+    auth::presented_token(&header_map)
+}
+
+/// Resolves the caller's device role from its credential and records the
+/// authentication on the device (`last_seen_at`). The shared owner token
+/// keeps full drive access exactly as before; a paired device token carries
+/// its stored role; with no credential configured the caller is the local
+/// drive caller. Called once per HTTP request / WS connect / SSE connect —
+/// never per WS frame.
+fn resolve_caller(state: &AppState, headers: &axum::http::HeaderMap) -> (String, String) {
+    if let Some(presented) = presented_token(headers) {
+        if !state.token.is_empty() && auth::token_matches(&presented, &state.token) {
+            return ("drive".to_string(), "owner".to_string());
+        }
+        if let Some(role) = state.engine.touch_device(&presented) {
+            return (role, "device".to_string());
+        }
+    }
+    if state.token.is_empty() {
+        return ("drive".to_string(), "local".to_string());
+    }
+    // Unauthenticated callers only reach exempt routes (health, auth, pair);
+    // they keep the historical local/drive health answer.
+    ("drive".to_string(), "local".to_string())
+}
+
 fn unauthorized(state: &AppState, headers: &axum::http::HeaderMap, path: &str) -> bool {
     if state.token.is_empty() {
         return false;
@@ -485,11 +519,7 @@ fn unauthorized(state: &AppState, headers: &axum::http::HeaderMap, path: &str) -
     if !auth::requires_auth(route) {
         return false;
     }
-    let header_map: std::collections::HashMap<String, String> = headers
-        .iter()
-        .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_string())))
-        .collect();
-    match auth::presented_token(&header_map) {
+    match presented_token(headers) {
         Some(presented) => {
             !auth::token_matches(&presented, &state.token)
                 && !state.engine.device_authenticated(&presented)
@@ -509,6 +539,8 @@ async fn events_handler(
         )
             .into_response();
     }
+    // The SSE stream is read-only; resolving the caller records last_seen.
+    let _ = resolve_caller(&state, &headers);
     let (tx, rx) = mpsc::channel::<Value>(OUTBOUND_CAPACITY);
     let dead = Arc::new(AtomicBool::new(false));
     let (dead_tx, dead_rx) = std::sync::mpsc::channel::<()>();
@@ -578,16 +610,24 @@ async fn ws_handler(
         )
             .into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    // Resolving the caller touches the device (last_seen) once, at connect.
+    // A watch device's connection is pinned to Observe below, so it can
+    // subscribe and read but cannot drive input or mutating http frames.
+    let (role, _) = resolve_caller(&state, &headers);
+    let watch = role == "watch";
+    ws.on_upgrade(move |socket| handle_socket(socket, state, watch))
         .into_response()
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(socket: WebSocket, state: AppState, watch: bool) {
     let (tx, mut rx) = mpsc::channel::<Value>(OUTBOUND_CAPACITY);
     let dead = Arc::new(AtomicBool::new(false));
     let (dead_tx, dead_rx) = std::sync::mpsc::channel::<()>();
     let sink = outbound_sink(tx, dead, dead_tx, OUTBOUND_SEND_TIMEOUT);
     let connection = state.engine.connect(sink);
+    if watch {
+        state.engine.lock_connection_observe(&connection);
+    }
     let _reaper = spawn_reaper(
         dead_rx,
         state.engine.clone(),
@@ -656,6 +696,64 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         Store::at(dir)
+    }
+
+    #[test]
+    fn resolve_caller_classifies_owner_devices_and_local() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let engine = Engine::with_store(scratch_store("caller-role"));
+        let pair = |role: &str| {
+            let (_, issued) = engine.http("POST", "/api/devices/pair/start", &Value::Null);
+            let code = issued["code"].as_str().expect("code");
+            let (_, paired) = engine.http(
+                "POST",
+                "/api/devices/pair",
+                &json!({ "code": code, "label": "Phone", "role": role }),
+            );
+            paired["token"].as_str().expect("token").to_string()
+        };
+        let watch = pair("watch");
+        let drive = pair("drive");
+        let bearer = |token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                HeaderValue::from_str(&format!("Bearer {token}")).expect("header"),
+            );
+            headers
+        };
+
+        let state = AppState {
+            engine: engine.clone(),
+            token: "owner-secret".to_string(),
+        };
+        assert_eq!(
+            resolve_caller(&state, &bearer("owner-secret")),
+            ("drive".to_string(), "owner".to_string()),
+            "the shared owner token keeps drive access"
+        );
+        assert_eq!(
+            resolve_caller(&state, &bearer(&watch)),
+            ("watch".to_string(), "device".to_string())
+        );
+        assert_eq!(
+            resolve_caller(&state, &bearer(&drive)),
+            ("drive".to_string(), "device".to_string())
+        );
+        assert_eq!(
+            resolve_caller(&state, &HeaderMap::new()),
+            ("drive".to_string(), "local".to_string()),
+            "no credential falls back to the historical local answer"
+        );
+
+        let open = AppState {
+            engine,
+            token: String::new(),
+        };
+        assert_eq!(
+            resolve_caller(&open, &HeaderMap::new()),
+            ("drive".to_string(), "local".to_string())
+        );
     }
 
     #[test]

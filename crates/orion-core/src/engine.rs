@@ -254,10 +254,25 @@ impl Engine {
             .dispatch_from(connection, request, &self.version, PROTOCOL_VERSION)
     }
 
-    /// Runs one REST call. Both transports use it: the desktop shell's `http` envelope and,
-    /// from M2, the Axum gateway.
+    /// Runs one REST call as the local (drive) caller. Both transports use
+    /// it: the desktop shell's `http` envelope and, from M2, the Axum gateway.
     pub fn http(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
-        let result = self.routes.http(method, path, body);
+        self.http_as(method, path, body, "drive", "local")
+    }
+
+    /// Runs one REST call for a caller whose role the transport resolved
+    /// from its credential (`watch` read-only, `drive` full). The gateway
+    /// passes the presented token's role here; in-process/local callers use
+    /// [`Engine::http`] and keep today's drive semantics.
+    pub fn http_as(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        caller_role: &str,
+        via: &str,
+    ) -> (u16, Value) {
+        let result = self.routes.http_as(method, path, body, caller_role, via);
         // Handlers that changed the session structure need every client to repaint.
         let mutating = [
             "/api/workspace/create",
@@ -281,7 +296,7 @@ impl Engine {
             "/api/layout/ratio",
             "/api/pane/rename",
         ];
-        if mutating.iter().any(|prefix| path.starts_with(prefix)) {
+        if result.0 != 403 && mutating.iter().any(|prefix| path.starts_with(prefix)) {
             self.broadcast(json!({ "type": "session-changed" }));
         }
         result
@@ -294,6 +309,24 @@ impl Engine {
     /// Whether `token` belongs to a paired device (checked by the gateway's auth gate).
     pub fn device_authenticated(&self, token: &str) -> bool {
         self.devices.matches(token)
+    }
+
+    /// The role of the device `token` belongs to (`watch`/`drive`), if any.
+    pub fn device_role(&self, token: &str) -> Option<String> {
+        self.devices.role_for_token(token)
+    }
+
+    /// Records a successful device-token authentication (advances
+    /// `last_seen_at`) and returns the device's role. The gateway calls this
+    /// once per HTTP request and once per WebSocket connect.
+    pub fn touch_device(&self, token: &str) -> Option<String> {
+        self.devices.touch(token)
+    }
+
+    /// Pins a connection to Observe so its client's `role` frames cannot
+    /// upgrade it. The gateway applies this to `watch` device connections.
+    pub fn lock_connection_observe(&self, connection: &str) {
+        self.connections.lock_role_observe(connection);
     }
 
     /// Restores the workspaces saved by the last run.
@@ -480,6 +513,105 @@ mod tests {
         let (_, bridge) = engine.http("GET", "/api/health?scope=bridge", &Value::Null);
         assert_eq!(bridge["auth"]["authenticated"], true);
         assert_eq!(bridge["bridge_protocol"], PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn watch_callers_read_but_cannot_mutate_and_health_names_the_role() {
+        let engine = engine();
+        // Pair a watch and a drive device through the real routes.
+        let pair = |engine: &Engine, role: &str| {
+            let (_, issued) = engine.http("POST", "/api/devices/pair/start", &Value::Null);
+            let code = issued["code"].as_str().expect("pairing code");
+            let (status, paired) = engine.http_as(
+                "POST",
+                "/api/devices/pair",
+                &json!({ "code": code, "label": "Phone", "role": role }),
+                "watch",
+                "device",
+            );
+            assert_eq!(status, 200, "pairing exchange is watch-exempt: {paired}");
+            paired["token"].as_str().expect("device token").to_string()
+        };
+        let watch_token = pair(&engine, "watch");
+        let drive_token = pair(&engine, "drive");
+        assert_eq!(engine.device_role(&watch_token).as_deref(), Some("watch"));
+
+        // Health reports the caller's actual role.
+        let (status, health) =
+            engine.http_as("GET", "/api/health", &Value::Null, "watch", "device");
+        assert_eq!(status, 200);
+        assert_eq!(health["auth"]["role"], "watch");
+        assert_eq!(health["auth"]["via"], "device");
+        let (_, owner_health) =
+            engine.http_as("GET", "/api/health", &Value::Null, "drive", "owner");
+        assert_eq!(owner_health["auth"]["role"], "drive");
+
+        // Watch reads, but every mutation is 403 before a handler runs.
+        let (status, _) = engine.http_as("GET", "/api/session", &Value::Null, "watch", "device");
+        assert_eq!(status, 200);
+        for (method, path) in [
+            ("POST", "/api/pane/message"),
+            ("PUT", "/api/preferences"),
+            ("POST", "/api/devices/pair/start"),
+            ("DELETE", "/api/devices/some-id"),
+        ] {
+            let (status, body) = engine.http_as(method, path, &json!({}), "watch", "device");
+            assert_eq!(status, 403, "watch {method} {path}: {body}");
+            assert_eq!(body["error"]["code"], "forbidden");
+        }
+
+        // Drive and the local/owner caller keep full access.
+        let (status, _) = engine.http_as(
+            "PUT",
+            "/api/preferences",
+            &json!({ "settings": { "theme": "dark" } }),
+            "drive",
+            "device",
+        );
+        assert_eq!(status, 200, "drive token may write");
+        let (status, _) = engine.http("GET", "/api/health", &Value::Null);
+        assert_eq!(status, 200);
+        let (_, local_health) = engine.http("GET", "/api/health", &Value::Null);
+        assert_eq!(local_health["auth"]["role"], "drive");
+        assert_eq!(local_health["auth"]["via"], "local");
+        // The pre-existing no-role entry point still refuses bad agents (not 403).
+        let (status, _) = engine.http("POST", "/api/workspace/create", &json!({}));
+        assert_eq!(status, 400);
+
+        // Successful device auth records last_seen_at.
+        let before = engine.http("GET", "/api/devices", &Value::Null).1;
+        let seen_before = before["devices"][0]["last_seen_at"]
+            .as_str()
+            .expect("last_seen")
+            .to_string();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(engine.touch_device(&watch_token).as_deref(), Some("watch"));
+        assert_eq!(engine.touch_device(&drive_token).as_deref(), Some("drive"));
+        let after = engine.http("GET", "/api/devices", &Value::Null).1;
+        for device in after["devices"].as_array().expect("devices") {
+            assert_ne!(device["last_seen_at"], seen_before, "last_seen_at advanced");
+        }
+        assert_eq!(engine.touch_device("wrong"), None);
+    }
+
+    #[test]
+    fn device_delete_accepts_the_real_id_segment() {
+        let engine = engine();
+        let (_, issued) = engine.http("POST", "/api/devices/pair/start", &Value::Null);
+        let code = issued["code"].as_str().expect("code");
+        let (_, paired) = engine.http(
+            "POST",
+            "/api/devices/pair",
+            &json!({ "code": code, "label": "Phone", "role": "watch" }),
+        );
+        let token = paired["token"].as_str().expect("token").to_string();
+        let id = paired["device"]["id"].as_str().expect("id").to_string();
+        let (status, _) = engine.http("DELETE", &format!("/api/devices/{id}"), &Value::Null);
+        assert_eq!(status, 204);
+        assert!(
+            !engine.device_authenticated(&token),
+            "revoked token no longer matches"
+        );
     }
 
     #[test]

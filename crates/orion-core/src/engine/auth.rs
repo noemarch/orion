@@ -78,6 +78,33 @@ pub fn requires_auth(path: &str) -> bool {
     path != "/api/health" && path != "/api/auth" && path != "/api/devices/pair"
 }
 
+/// Whether an HTTP method cannot change server state.
+pub fn is_safe_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    )
+}
+
+/// The mutating routes a `watch` device may still call: the credential
+/// exchange itself (`/api/auth`, `/api/devices/pair`). Starting a pairing
+/// (`/api/devices/pair/start`, `/api/devices/pairing-code`) is not exempt:
+/// a watch device must not mint a new (drive) device.
+pub fn watch_exempt_route(route: &str) -> bool {
+    matches!(route, "/api/auth" | "/api/devices/pair")
+}
+
+/// Whether a `watch` caller may make this request: safe methods always,
+/// mutating methods only on the exempt credential-exchange routes. The
+/// scope model is exactly this: watch = read, drive = read + write.
+pub fn watch_may(method: &str, path: &str) -> bool {
+    if is_safe_method(method) {
+        return true;
+    }
+    let route = path.split('?').next().unwrap_or(path);
+    watch_exempt_route(route)
+}
+
 /// The `Authorization: Bearer` or token-cookie credential, if any.
 pub fn presented_token(headers: &std::collections::HashMap<String, String>) -> Option<String> {
     if let Some(authorization) = headers.get("authorization") {
@@ -136,6 +163,23 @@ mod tests {
             Some("abc")
         );
         assert_eq!(cookies.get("other").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn watch_may_read_but_not_mutate_except_credential_exchange() {
+        assert!(is_safe_method("GET"));
+        assert!(is_safe_method("head"));
+        assert!(!is_safe_method("POST"));
+        assert!(watch_may("GET", "/api/session"));
+        assert!(watch_may("GET", "/api/pane/read?pane_id=x"));
+        assert!(!watch_may("POST", "/api/pane/message"));
+        assert!(!watch_may("PUT", "/api/preferences"));
+        assert!(!watch_may("PATCH", "/api/machines"));
+        assert!(!watch_may("DELETE", "/api/devices/:id?id=x"));
+        assert!(!watch_may("POST", "/api/devices/pair/start"));
+        assert!(!watch_may("POST", "/api/devices/pairing-code"));
+        assert!(watch_may("POST", "/api/devices/pair"));
+        assert!(watch_may("POST", "/api/auth"));
     }
 
     #[test]

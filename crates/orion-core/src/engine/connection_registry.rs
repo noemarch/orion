@@ -21,6 +21,9 @@ use crate::engine::pane::{FrameSink, Role};
 pub(crate) struct Connection {
     sink: FrameSink,
     role: Role,
+    /// A transport-pinned role (a `watch` device's Observe) the client's own
+    /// `role` frame must not upgrade.
+    role_locked: bool,
     attached: HashSet<String>,
 }
 
@@ -51,6 +54,7 @@ impl ConnectionRegistry {
             Connection {
                 sink,
                 role: Role::Interact,
+                role_locked: false,
                 attached: HashSet::new(),
             },
         );
@@ -132,10 +136,26 @@ impl ConnectionRegistry {
         }
     }
 
-    /// Sets a connection's role (interact vs observe).
-    pub fn set_role(&self, connection: &str, role: Role) {
+    /// Pins a connection to Observe: subsequent client `role` frames cannot
+    /// upgrade it (see `try_set_role_from_client`).
+    pub fn lock_role_observe(&self, connection: &str) {
         if let Some(entry) = self.connections.lock().get_mut(connection) {
-            entry.role = role;
+            entry.role = Role::Observe;
+            entry.role_locked = true;
+        }
+    }
+
+    /// Applies a client-sent role unless the transport pinned the role.
+    /// Returns the role now in effect.
+    pub fn try_set_role_from_client(&self, connection: &str, role: Role) -> Role {
+        let mut connections = self.connections.lock();
+        match connections.get_mut(connection) {
+            Some(entry) if !entry.role_locked => {
+                entry.role = role;
+                entry.role
+            }
+            Some(entry) => entry.role,
+            None => role,
         }
     }
 
@@ -213,14 +233,35 @@ mod tests {
     fn role_gates_writes_for_observe_connections() {
         let registry = ConnectionRegistry::new();
         let id = registry.connect(std::sync::Arc::new(|_| {}));
-        registry.set_role(&id, Role::Observe);
+        registry.try_set_role_from_client(&id, Role::Observe);
         assert_eq!(
             registry.require_interact(Some(&id)).unwrap_err(),
             "read_only"
         );
         assert!(registry.require_interact(None).is_ok());
-        registry.set_role(&id, Role::Interact);
+        registry.try_set_role_from_client(&id, Role::Interact);
         assert!(registry.require_interact(Some(&id)).is_ok());
+    }
+
+    #[test]
+    fn a_locked_observe_role_cannot_be_upgraded_by_the_client() {
+        let registry = ConnectionRegistry::new();
+        let id = registry.connect(std::sync::Arc::new(|_| {}));
+        registry.lock_role_observe(&id);
+        assert_eq!(
+            registry.try_set_role_from_client(&id, Role::Interact),
+            Role::Observe
+        );
+        assert_eq!(
+            registry.require_interact(Some(&id)).unwrap_err(),
+            "read_only"
+        );
+        // An unlocked connection still follows its client's role frame.
+        let other = registry.connect(std::sync::Arc::new(|_| {}));
+        assert_eq!(
+            registry.try_set_role_from_client(&other, Role::Observe),
+            Role::Observe
+        );
     }
 
     #[test]

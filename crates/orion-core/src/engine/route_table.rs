@@ -93,10 +93,36 @@ impl RouteTable {
         })
     }
 
-    /// Handles one REST call end to end.
+    /// Handles one REST call end to end as the local (drive) caller.
     pub fn http(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        self.http_as(method, path, body, "drive", "local")
+    }
+
+    /// Handles one REST call for a caller whose role the transport resolved
+    /// (`watch` = read-only, `drive` = read + write; see `auth::watch_may`).
+    /// A watch mutation is refused here — before any handler runs — so the
+    /// gateway and every other transport share one enforcement point.
+    /// `via` is transport provenance for the health answer (`local`,
+    /// `owner`, or `device`), never a credential.
+    pub fn http_as(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        caller_role: &str,
+        via: &str,
+    ) -> (u16, Value) {
         let (route, query) = split_path(path);
         let method = method.to_ascii_uppercase();
+        if caller_role == "watch" && !crate::engine::auth::watch_may(&method, &route) {
+            return api_error(
+                403,
+                "forbidden",
+                "This watch device is read-only; mutating requests require a drive device or the owner token.",
+            );
+        }
+        let caller_role = caller_role.to_string();
+        let via = via.to_string();
         let result = match (method.as_str(), route.as_str()) {
             ("GET", "/api/health") => match query.get("scope").map(String::as_str) {
                 Some("bridge") => Ok((
@@ -106,8 +132,8 @@ impl RouteTable {
                         "auth": {
                             "required": false,
                             "authenticated": true,
-                            "via": "local",
-                            "role": "drive",
+                            "via": via,
+                            "role": caller_role,
                         },
                         "bridge_protocol": PROTOCOL_VERSION,
                     }),
@@ -124,8 +150,8 @@ impl RouteTable {
                         "auth": {
                             "required": false,
                             "authenticated": true,
-                            "via": "local",
-                            "role": "drive",
+                            "via": via,
+                            "role": caller_role,
                         },
                     }),
                 )),
@@ -248,6 +274,15 @@ impl RouteTable {
                     Some(id) => id,
                     None => return api_error(400, "invalid_request", "device id is required."),
                 };
+                self.device_delete(id).ok();
+                Ok((204, Value::Null))
+            }
+            // The RESTful spelling of device revoke; the literal `:id` route
+            // above is kept for clients that already use it.
+            ("DELETE", path)
+                if path.starts_with("/api/devices/") && path.len() > "/api/devices/".len() =>
+            {
+                let id = path.strip_prefix("/api/devices/").unwrap_or(path);
                 self.device_delete(id).ok();
                 Ok((204, Value::Null))
             }
@@ -1391,21 +1426,15 @@ impl RouteTable {
     }
 
     fn device_delete(&self, device_id: &str) -> std::result::Result<(), (u16, Value)> {
-        let devices = self.devices.devices_vec();
-        let before = devices.len();
-        if before == devices.iter().filter(|d| d.id != device_id).count() {
-            return Err(api_error(
+        if self.devices.remove(device_id) {
+            Ok(())
+        } else {
+            Err(api_error(
                 404,
                 "device_not_found",
                 "That device is not paired.",
-            ));
+            ))
         }
-        let remaining = devices
-            .into_iter()
-            .filter(|d| d.id != device_id)
-            .collect::<Vec<_>>();
-        self.devices.save_devices(remaining);
-        Ok(())
     }
 
     fn setup_start(&self, _body: &Value) -> std::result::Result<(u16, Value), (u16, Value)> {

@@ -160,13 +160,49 @@ impl DeviceStore {
 
     /// Whether `token` belongs to a paired device.
     pub fn matches(&self, token: &str) -> bool {
+        self.role_for_token(token).is_some()
+    }
+
+    /// The role (`watch` or `drive`) of the device `token` belongs to, if any.
+    /// Constant-time over every stored hash so the list length leaks nothing.
+    pub fn role_for_token(&self, token: &str) -> Option<String> {
         let hash = hash(token);
         let devices = self.devices.lock();
-        // Constant-time over every stored hash so the list length leaks nothing.
-        devices.iter().any(|device| {
+        devices
+            .iter()
+            .find(|device| {
+                device.token_hash.len() == hash.len()
+                    && bool::from(device.token_hash.as_bytes().ct_eq(hash.as_bytes()))
+            })
+            .map(|device| device.role.clone())
+    }
+
+    /// Records a successful authentication: advances `last_seen_at` for the
+    /// device `token` belongs to and returns its role. Callers invoke this
+    /// once per HTTP request / WebSocket connect, never per WS frame.
+    pub fn touch(&self, token: &str) -> Option<String> {
+        let hash = hash(token);
+        let mut devices = self.devices.lock();
+        let device = devices.iter_mut().find(|device| {
             device.token_hash.len() == hash.len()
                 && bool::from(device.token_hash.as_bytes().ct_eq(hash.as_bytes()))
-        })
+        })?;
+        device.last_seen_at = Some(chrono::Utc::now().to_rfc3339());
+        let role = device.role.clone();
+        self.save(&devices);
+        Some(role)
+    }
+
+    /// Revokes (removes) one device by id. Returns whether it was paired.
+    pub fn remove(&self, device_id: &str) -> bool {
+        let mut devices = self.devices.lock();
+        let before = devices.len();
+        devices.retain(|device| device.id != device_id);
+        if devices.len() == before {
+            return false;
+        }
+        self.save(&devices);
+        true
     }
 }
 
@@ -224,6 +260,40 @@ mod tests {
         assert!(!devices.matches("wrong"));
         let listed = devices.list();
         assert_eq!(listed["devices"].as_array().expect("devices").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn role_lookup_touch_and_remove_follow_the_token() {
+        let dir = std::env::temp_dir().join(format!("orion-devices-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let store = Store::at(dir.clone());
+        let devices = DeviceStore::new(&store);
+        let code = devices.new_pairing_code()["code"]
+            .as_str()
+            .expect("code")
+            .to_string();
+        let paired = devices.pair(&code, "Phone", "watch").expect("pairs");
+        let token = paired["token"].as_str().expect("token").to_string();
+        let id = paired["device"]["id"].as_str().expect("id").to_string();
+        assert_eq!(devices.role_for_token(&token).as_deref(), Some("watch"));
+        assert_eq!(devices.role_for_token("wrong"), None);
+
+        // touch advances a stale last_seen_at.
+        let mut stale = devices.devices_vec();
+        stale[0].last_seen_at = Some("2000-01-01T00:00:00+00:00".to_string());
+        devices.save_devices(stale);
+        assert_eq!(devices.touch(&token).as_deref(), Some("watch"));
+        let seen = devices.list()["devices"][0]["last_seen_at"]
+            .as_str()
+            .expect("last_seen")
+            .to_string();
+        assert_ne!(seen, "2000-01-01T00:00:00+00:00", "last_seen advanced");
+        assert_eq!(devices.touch("wrong"), None);
+
+        assert!(devices.remove(&id));
+        assert!(!devices.matches(&token));
+        assert!(!devices.remove(&id), "second revoke is a no-op miss");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
