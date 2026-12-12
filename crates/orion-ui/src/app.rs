@@ -1475,6 +1475,18 @@ impl OrionApp {
         });
     }
 
+    /// Clear the cached usage figures and re-run the existing refresh path,
+    /// which re-issues the same usage read. Shared by the refresh button and
+    /// the taller hit container wrapped around it in the status bar.
+    fn invalidate_cached_usage(&mut self, cx: &mut Context<Self>) {
+        self.cached_usage = None;
+        self.cached_usage_aria = None;
+        self.cached_usage_windows = None;
+        self.cached_usage_quota_percent = None;
+        self.refresh_shell_cache(cx);
+        cx.notify();
+    }
+
     fn render_global_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
         let dot = if self.cached_working_agents > 0 {
@@ -1584,27 +1596,65 @@ impl OrionApp {
                     .child(usage_text),
             )
             .child(
-                // The bar is 24px tall, so the refresh glyph's hit area is
-                // 24px — as large as the bar allows without growing it.
-                // It clears the cached figures and re-runs the existing
-                // refresh path, which re-issues the same usage read.
-                Button::new("global-status-refresh")
-                    .icon(IconName::RefreshCw)
-                    .ghost()
-                    .xsmall()
+                // The bar is 24px tall, so the refresh glyph's own hit area
+                // is 24px — below the 44px touch target. The button keeps
+                // its 24px visual size; a transparent 44px-tall container
+                // centred on it carries the same refresh action, so the
+                // clickable bounds meet TOUCH_TARGET_PX without growing the
+                // bar. The container overflows only vertically (10px above
+                // and below the bar, the button's own 24px width), so it
+                // cannot steal clicks from the horizontally adjacent status
+                // segments, and no ancestor clips it: GPUI masks children
+                // only when overflow is not visible, and neither this bar
+                // nor the root sets overflow. This mirrors the splitter hit
+                // areas in `diff_view`/`files_view`.
+                div()
+                    .relative()
+                    .w(px(24.0))
                     .h(px(24.0))
-                    .min_h(px(24.0))
-                    .min_w(px(24.0))
-                    .accessibility_label("Refresh usage")
-                    .tooltip("Refresh usage")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cached_usage = None;
-                        this.cached_usage_aria = None;
-                        this.cached_usage_windows = None;
-                        this.cached_usage_quota_percent = None;
-                        this.refresh_shell_cache(cx);
-                        cx.notify();
-                    })),
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("global-status-refresh-hit-area")
+                            .test_support()
+                            .absolute()
+                            .top(px(-(TOUCH_TARGET_PX - 24.0) / 2.0))
+                            .left_0()
+                            .w(px(24.0))
+                            .h(px(TOUCH_TARGET_PX))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.invalidate_cached_usage(cx);
+                                // Keep the click from also reaching whatever
+                                // owns the strip above the bar.
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                Button::new("global-status-refresh")
+                                    .icon(IconName::RefreshCw)
+                                    .ghost()
+                                    .xsmall()
+                                    .h(px(24.0))
+                                    .min_h(px(24.0))
+                                    .min_w(px(24.0))
+                                    .accessibility_label("Refresh usage")
+                                    .tooltip("Refresh usage")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.invalidate_cached_usage(cx);
+                                        // The hit container carries the same
+                                        // action for clicks in its overflow
+                                        // strips; stop here so a click on the
+                                        // glyph itself refreshes only once.
+                                        cx.stop_propagation();
+                                    })),
+                            ),
+                    ),
             )
             .child(format!("Orion {}", env!("CARGO_PKG_VERSION")))
     }
@@ -4298,6 +4348,115 @@ mod tests {
                     .is_none())
                     .expect("the window"),
                 "Source Control mode does not mount the transcript"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn status_bar_refresh_hit_area_is_44px_tall_without_growing_the_bar(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let fixture = Arc::new(ShellFixture::new());
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            let bar_height = cx
+                .update_window(handle, |_, window, _| {
+                    f32::from(
+                        window
+                            .try_find("global-status-bar")
+                            .unwrap_or_else(|| panic!("the status bar is rendered"))
+                            .bounds()
+                            .size
+                            .height,
+                    )
+                })
+                .expect("the window");
+            assert_eq!(bar_height, 24.0, "the status bar stays 24px tall");
+
+            let hit_size = cx
+                .update_window(handle, |_, window, _| {
+                    window
+                        .try_find("global-status-refresh-hit-area")
+                        .unwrap_or_else(|| panic!("the refresh hit area is rendered"))
+                        .bounds()
+                        .size
+                })
+                .expect("the window");
+            assert_eq!(
+                f32::from(hit_size.height),
+                TOUCH_TARGET_PX,
+                "the refresh hit area is 44px tall"
+            );
+            assert_eq!(
+                f32::from(hit_size.width),
+                24.0,
+                "the hit area grows vertically only, never sideways"
+            );
+
+            let button_height = cx
+                .update_window(handle, |_, window, _| {
+                    f32::from(
+                        window
+                            .try_find("global-status-refresh")
+                            .unwrap_or_else(|| panic!("the refresh button is rendered"))
+                            .bounds()
+                            .size
+                            .height,
+                    )
+                })
+                .expect("the window");
+            assert_eq!(
+                button_height, 24.0,
+                "the refresh glyph itself stays 24px tall"
+            );
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Refresh usage")
+                    .is_some())
+                    .expect("the window"),
+                "the refresh button keeps its accessible name"
+            );
+
+            // A click in the strip above the bar, outside the 24px glyph,
+            // still refreshes: seed a stale figure the handler must clear.
+            cx.update(|app| {
+                root.update(app, |app, _cx| {
+                    app.cached_usage = Some("stale figure".to_string());
+                });
+            });
+            let _ = cx.update_window(handle, |_, window, cx| {
+                window.click_at(
+                    "global-status-refresh-hit-area",
+                    point(px(12.0), px(5.0)),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            assert_ne!(
+                cx.update(|app| root.read(app).cached_usage.clone()),
+                Some("stale figure".to_string()),
+                "a click above the bar reached the refresh action"
+            );
+
+            // And a click on the glyph itself still refreshes exactly as before.
+            cx.update(|app| {
+                root.update(app, |app, _cx| {
+                    app.cached_usage = Some("stale figure".to_string());
+                });
+            });
+            let _ = cx.update_window(handle, |_, window, cx| {
+                window.click("global-status-refresh", cx)
+            });
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            assert_ne!(
+                cx.update(|app| root.read(app).cached_usage.clone()),
+                Some("stale figure".to_string()),
+                "a click on the glyph itself still reached the refresh action"
             );
         }
     );
