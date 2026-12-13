@@ -23,6 +23,7 @@ pub mod settings;
 pub mod shell_model;
 pub mod shell_picker;
 pub mod sidebar;
+pub mod snapshots;
 pub mod source_control;
 pub mod source_control_entities;
 pub mod sprites;

@@ -87,6 +87,9 @@ pub struct OrionApp {
     /// scroll survive a hide/show cycle. Distinct from the narrow-width rail.
     sidebar_open: bool,
     settings: Entity<SettingsModal>,
+    /// Set when a snapshot chip was attached; render best-effort activates
+    /// the GPUI window (Windows focus-stealing prevention may refuse).
+    snapshot_activate: bool,
     new_workspace: Entity<NewWorkspaceModal>,
     shell_picker: Entity<ShellPickerModal>,
     /// The runtime the shell talks to: the engine in this process, or one in
@@ -601,6 +604,55 @@ impl OrionApp {
         Self::with_runtime(window, cx, engine, notice)
     }
 
+    /// Polls the SnapShots service channel on the background executor and
+    /// attaches each capture as a Snapshot chip to the focused pane's chat
+    /// composer, then best-effort brings Orion to the front. With no focused
+    /// pane the capture is a no-op.
+    #[cfg(windows)]
+    fn start_snapshot_drain(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let pending = crate::snapshots::take_pending();
+            if pending.is_empty() {
+                continue;
+            }
+            for png in pending {
+                let dir = default_data_dir().join("attachments");
+                // The save touches disk, so do it off the UI thread.
+                let saved = cx
+                    .background_executor()
+                    .spawn(async move {
+                        orion_core::engine::composer::save_clipboard_image(
+                            &dir,
+                            "png",
+                            &png,
+                            orion_core::engine::composer::image_content_id(&png),
+                        )
+                    })
+                    .await;
+                if let Ok(path) = saved {
+                    let _ = this.update(cx, |this, cx| {
+                        this.chat_view.update(cx, |chat, cx| {
+                            chat.composer().update(cx, |composer, _| {
+                                composer.model_mut().attach_snapshot_path(path.clone());
+                            });
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+            // Bring-front is best-effort: flag it for render, where the
+            // GPUI window is available. Windows may refuse focus stealing.
+            let _ = this.update(cx, |this, cx| {
+                this.snapshot_activate = true;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Build the shell around a chosen runtime. `new` connects the real one;
     /// tests pass a fake so the status counts and transcript are driven without
     /// a daemon.
@@ -644,6 +696,7 @@ impl OrionApp {
             right_column_mode: RightColumnMode::default(),
             sidebar_open: true,
             settings,
+            snapshot_activate: false,
             new_workspace,
             shell_picker,
             engine,
@@ -683,6 +736,19 @@ impl OrionApp {
             cached_usage: None,
             cached_usage_aria: None,
         };
+
+        // Apply the persisted Snapshots preference at launch: the service
+        // runs only while the setting is enabled (default off).
+        #[cfg(windows)]
+        {
+            let (status, body) = app.engine.http("GET", "/api/preferences", &Value::Null);
+            if status == 200 {
+                let effective = orion_core::preferences::effective(&body, None);
+                crate::snapshots::set_enabled(Preferences::from_settings(&effective).snapshots);
+            }
+        }
+        #[cfg(windows)]
+        app.start_snapshot_drain(cx);
 
         // Lifecycle clicks are events, so the shell re-renders at once instead
         // of waiting for the next sidebar poll.
@@ -2529,6 +2595,11 @@ fn format_usage_label_with_windows(
 
 impl Render for OrionApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        if self.snapshot_activate {
+            self.snapshot_activate = false;
+            window.activate_window();
+        }
         let window_w = f32::from(window.bounds().size.width);
         let layout = ShellLayout::for_width_with_preference(
             window_w,

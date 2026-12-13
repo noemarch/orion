@@ -27,6 +27,20 @@ pub const MAX_ATTACHMENTS: usize = 100;
 /// The most bytes a pasted clipboard image may carry before it is written.
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
+/// The id a clipboard image's bytes hash to: FNV-1a 64.
+///
+/// This is a naming/dedupe id, not a security hash: it is deterministic, so
+/// the same bytes always share one id.
+pub fn image_content_id(bytes: &[u8]) -> u64 {
+    // FNV-1a 64.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Writes clipboard image bytes under `dir` and returns the saved path.
 ///
 /// The file name is `image-{id:016x}.{ext}`, where `ext` is the lowercased
@@ -634,5 +648,25 @@ mod tests {
         assert_eq!(second, fixture.dir.join("image-0000000000000009-1.png"));
         assert_eq!(std::fs::read(&first).expect("read"), b"one");
         assert_eq!(std::fs::read(&second).expect("read"), b"two-two");
+    }
+
+    #[test]
+    fn image_content_id_is_deterministic_for_same_bytes() {
+        assert_eq!(
+            image_content_id(b"same bytes"),
+            image_content_id(b"same bytes")
+        );
+    }
+
+    #[test]
+    fn image_content_id_distinguishes_different_bytes() {
+        assert_ne!(image_content_id(b"one"), image_content_id(b"two"));
+        assert_ne!(image_content_id(b"a"), image_content_id(b"b"));
+    }
+
+    #[test]
+    fn image_content_id_of_empty_input_does_not_panic() {
+        let empty: &[u8] = &[];
+        assert_eq!(image_content_id(empty), image_content_id(empty));
     }
 }

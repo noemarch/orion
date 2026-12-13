@@ -407,6 +407,9 @@ pub struct Preferences {
     pub shell_path: String,
     pub window_bounds: Option<WindowGeometry>,
     pub sidebar_width: f32,
+    /// The SnapShots feature: on Windows, the both-Shift shortcut captures
+    /// the focused window as a snapshot. Default off.
+    pub snapshots: bool,
 }
 
 impl Default for Preferences {
@@ -427,6 +430,7 @@ impl Default for Preferences {
             shell_path: String::new(),
             window_bounds: None,
             sidebar_width: SIDEBAR_WIDTH_WIDE_PX,
+            snapshots: false,
         }
     }
 }
@@ -467,6 +471,7 @@ impl Preferences {
                 })
             }),
             "sidebarWidth": self.sidebar_width,
+            "snapshots": self.snapshots,
         })
     }
 
@@ -547,6 +552,10 @@ impl Preferences {
         let sidebar_width = finite_number(settings.get("sidebarWidth"))
             .map(|width| width.clamp(SIDEBAR_WIDTH_MIN_PX, SIDEBAR_WIDTH_MAX_PX))
             .unwrap_or(defaults.sidebar_width);
+        let snapshots = settings
+            .get("snapshots")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.snapshots);
         Self {
             theme,
             density,
@@ -561,6 +570,7 @@ impl Preferences {
             shell_path,
             window_bounds,
             sidebar_width,
+            snapshots,
         }
     }
 }
@@ -1044,6 +1054,19 @@ impl Render for SettingsModal {
                         },
                     ),
                 ),
+                #[cfg(windows)]
+                SettingItem::new(
+                    "Snapshots",
+                    SettingField::<bool>::switch(
+                        |cx: &App| cx.global::<SettingsStore>().prefs.snapshots,
+                        |value: bool, cx: &mut App| {
+                            cx.global_mut::<SettingsStore>().prefs.snapshots = value;
+                            crate::snapshots::set_enabled(value);
+                            save_prefs(cx);
+                        },
+                    ),
+                )
+                .description("Windows: the both-Shift shortcut captures the focused window"),
             ])]);
 
         let key_bar_page = SettingPage::new("Key bar")
@@ -1992,14 +2015,25 @@ mod tests {
                 "keyBarExtras",
                 "shellPath",
                 "sidebarWidth",
+                "snapshots",
                 "terminalFont",
                 "terminalFontSize",
                 "theme",
                 "uiFontSize",
                 "windowBounds",
             ],
-            "the thirteen persisted keys are unchanged"
+            "the fourteen persisted keys are unchanged"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn snapshots_preference_defaults_off() {
+        assert!(
+            !Preferences::default().snapshots,
+            "Snapshots is off by default"
+        );
+        let prefs = Preferences::from_settings(&serde_json::json!({}));
+        assert!(!prefs.snapshots, "an absent snapshots key stays off");
     }
 
     #[::core::prelude::v1::test]

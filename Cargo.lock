@@ -5548,6 +5548,7 @@ dependencies = [
  "chrono",
  "flume 0.11.1",
  "gpui-kit",
+ "image",
  "orion-core",
  "portable-pty",
  "pulldown-cmark",
@@ -5556,6 +5557,7 @@ dependencies = [
  "similar",
  "tokio",
  "tracing",
+ "windows-capture",
  "windows-sys 0.59.0",
 ]
 

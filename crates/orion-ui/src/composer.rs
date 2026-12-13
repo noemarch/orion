@@ -245,12 +245,14 @@ impl ComposerModel {
     }
 
     /// Attaches an already-saved local image file as a normal file chip.
-    fn attach_saved_image_path(&mut self, path: std::path::PathBuf) {
+    /// `label` is the chip's visible text: "Pasted image" for clipboard
+    /// pastes, "Snapshot" for snapshots.
+    fn attach_saved_image_path(&mut self, path: std::path::PathBuf, label: &str) {
         self.add_attachment(Attachment {
             kind: orion_core::engine::composer::AttachmentKind::File,
             path: Some(path.display().to_string()),
             id: None,
-            label: "Pasted image".to_string(),
+            label: label.to_string(),
         });
     }
 
@@ -265,7 +267,30 @@ impl ComposerModel {
         id: u64,
     ) -> std::io::Result<std::path::PathBuf> {
         let path = save_clipboard_image(dir, extension, bytes, id)?;
-        self.attach_saved_image_path(path.clone());
+        self.attach_saved_image_path(path.clone(), "Pasted image");
+        Ok(path)
+    }
+
+    /// Attaches an already-saved snapshot file as a normal chip labeled
+    /// "Snapshot". Used by the app drain after the save lands on a
+    /// background executor.
+    pub fn attach_snapshot_path(&mut self, path: std::path::PathBuf) {
+        self.attach_saved_image_path(path, "Snapshot");
+    }
+
+    /// Saves snapshot PNG bytes under `dir` and attaches the resulting file
+    /// as a normal chip labeled "Snapshot". The id is the deterministic
+    /// content hash, so a second identical capture reuses the same file and
+    /// the duplicate is dropped by the chip dedupe. The file is local data
+    /// only; nothing is uploaded or logged.
+    pub fn attach_snapshot_image(
+        &mut self,
+        dir: &std::path::Path,
+        bytes: &[u8],
+    ) -> std::io::Result<std::path::PathBuf> {
+        let id = orion_core::engine::composer::image_content_id(bytes);
+        let path = save_clipboard_image(dir, "png", bytes, id)?;
+        self.attach_snapshot_path(path.clone());
         Ok(path)
     }
 
@@ -846,6 +871,12 @@ impl Composer {
         &self.model
     }
 
+    /// Mutable access to the state behind the box, for local affordances
+    /// such as attaching a snapshot chip.
+    pub fn model_mut(&mut self) -> &mut ComposerModel {
+        &mut self.model
+    }
+
     /// Set the models the picker lists. Local UI state only.
     pub fn set_model_options(&mut self, options: Vec<ModelOption>) {
         self.model.set_model_options(options);
@@ -944,7 +975,7 @@ impl Composer {
                                     .await;
                                 let _ = this.update(cx, |this, cx| {
                                     if let Ok(path) = saved {
-                                        this.model.attach_saved_image_path(path);
+                                        this.model.attach_saved_image_path(path, "Pasted image");
                                         cx.notify();
                                     }
                                     // On failure no chip is added and nothing is logged.
@@ -2500,6 +2531,65 @@ mod tests {
         assert!(
             model.attachments().is_empty(),
             "chip is taken by the send request"
+        );
+    }
+
+    /// A minimal valid 1x1 RGBA PNG, so the snapshot tests can assert the
+    /// exact PNG bytes land on disk.
+    const SNAPSHOT_PNG: [u8; 70] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    #[::core::prelude::v1::test]
+    fn attach_snapshot_image_saves_png_bytes_and_labels_the_chip_snapshot() {
+        let fixture = ImageFixture::new();
+        let mut model = ComposerModel::new();
+        let path = model
+            .attach_snapshot_image(&fixture.dir, &SNAPSHOT_PNG)
+            .expect("attach");
+        assert_eq!(std::fs::read(&path).expect("read"), SNAPSHOT_PNG);
+        assert_eq!(model.attachments().len(), 1);
+        let attachment = &model.attachments()[0];
+        assert_eq!(
+            attachment.kind,
+            orion_core::engine::composer::AttachmentKind::File
+        );
+        assert_eq!(
+            attachment.path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+        assert_eq!(attachment.label, "Snapshot");
+        // The chip survives the send request.
+        let (text, attachments, delivery) = model
+            .begin_send_request()
+            .expect("snapshot chip makes the message sendable");
+        assert_eq!(text, "");
+        assert_eq!(delivery, Delivery::Queue);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].label, "Snapshot");
+        assert_eq!(
+            attachments[0].path.as_deref(),
+            Some(path.to_string_lossy().as_ref())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn attach_snapshot_image_second_identical_capture_dedupes() {
+        let fixture = ImageFixture::new();
+        let mut model = ComposerModel::new();
+        let first = model
+            .attach_snapshot_image(&fixture.dir, &SNAPSHOT_PNG)
+            .expect("first");
+        let second = model
+            .attach_snapshot_image(&fixture.dir, &SNAPSHOT_PNG)
+            .expect("second");
+        assert_eq!(first, second, "the same bytes reuse the same file");
+        assert_eq!(
+            model.attachments().len(),
+            1,
+            "a second identical capture adds no second chip"
         );
     }
 }
