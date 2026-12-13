@@ -165,6 +165,13 @@ pub struct ComposerModel {
     mention_options: Vec<MentionOption>,
     /// The `/` commands the pane's provider names, empty when none.
     command_options: Vec<CommandOption>,
+    /// Whether the voice dictation capture is currently active.
+    is_listening: bool,
+    /// Path to the Whisper model file (ggml or GGUF format). Empty when none
+    /// is selected; the mic affordance is disabled in this case.
+    model_path: String,
+    /// Whether the composer is blocked from accepting actions.
+    is_blocked: bool,
 }
 
 impl Default for ComposerModel {
@@ -208,6 +215,9 @@ impl ComposerModel {
             delivery: Delivery::Queue,
             mention_options: Vec::new(),
             command_options: Vec::new(),
+            is_listening: false,
+            model_path: String::new(),
+            is_blocked: false,
         }
     }
 
@@ -224,6 +234,32 @@ impl ComposerModel {
     /// The message the pending or failed send carries.
     pub fn sending(&self) -> Option<&str> {
         self.sending.as_deref()
+    }
+
+    /// Whether the voice dictation capture is currently active.
+    pub fn is_listening(&self) -> bool {
+        self.is_listening
+    }
+
+    /// Whether the composer is blocked from accepting actions.
+    pub fn is_blocked(&self) -> bool {
+        self.is_blocked
+    }
+
+    /// Whether the Whisper model path is empty (mic affordance disabled when empty).
+    pub fn is_model_path_empty(&self) -> bool {
+        self.model_path.is_empty()
+    }
+
+    /// Start voice dictation capture. Toggles recording on; if already listening,
+    /// this is a no-op.
+    pub fn start_listening(&mut self) {
+        self.is_listening = true;
+    }
+
+    /// Stop voice dictation capture. Sets listening to false.
+    pub fn stop_listening(&mut self) {
+        self.is_listening = false;
     }
 
     /// The chips attached to the next message, in the order they were added.
@@ -1525,6 +1561,38 @@ impl Composer {
             .text_size(px(theme.font_ui_secondary()))
             .text_color(theme.token_text_muted())
             .child(self.model_picker(cx, model_text));
+
+        let _mic = div()
+            .id("composer-affordance-mic")
+            .debug_selector(|| "composer-affordance-mic".to_string())
+            .test_support()
+            .aria_label("Voice dictation")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(TOUCH_TARGET_PX))
+            .min_w(px(TOUCH_TARGET_PX))
+            .child(
+                Button::new("composer-affordance-mic-button")
+                    .label(if self.model.is_listening() {
+                        "Listening…"
+                    } else {
+                        "Mic"
+                    })
+                    .primary()
+                    .disabled(
+                        self.model.is_listening()
+                            || self.model.is_blocked()
+                            || self.model.is_model_path_empty(),
+                    )
+                    .on_click(cx.listener(|this, _, _, _| {
+                        if this.model.is_listening() {
+                            this.model.stop_listening();
+                        } else {
+                            this.model.start_listening();
+                        }
+                    })),
+            );
 
         div()
             .id("composer-affordances")

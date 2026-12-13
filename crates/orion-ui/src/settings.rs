@@ -410,6 +410,10 @@ pub struct Preferences {
     /// The SnapShots feature: on Windows, the both-Shift shortcut captures
     /// the focused window as a snapshot. Default off.
     pub snapshots: bool,
+    /// Whether voice dictation is enabled. Default false.
+    pub voice_enabled: bool,
+    /// Path to a Whisper model file (ggml or GGUF format). Default empty.
+    pub voice_model_path: String,
 }
 
 impl Default for Preferences {
@@ -431,6 +435,8 @@ impl Default for Preferences {
             window_bounds: None,
             sidebar_width: SIDEBAR_WIDTH_WIDE_PX,
             snapshots: false,
+            voice_enabled: false,
+            voice_model_path: String::new(),
         }
     }
 }
@@ -472,6 +478,8 @@ impl Preferences {
             }),
             "sidebarWidth": self.sidebar_width,
             "snapshots": self.snapshots,
+            "voiceEnabled": self.voice_enabled,
+            "voiceModelPath": self.voice_model_path,
         })
     }
 
@@ -556,6 +564,15 @@ impl Preferences {
             .get("snapshots")
             .and_then(Value::as_bool)
             .unwrap_or(defaults.snapshots);
+        let voice_enabled = settings
+            .get("voiceEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(defaults.voice_enabled);
+        let voice_model_path = settings
+            .get("voiceModelPath")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_default();
         Self {
             theme,
             density,
@@ -571,6 +588,8 @@ impl Preferences {
             window_bounds,
             sidebar_width,
             snapshots,
+            voice_enabled,
+            voice_model_path,
         }
     }
 }
@@ -986,88 +1005,176 @@ impl Render for SettingsModal {
             .icon(IconName::Palette)
             .default_open(true)
             .resettable(false)
-            .groups([SettingGroup::new().title("Display").items([
-                SettingItem::new(
-                    "Theme",
-                    SettingField::<SharedString>::dropdown(
-                        vec![
-                            ("dark".into(), "Dark".into()),
-                            ("light".into(), "Light".into()),
-                        ],
-                        |cx: &App| cx.global::<SettingsStore>().prefs.theme.as_wire().into(),
-                        |value: SharedString, cx: &mut App| {
-                            cx.global_mut::<SettingsStore>().prefs.theme =
-                                ThemeMode::from_wire(&value);
-                            save_prefs(cx);
-                        },
+            .groups([
+                SettingGroup::new().title("Display").items([
+                    SettingItem::new(
+                        "Theme",
+                        SettingField::<SharedString>::dropdown(
+                            vec![
+                                ("dark".into(), "Dark".into()),
+                                ("light".into(), "Light".into()),
+                            ],
+                            |cx: &App| cx.global::<SettingsStore>().prefs.theme.as_wire().into(),
+                            |value: SharedString, cx: &mut App| {
+                                cx.global_mut::<SettingsStore>().prefs.theme =
+                                    ThemeMode::from_wire(&value);
+                                save_prefs(cx);
+                            },
+                        ),
                     ),
-                ),
-                SettingItem::new(
-                    "Interface size",
-                    SettingField::<SharedString>::dropdown(
-                        ui_size_options(cx.global::<SettingsStore>().prefs.ui_font_size),
-                        |cx: &App| ui_size_key(cx.global::<SettingsStore>().prefs.ui_font_size),
-                        |value: SharedString, cx: &mut App| {
-                            cx.global_mut::<SettingsStore>().prefs.ui_font_size =
-                                ui_size_from_key(&value);
-                            save_prefs(cx);
-                        },
+                    SettingItem::new(
+                        "Interface size",
+                        SettingField::<SharedString>::dropdown(
+                            ui_size_options(cx.global::<SettingsStore>().prefs.ui_font_size),
+                            |cx: &App| ui_size_key(cx.global::<SettingsStore>().prefs.ui_font_size),
+                            |value: SharedString, cx: &mut App| {
+                                cx.global_mut::<SettingsStore>().prefs.ui_font_size =
+                                    ui_size_from_key(&value);
+                                save_prefs(cx);
+                            },
+                        ),
                     ),
-                ),
-                SettingItem::new(
-                    "Sidebar width",
-                    SettingField::<SharedString>::dropdown(
-                        vec![
-                            ("264".into(), "Default (264 px)".into()),
-                            ("300".into(), "Wide (300 px)".into()),
-                            ("360".into(), "Extra wide (360 px)".into()),
-                            ("420".into(), "Maximum (420 px)".into()),
-                        ],
-                        |cx: &App| {
-                            SharedString::from(
-                                (cx.global::<SettingsStore>().prefs.sidebar_width.round() as u32)
-                                    .to_string(),
-                            )
-                        },
-                        |value: SharedString, cx: &mut App| {
-                            cx.global_mut::<SettingsStore>().prefs.sidebar_width = value
-                                .parse::<f32>()
-                                .unwrap_or(SIDEBAR_WIDTH_WIDE_PX)
-                                .clamp(SIDEBAR_WIDTH_MIN_PX, SIDEBAR_WIDTH_MAX_PX);
-                            save_prefs(cx);
-                        },
+                    SettingItem::new(
+                        "Sidebar width",
+                        SettingField::<SharedString>::dropdown(
+                            vec![
+                                ("264".into(), "Default (264 px)".into()),
+                                ("300".into(), "Wide (300 px)".into()),
+                                ("360".into(), "Extra wide (360 px)".into()),
+                                ("420".into(), "Maximum (420 px)".into()),
+                            ],
+                            |cx: &App| {
+                                SharedString::from(
+                                    (cx.global::<SettingsStore>().prefs.sidebar_width.round()
+                                        as u32)
+                                        .to_string(),
+                                )
+                            },
+                            |value: SharedString, cx: &mut App| {
+                                cx.global_mut::<SettingsStore>().prefs.sidebar_width = value
+                                    .parse::<f32>()
+                                    .unwrap_or(SIDEBAR_WIDTH_WIDE_PX)
+                                    .clamp(SIDEBAR_WIDTH_MIN_PX, SIDEBAR_WIDTH_MAX_PX);
+                                save_prefs(cx);
+                            },
+                        ),
+                    )
+                    .description("Width of the pane tree on wide windows"),
+                    SettingItem::new(
+                        "Density",
+                        SettingField::<SharedString>::dropdown(
+                            vec![
+                                ("comfortable".into(), "Comfortable".into()),
+                                ("compact".into(), "Compact".into()),
+                            ],
+                            |cx: &App| cx.global::<SettingsStore>().prefs.density.as_wire().into(),
+                            |value: SharedString, cx: &mut App| {
+                                cx.global_mut::<SettingsStore>().prefs.density =
+                                    Density::from_wire(&value);
+                                save_prefs(cx);
+                            },
+                        ),
                     ),
-                )
-                .description("Width of the pane tree on wide windows"),
-                SettingItem::new(
-                    "Density",
-                    SettingField::<SharedString>::dropdown(
-                        vec![
-                            ("comfortable".into(), "Comfortable".into()),
-                            ("compact".into(), "Compact".into()),
-                        ],
-                        |cx: &App| cx.global::<SettingsStore>().prefs.density.as_wire().into(),
-                        |value: SharedString, cx: &mut App| {
-                            cx.global_mut::<SettingsStore>().prefs.density =
-                                Density::from_wire(&value);
-                            save_prefs(cx);
-                        },
+                    #[cfg(windows)]
+                    SettingItem::new(
+                        "Snapshots",
+                        SettingField::<bool>::switch(
+                            |cx: &App| cx.global::<SettingsStore>().prefs.snapshots,
+                            |value: bool, cx: &mut App| {
+                                cx.global_mut::<SettingsStore>().prefs.snapshots = value;
+                                crate::snapshots::set_enabled(value);
+                                save_prefs(cx);
+                            },
+                        ),
                     ),
-                ),
-                #[cfg(windows)]
-                SettingItem::new(
-                    "Snapshots",
-                    SettingField::<bool>::switch(
-                        |cx: &App| cx.global::<SettingsStore>().prefs.snapshots,
-                        |value: bool, cx: &mut App| {
-                            cx.global_mut::<SettingsStore>().prefs.snapshots = value;
-                            crate::snapshots::set_enabled(value);
-                            save_prefs(cx);
-                        },
+                ]),
+                SettingGroup::new().title("Voice dictation").items([
+                    SettingItem::new(
+                        "Enable",
+                        SettingField::<bool>::switch(
+                            |cx: &App| cx.global::<SettingsStore>().prefs.voice_enabled,
+                            |value: bool, cx: &mut App| {
+                                cx.global_mut::<SettingsStore>().prefs.voice_enabled = value;
+                                save_prefs(cx);
+                            },
+                        ),
                     ),
-                )
-                .description("Windows: the both-Shift shortcut captures the focused window"),
-            ])]);
+                    SettingItem::new(
+                        "Model path",
+                        SettingField::<SharedString>::render(|_, window, cx| {
+                            let current =
+                                cx.global::<SettingsStore>().prefs.voice_model_path.clone();
+                            let state = window.use_keyed_state(
+                                SharedString::from("settings-voice-model-path-input"),
+                                cx,
+                                |window, cx| {
+                                    let input = cx.new(|cx| {
+                                        InputState::new(window, cx)
+                                            .default_value(&current)
+                                            .placeholder("Path to model file (ggml or GGUF)")
+                                    });
+                                    let subscription = cx.subscribe(
+                                        &input,
+                                        |_, input: Entity<InputState>, event: &InputEvent, cx| {
+                                            if matches!(event, InputEvent::Change) {
+                                                cx.global_mut::<SettingsStore>()
+                                                    .prefs
+                                                    .voice_model_path =
+                                                    input.read(cx).value().to_string();
+                                                save_prefs(cx);
+                                            }
+                                        },
+                                    );
+                                    (input, subscription)
+                                },
+                            );
+                            let (input, _) = state.read(cx);
+                            Input::new(input)
+                        }),
+                    ),
+                    #[cfg(windows)]
+                    SettingItem::new(
+                        "Choose file",
+                        SettingField::<SharedString>::render(|_, _, _cx| div()),
+                    ),
+                    SettingItem::new(
+                        "Download tiny",
+                        SettingField::<SharedString>::render(|_, _, _cx| {
+                            let button = Button::new("download-tiny")
+                                .label("Download tiny")
+                                .primary()
+                                .min_h(px(TOUCH_TARGET_PX))
+                                .min_w(px(TOUCH_TARGET_PX))
+                                .on_click(move |_, _, _cx| {
+                                    // Fire-and-forget download on button click
+                                    // Use std::thread to avoid lifetime issues
+                                    let _ = std::thread::spawn(move || {
+                                        let rt = tokio::runtime::Runtime::new().unwrap();
+                                        let _ = rt.block_on(download_whisper_model_tiny());
+                                    });
+                                });
+                            button.into_any_element()
+                        }),
+                    ),
+                    SettingItem::new(
+                        "Download base",
+                        SettingField::<SharedString>::render(|_, _, _cx| {
+                            let button = Button::new("download-base")
+                                .label("Download base")
+                                .primary()
+                                .min_h(px(TOUCH_TARGET_PX))
+                                .min_w(px(TOUCH_TARGET_PX))
+                                .on_click(move |_, _, _cx| {
+                                    let _ = std::thread::spawn(move || {
+                                        let rt = tokio::runtime::Runtime::new().unwrap();
+                                        let _ = rt.block_on(download_whisper_model_base());
+                                    });
+                                });
+                            button.into_any_element()
+                        }),
+                    ),
+                ]),
+            ]);
 
         let key_bar_page = SettingPage::new("Key bar")
             .icon(IconName::Keyboard)
@@ -1633,6 +1740,114 @@ impl Render for SettingsModal {
             )
     }
 }
+#[allow(dead_code)]
+async fn download_whisper_model_tiny() -> Result<(), String> {
+    let models_dir = orion_core::engine::store::default_data_dir().join("models");
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("Failed to create models dir: {e}"))?;
+    let part_path = models_dir.join("ggml-tiny.bin.part");
+    let final_path = models_dir.join("ggml-tiny.bin");
+    // Remove any existing partial file from a previous failed attempt.
+    let _ = std::fs::remove_file(&part_path);
+    // Remove any existing final file.
+    let _ = std::fs::remove_file(&final_path);
+    let client = reqwest::Client::new();
+    let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin";
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to start download: {e}"))?;
+    let total_size = response
+        .content_length()
+        .filter(|&c| c > 0)
+        .ok_or_else(|| "Unknown content length".to_string())?;
+    // Minimum sane size check (1 MiB).
+    if total_size < 1024 * 1024 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file is too small (possible HTML error page)".to_string());
+    }
+    // Save to .part file by reading bytes and writing.
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to download: {e}"))?;
+    let mut file =
+        std::fs::File::create(&part_path).map_err(|e| format!("Failed to create file: {e}"))?;
+    std::io::Write::write_all(&mut file, &bytes)
+        .map_err(|e| format!("Failed to write file: {e}"))?;
+    // Validate magic bytes.
+    let mut file = std::fs::File::open(&part_path).map_err(|_| "Failed to read downloaded file")?;
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let read = file
+        .read(&mut head)
+        .map_err(|_| "Failed to read file header")?;
+    if !matches!(&head[..read], b"ggml" | b"GGUF") {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file is not a valid Whisper model (bad magic bytes)".to_string());
+    }
+    // Rename .part to final.
+    std::fs::rename(&part_path, &final_path).map_err(|e| format!("Failed to rename file: {e}"))?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+async fn download_whisper_model_base() -> Result<(), String> {
+    let models_dir = orion_core::engine::store::default_data_dir().join("models");
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|e| format!("Failed to create models dir: {e}"))?;
+    let part_path = models_dir.join("ggml-base.bin.part");
+    let final_path = models_dir.join("ggml-base.bin");
+    // Remove any existing partial file from a previous failed attempt.
+    let _ = std::fs::remove_file(&part_path);
+    // Remove any existing final file.
+    let _ = std::fs::remove_file(&final_path);
+    let client = reqwest::Client::new();
+    let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to start download: {e}"))?;
+    let total_size = response
+        .content_length()
+        .filter(|&c| c > 0)
+        .ok_or_else(|| "Unknown content length".to_string())?;
+    // Minimum sane size check (1 MiB).
+    if total_size < 1024 * 1024 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file is too small (possible HTML error page)".to_string());
+    }
+    // Save to .part file by reading bytes and writing.
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed to download: {e}"))?;
+    let mut file =
+        std::fs::File::create(&part_path).map_err(|e| format!("Failed to create file: {e}"))?;
+    std::io::Write::write_all(&mut file, &bytes)
+        .map_err(|e| format!("Failed to write file: {e}"))?;
+    // Validate magic bytes.
+    let mut file = std::fs::File::open(&part_path).map_err(|_| "Failed to read downloaded file")?;
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let read = file
+        .read(&mut head)
+        .map_err(|_| "Failed to read file header")?;
+    if !matches!(&head[..read], b"ggml" | b"GGUF") {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file is not a valid Whisper model (bad magic bytes)".to_string());
+    }
+    // Rename .part to final.
+    std::fs::rename(&part_path, &final_path).map_err(|e| format!("Failed to rename file: {e}"))?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn default_models_dir() -> std::path::PathBuf {
+    orion_core::engine::store::default_data_dir().join("models")
+}
 
 #[cfg(test)]
 mod tests {
@@ -2020,9 +2235,11 @@ mod tests {
                 "terminalFontSize",
                 "theme",
                 "uiFontSize",
+                "voiceEnabled",
+                "voiceModelPath",
                 "windowBounds",
             ],
-            "the fourteen persisted keys are unchanged"
+            "the sixteen persisted keys are unchanged"
         );
     }
 

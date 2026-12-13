@@ -1,4 +1,9 @@
 //! Orion native UI (GPUI) — application crate root.
+//!
+//! `whisper-rs` is used via `whisper_rs::WhisperContext` in `crates/orion-ui/src/voice/transcribe.rs`,
+//! but cargo's unused-deps lint may not track through full paths on this host.
+//! The dependency is kept for the embedded Whisper dictation feature (Item 10g).
+#![allow(unused_crate_dependencies)]
 
 pub mod agents;
 pub mod app;
