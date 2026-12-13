@@ -86,8 +86,7 @@ is annotated `destructiveHint=true`; its gate is recorded in
 done: Ctrl+V clipboard images are saved once as local files under the app data attachments
 directory and attached as normal file chips (same path-backed send path, no new wire kind, no
 upload/telemetry); its gate is recorded in `docs/visual/2026-12-12-item10e-image-attachments-evidence.md`.
-The rest of item 10 (guest links, voice, snapshots, browser import, in-memory image drop) stays
-deferred.
+Item 10f (SnapShots) is done as a Windows-focused-window screenshot-only MVP: with the Snapshots setting on, a dedicated STA trigger thread watches for the both-Shift edge (GetAsyncKeyState, ~25 ms poll, re-arm after a release), captures the foreground window to a PNG on that thread, hands the bytes to the app via a channel, saves them once under the app data attachments dir with the deterministic content id (image_content_id), and attaches a chip labeled Snapshot to the main chat pane's composer (split-pane focused-pane selection is not implemented in this MVP); the capture route is windows-sys GetForegroundWindow plus BitBlt/GetDIBits to a memory DC with a pure encode_png(rgba, w, h) seam, and the windows-capture 1.5 / image 0.25 deps are declared for the crate. Accessibility/app text, title, region capture, multi-monitor selection UI, sound/flash/animation, a customizable shortcut, a countdown, and auto-send stay deferred, as do guest links, voice, browser import, and in-memory image drop; the attachments dir is not pruned (same known limit as 10e).
 
 ## Map
 
