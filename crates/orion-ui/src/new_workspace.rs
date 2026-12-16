@@ -970,18 +970,20 @@ mod tests {
                 assert_eq!(
                     window
                         .within("new-workspace-agents")
-                        .find(0usize)
+                        .find("new-workspace-agent-claude")
                         .disabled(),
                     None
                 );
                 assert_eq!(
                     window
                         .within("new-workspace-agents")
-                        .find(1usize)
+                        .find("new-workspace-agent-codex")
                         .disabled(),
                     Some(true)
                 );
-                window.within("new-workspace-agents").click(1usize, cx);
+                window
+                    .within("new-workspace-agents")
+                    .click("new-workspace-agent-codex", cx);
             });
             cx.update(|_, app| {
                 assert_eq!(

@@ -9,7 +9,10 @@ license.workspace = true
 
 [dependencies]
 flume = "0.11"
-gpui-kit = { version = "0.9.1", features = ["gpui-fast", "test-support"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
+gpui-base = { version = "1.0.0", default-features = false, features = ["gpui-fast", "test-support"] }
+gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-fast", "test-support"] }
+gpui-shell = { version = "1.0.0", default-features = false, features = ["gpui-fast", "quickjs"] }
 orion-core = { path = "../orion-core" }
 tokio = { workspace = true }
 tracing = { workspace = true }

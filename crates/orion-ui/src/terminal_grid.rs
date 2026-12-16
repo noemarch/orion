@@ -25,7 +25,7 @@ use crate::sprites::{block_rects, classify_block_sprite, snap_rect, BlockSprite}
 use crate::theme::Theme;
 use gpui_kit::{
     fill, point, px, size, App, Bounds, ContentMask, Element, ElementId, Font, FontStyle,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels, Point,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point,
     Refineable, Rgba, SharedString, Style, StyleRefinement, Styled, TextAlign, TextRun,
     UnderlineStyle, Window,
 };
@@ -766,14 +766,6 @@ impl TerminalGrid {
         if let Err(error) = line.paint(origin, px(cell.height), TextAlign::Left, None, window, cx) {
             tracing::warn!(%error, "cursor glyph failed to paint");
         }
-    }
-}
-
-impl IntoElement for TerminalGrid {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

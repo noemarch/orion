@@ -3324,7 +3324,7 @@ pub fn run() {
                     Size::new(px(clamped.width), px(clamped.height)),
                 ))
             }
-            None => WindowBounds::centered(Size::new(px(1600.0), px(900.0)), cx),
+            None => WindowBounds::centered(None, Size::new(px(1600.0), px(900.0)), cx),
         };
         gpui_kit::open_window(
             WindowOptions {
@@ -3339,7 +3339,7 @@ pub fn run() {
             cx,
             |window, cx| cx.new(|cx| OrionApp::new(window, cx)),
         )
-        .expect("Failed to open window");
+        .detach_and_log_err(cx);
     });
     // The startup timeline, when the reader asked for one.
     orion_core::trace::print_report();
@@ -4281,7 +4281,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
         runtime: Arc<dyn Runtime>,
     ) -> (gpui_kit::AnyWindowHandle, Entity<OrionApp>) {
-        cx.update(|cx| {
+        let task = cx.update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -4293,8 +4293,10 @@ mod tests {
                 cx,
                 |window, cx| cx.new(|cx| OrionApp::with_runtime(window, cx, runtime, None)),
             )
+        });
+        cx.foreground_executor()
+            .block_test(task)
             .expect("the shell window")
-        })
     }
 
     crate::orion_test!(

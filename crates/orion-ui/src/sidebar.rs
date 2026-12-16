@@ -1064,8 +1064,13 @@ impl WorkspaceSidebar {
             .gap(px(2.0 * scale))
             .child(
                 div().when(!revealed, |el| el.invisible()).child(
+                    // gpui-component 1.0 names an icon-only button from its
+                    // tooltip, which would duplicate the row's own status
+                    // label. Name the button explicitly; the tooltip stays
+                    // as its description.
                     Button::new(format!("{prefix}-menu"))
                         .ghost()
+                        .accessibility_label("Actions")
                         .icon(IconName::Ellipsis)
                         .tooltip(status.unwrap_or_else(|| "Actions".to_string()))
                         .min_h(px(TOUCH_TARGET_PX))
@@ -4305,7 +4310,7 @@ mod tests {
         fn closing_a_running_pane_asks_for_confirmation_first(cx: &mut gpui_kit::TestAppContext) {
             let fixture = Arc::new(TreeFixture::new(tree_snapshot()));
             let runtime: Arc<dyn Runtime> = fixture.clone();
-            let (handle, root) = cx.update(|cx| {
+            let task = cx.update(|cx| {
                 gpui_kit::open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -4317,8 +4322,11 @@ mod tests {
                     cx,
                     |window, cx| cx.new(|cx| WorkspaceSidebar::new(window, cx)),
                 )
-                .expect("the sidebar window")
             });
+            let (handle, root) = cx
+                .foreground_executor()
+                .block_test(task)
+                .expect("the sidebar window");
             cx.update(|app| root.update(app, |view, _cx| view.attach(runtime)));
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
             let _ = cx.update_window(handle, |_, window, cx| {
@@ -4343,7 +4351,7 @@ mod tests {
             snapshot["workspaces"][0]["agent_status"] = json!("working");
             let fixture = Arc::new(TreeFixture::new(snapshot));
             let runtime: Arc<dyn Runtime> = fixture.clone();
-            let (handle, root) = cx.update(|cx| {
+            let task = cx.update(|cx| {
                 gpui_kit::open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -4355,8 +4363,11 @@ mod tests {
                     cx,
                     |window, cx| cx.new(|cx| WorkspaceSidebar::new(window, cx)),
                 )
-                .expect("the sidebar window")
             });
+            let (handle, root) = cx
+                .foreground_executor()
+                .block_test(task)
+                .expect("the sidebar window");
             cx.update(|app| root.update(app, |view, _cx| view.attach(runtime)));
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
             let _ = cx.update_window(handle, |_, window, cx| {
