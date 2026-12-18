@@ -59,9 +59,17 @@ $cargoArgs = @('test', '-p', $Crate)
 if ($TestType -eq 'lib') { $cargoArgs += '--lib' }
 $cargoArgs += @('--', '--list')
 
-$listing = & cargo @cargoArgs 2>&1
-$cargoExit = $LASTEXITCODE
-$listingLines = @($listing | ForEach-Object { $_.ToString() })
+# Stream cargo's output to a temp file instead of a PowerShell variable: the
+# host is memory-tight, and `*>` redirects faster than Tee-Object (see
+# docs/agents/host-tool-constraints.md).
+$listingFile = [System.IO.Path]::GetTempFileName()
+try {
+    & cargo @cargoArgs *> $listingFile
+    $cargoExit = $LASTEXITCODE
+    $listingLines = @(Get-Content -LiteralPath $listingFile)
+} finally {
+    Remove-Item -LiteralPath $listingFile -ErrorAction SilentlyContinue
+}
 
 if ($cargoExit -ne 0) {
     [Console]::Error.WriteLine("named-tests gate FAILED: 'cargo $($cargoArgs -join ' ')' exited $cargoExit")

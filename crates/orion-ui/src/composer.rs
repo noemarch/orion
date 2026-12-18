@@ -12,6 +12,7 @@ use crate::pane_seam::{PaneSeam, AGENT_GONE};
 use crate::theme::{Theme, TOUCH_TARGET_PX};
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, Sizable, ThemeStyled};
 use gpui_kit::prelude::FluentBuilder;
@@ -60,17 +61,74 @@ impl SendState {
     }
 }
 
-/// What one keystroke does to the composer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ComposerKey {
-    /// The draft changed.
-    Changed,
-    /// The reader asked to send the draft.
-    Send,
-    /// The reader asked to stop the agent.
-    Stop,
-    /// Not a composer key.
-    Ignored,
+/// What the composer's Dictate affordance is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DictateState {
+    /// Not recording: the button starts a capture.
+    #[default]
+    Idle,
+    /// The microphone is being drained into memory.
+    Recording,
+    /// The samples are with Whisper.
+    Transcribing,
+}
+
+/// What the Dictate affordance shows and whether it can act.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DictateAffordance {
+    /// The button's text.
+    label: &'static str,
+    /// Whether a click does something.
+    enabled: bool,
+    /// What the click does, or why it cannot.
+    hint: String,
+}
+
+/// The Dictate affordance's shape: a pure decision over the platform, the
+/// prompt card, the reader's voice preferences and the recording state, so
+/// it is testable without a microphone or a window.
+fn dictate_affordance(
+    platform_supported: bool,
+    blocked: bool,
+    voice_enabled: bool,
+    model_path: &str,
+    state: DictateState,
+) -> DictateAffordance {
+    if state == DictateState::Recording {
+        // A recording is always stoppable: it holds the microphone.
+        return DictateAffordance {
+            label: "Stop",
+            enabled: true,
+            hint: "Stop recording and transcribe".to_string(),
+        };
+    }
+    if state == DictateState::Transcribing {
+        return DictateAffordance {
+            label: "Transcribing…",
+            enabled: false,
+            hint: "Transcribing your recording…".to_string(),
+        };
+    }
+    let hint = if !platform_supported {
+        "Dictation is available on Windows only"
+    } else if blocked {
+        "Answer the question above first"
+    } else if !voice_enabled {
+        "Turn on voice dictation in Settings"
+    } else if model_path.trim().is_empty() {
+        "Choose a Whisper model in Settings"
+    } else {
+        return DictateAffordance {
+            label: "Dictate",
+            enabled: true,
+            hint: "Dictate a message".to_string(),
+        };
+    };
+    DictateAffordance {
+        label: "Dictate",
+        enabled: false,
+        hint: hint.to_string(),
+    }
 }
 
 /// One model the pane's provider offers, as the composer's picker lists it.
@@ -165,11 +223,6 @@ pub struct ComposerModel {
     mention_options: Vec<MentionOption>,
     /// The `/` commands the pane's provider names, empty when none.
     command_options: Vec<CommandOption>,
-    /// Whether the voice dictation capture is currently active.
-    is_listening: bool,
-    /// Path to the Whisper model file (ggml or GGUF format). Empty when none
-    /// is selected; the mic affordance is disabled in this case.
-    model_path: String,
     /// Whether the composer is blocked from accepting actions.
     is_blocked: bool,
 }
@@ -215,8 +268,6 @@ impl ComposerModel {
             delivery: Delivery::Queue,
             mention_options: Vec::new(),
             command_options: Vec::new(),
-            is_listening: false,
-            model_path: String::new(),
             is_blocked: false,
         }
     }
@@ -236,30 +287,9 @@ impl ComposerModel {
         self.sending.as_deref()
     }
 
-    /// Whether the voice dictation capture is currently active.
-    pub fn is_listening(&self) -> bool {
-        self.is_listening
-    }
-
     /// Whether the composer is blocked from accepting actions.
     pub fn is_blocked(&self) -> bool {
         self.is_blocked
-    }
-
-    /// Whether the Whisper model path is empty (mic affordance disabled when empty).
-    pub fn is_model_path_empty(&self) -> bool {
-        self.model_path.is_empty()
-    }
-
-    /// Start voice dictation capture. Toggles recording on; if already listening,
-    /// this is a no-op.
-    pub fn start_listening(&mut self) {
-        self.is_listening = true;
-    }
-
-    /// Stop voice dictation capture. Sets listening to false.
-    pub fn stop_listening(&mut self) {
-        self.is_listening = false;
     }
 
     /// The chips attached to the next message, in the order they were added.
@@ -424,6 +454,21 @@ impl ComposerModel {
         self.draft.push_str(text);
     }
 
+    /// Append a dictation transcript to the draft. One space separates it
+    /// from words already there, and only when the draft does not already
+    /// end in whitespace; an empty transcript changes nothing. The trimmed
+    /// transcript alone lands in an empty draft, with no leading space.
+    pub fn append_transcript(&mut self, transcript: &str) {
+        let transcript = transcript.trim();
+        if transcript.is_empty() {
+            return;
+        }
+        if !self.draft.is_empty() && !self.draft.ends_with(char::is_whitespace) {
+            self.draft.push(' ');
+        }
+        self.draft.push_str(transcript);
+    }
+
     /// Insert a mention token through the `@` affordance, e.g. `@file`.
     ///
     /// Only the draft and the local mention state change: nothing is sent.
@@ -573,17 +618,6 @@ impl ComposerModel {
         "Model unavailable".to_string()
     }
 
-    /// The reader typed: one key is applied to the draft.
-    pub fn apply_key(
-        &mut self,
-        key: &str,
-        key_char: Option<&str>,
-        shift: bool,
-        command_modifier: bool,
-    ) -> ComposerKey {
-        apply_composer_key(&mut self.draft, key, key_char, shift, command_modifier)
-    }
-
     /// A new agent: the old draft belongs to the old agent.
     pub fn reset(&mut self) {
         *self = ComposerModel::new();
@@ -647,50 +681,9 @@ impl ComposerModel {
     }
 }
 
-/// Applies one keystroke to the draft, so the composer's input is a pure
-/// reducer the tests can drive without a window.
-///
-/// `key_char` is the character the key produced (a shifted letter, a space);
-/// when the platform does not report one, the key name is the character.
-/// `shift` turns Enter into a line break: Enter sends, Shift+Enter writes the
-/// next line.
-pub fn apply_composer_key(
-    text: &mut String,
-    key: &str,
-    key_char: Option<&str>,
-    shift: bool,
-    command_modifier: bool,
-) -> ComposerKey {
-    if command_modifier {
-        // Ctrl/Cmd chords are shortcuts, never text.
-        return ComposerKey::Ignored;
-    }
-    match key {
-        "enter" if shift => {
-            text.push('\n');
-            ComposerKey::Changed
-        }
-        "enter" => ComposerKey::Send,
-        "escape" => ComposerKey::Stop,
-        "backspace" => {
-            text.pop();
-            ComposerKey::Changed
-        }
-        "space" => {
-            text.push(' ');
-            ComposerKey::Changed
-        }
-        _ => match typed_character(key, key_char, shift) {
-            Some(character) => {
-                text.push_str(&character);
-                ComposerKey::Changed
-            }
-            None => ComposerKey::Ignored,
-        },
-    }
-}
-
-/// The character one key produced, when it produced one.
+/// The character one key produced, when it produced one. Used by the prompt
+/// card, which still reads raw key events; the composer itself edits through
+/// its textarea.
 pub fn typed_character(key: &str, key_char: Option<&str>, shift: bool) -> Option<String> {
     if let Some(character) = key_char.filter(|character| !character.is_empty()) {
         return Some(character.to_string());
@@ -784,6 +777,12 @@ pub struct Composer {
     engine: Option<Arc<dyn Runtime>>,
     /// The pane the wire talks about.
     pane_id: String,
+    /// The real text field: caret, selection, undo/redo and IME live here.
+    /// `model.draft` mirrors its value (see `sync_draft_from_textarea`).
+    textarea: gpui_kit::Entity<TextareaState>,
+    _textarea_subscription: Subscription,
+    /// The textarea's own focus handle, cloned at construction so
+    /// `focus_handle()` names the field the reader actually types into.
     focus_handle: FocusHandle,
     /// The two read-only affordance labels are tab stops so a keyboard or
     /// screen reader can reach them in the same order as the two buttons.
@@ -795,6 +794,14 @@ pub struct Composer {
     answer_hint: Option<String>,
     /// The agent is working: the stop control is live.
     running: bool,
+    /// What the Dictate affordance is doing.
+    dictate: DictateState,
+    /// A short note about the last dictation attempt, shown in the tooltip.
+    dictate_note: Option<String>,
+    /// The running capture, so Stop can end it. Windows only: the voice seam
+    /// (WASAPI capture + whisper-rs) is a Windows-only dependency.
+    #[cfg(windows)]
+    voice_capture: Option<crate::voice::capture::VoiceCaptureService>,
 }
 
 /// What the composer asks its owner to do: the pane's pickers can only name a
@@ -811,18 +818,126 @@ impl gpui_kit::EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
     /// A composer with no agent behind it yet.
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(2)
+                .auto_grow(2, 8)
+                .placeholder("Ask anything, @ to mention files, / for commands")
+                .submit_on_enter(true)
+        });
+        let focus_handle = textarea.read(cx).focus_handle(cx);
+        let subscription =
+            cx.subscribe_in(
+                &textarea,
+                window,
+                |this, state, event, window, cx| match event {
+                    InputEvent::Change => {
+                        this.model.set_draft(state.read(cx).value().to_string());
+                        cx.notify();
+                    }
+                    // `secondary` is Ctrl/Cmd+Enter (the opposite delivery);
+                    // a shifted Enter already inserted its newline in the
+                    // textarea and emitted PressEnter after the Change, so it
+                    // must not send.
+                    InputEvent::PressEnter { secondary, shift } => {
+                        if !shift {
+                            this.submit(*secondary, window, cx);
+                        }
+                    }
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                },
+            );
         Self {
             model: ComposerModel::new(),
             seam: None,
             engine: None,
             pane_id: String::new(),
-            focus_handle: cx.focus_handle().tab_stop(true),
+            textarea,
+            _textarea_subscription: subscription,
+            focus_handle,
             access_mode_focus: cx.focus_handle().tab_stop(true),
             model_focus: cx.focus_handle().tab_stop(true),
             blocked: false,
             answer_hint: None,
             running: false,
+            dictate: DictateState::Idle,
+            dictate_note: None,
+            #[cfg(windows)]
+            voice_capture: None,
+        }
+    }
+
+    /// Keep the textarea (and its placeholder) in step with the model when
+    /// the model moved without the widget — a reset for a new agent, a token
+    /// a caller recorded. Typing already mirrors the other way on every
+    /// `Change`, so this is a no-op while the reader types.
+    fn sync_textarea_to_model(
+        &mut self,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.model.draft().to_string();
+        if self.textarea.read(cx).value() != draft {
+            self.textarea
+                .update(cx, |state, cx| state.set_value(draft, window, cx));
+        }
+        let current = self
+            .textarea
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .to_string();
+        if current != placeholder {
+            let placeholder = placeholder.to_string();
+            self.textarea.update(cx, |state, cx| {
+                state.set_placeholder(placeholder, window, cx)
+            });
+        }
+    }
+
+    /// Mirror the textarea's value into the model, the draft the send rules
+    /// read. The textarea owns the caret and the text; the model is a copy.
+    fn sync_draft_from_textarea(&mut self, cx: &App) {
+        let value = self.textarea.read(cx).value().to_string();
+        self.model.set_draft(value);
+    }
+
+    /// Insert text at the textarea's caret (a mention, a command, a paste),
+    /// then re-mirror the draft from the widget.
+    fn insert_text_at_caret(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.textarea
+            .update(cx, |state, cx| state.insert(text.to_string(), window, cx));
+        self.sync_draft_from_textarea(cx);
+    }
+
+    /// Clear the textarea after its words went on their way. The model draft
+    /// was already cleared by `begin_send_request`.
+    fn clear_textarea(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.textarea
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.model.set_draft(String::new());
+    }
+
+    /// Send on Enter: a plain Enter uses the chosen delivery, a secondary
+    /// (Ctrl/Cmd+) Enter uses the opposite for this one send — the delivery
+    /// the chip promises — without changing the reader's chosen preference.
+    /// A blocked composer (a prompt card is waiting) never sends.
+    fn submit(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blocked {
+            return;
+        }
+        if secondary {
+            self.model.toggle_delivery();
+        }
+        let sent = self.send(cx);
+        if secondary {
+            self.model.toggle_delivery();
+        }
+        if sent {
+            self.clear_textarea(window, cx);
+            cx.notify();
         }
     }
 
@@ -887,8 +1002,14 @@ impl Composer {
         self.running = running;
     }
 
-    /// A new agent: the old draft belonged to the old agent.
+    /// A new agent: the old draft belonged to the old agent, and a
+    /// recording in flight is ended rather than appended to the new one.
     pub fn reset(&mut self) {
+        #[cfg(windows)]
+        if let Some(service) = self.voice_capture.take() {
+            service.stop();
+        }
+        self.dictate = DictateState::Idle;
         self.model.reset();
     }
 
@@ -974,92 +1095,84 @@ impl Composer {
         self.blocked
     }
 
-    /// Handle one key event. Returns whether the event was consumed.
-    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    /// Escape stops a running agent. The textarea owns every text key and
+    /// propagates Escape, so the wrapper's `on_key_down` is the only place
+    /// left that needs it. Only a running agent can be stopped: an idle
+    /// agent must not be sent an interrupt, and a blocked composer leaves
+    /// the keyboard to the prompt card.
+    fn on_escape_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         if self.blocked {
-            // The agent is waiting for an answer: the card owns the keyboard.
-            return false;
+            return;
         }
-        let keystroke = &ev.keystroke;
-        // Ctrl+V pastes what the reader copied: text lands in the draft, files
-        // and folders become chips. An image is saved as a local file under the
-        // app data attachments dir on a background thread, then attached as a
-        // normal file chip. No bytes are logged, uploaded, or fetched.
-        if (keystroke.modifiers.control || keystroke.modifiers.platform)
-            && keystroke.key.eq_ignore_ascii_case("v")
-        {
-            if let Some(item) = cx.read_from_clipboard() {
-                for entry in item.entries {
-                    match entry {
-                        ClipboardEntry::String(string) => {
-                            self.model.type_text(string.text());
-                        }
-                        ClipboardEntry::ExternalPaths(paths) => {
-                            self.add_paths(&paths.0, cx);
-                        }
-                        ClipboardEntry::Image(image) => {
-                            let ext = clipboard_image_extension(image.format).to_string();
-                            let bytes = image.bytes.clone();
-                            let id = image.id;
-                            let dir = default_data_dir().join("attachments");
-                            cx.spawn(async move |this, cx| {
-                                let saved = cx
-                                    .background_executor()
-                                    .spawn(
-                                        async move { save_clipboard_image(&dir, &ext, &bytes, id) },
-                                    )
-                                    .await;
-                                let _ = this.update(cx, |this, cx| {
-                                    if let Ok(path) = saved {
-                                        this.model.attach_saved_image_path(path, "Pasted image");
-                                        cx.notify();
-                                    }
-                                    // On failure no chip is added and nothing is logged.
-                                });
-                            })
-                            .detach();
-                        }
-                    }
-                }
-                cx.notify();
-            }
-            return true;
-        }
-        let action = self.model.apply_key(
-            &keystroke.key,
-            keystroke.key_char.as_deref(),
-            keystroke.modifiers.shift,
-            keystroke.modifiers.control || keystroke.modifiers.platform,
-        );
-        match action {
-            ComposerKey::Changed => {
-                cx.notify();
-                true
-            }
-            ComposerKey::Send => {
-                self.send(cx);
-                true
-            }
-            ComposerKey::Stop => {
-                // Only a running agent can be stopped: an idle agent must not
-                // be sent an interrupt.
-                if self.running {
-                    self.stop(cx);
-                    true
-                } else {
-                    false
-                }
-            }
-            ComposerKey::Ignored => false,
+        if ev.keystroke.key.eq_ignore_ascii_case("escape") && self.running {
+            self.stop(cx);
         }
     }
 
-    /// Send the draft to the agent.
-    fn send(&mut self, cx: &mut Context<Self>) {
+    /// Handle one clipboard paste through the textarea's `on_paste` hook.
+    /// Plain text falls through to the textarea's own insertion at the
+    /// caret; files and folders become chips, and an image is saved as a
+    /// local file under the app data attachments dir on a background
+    /// thread, then attached as a normal file chip. No bytes are logged,
+    /// uploaded, or fetched. Returns true when the paste was consumed.
+    fn handle_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.blocked {
+            // The agent is waiting for an answer: the card owns the keyboard.
+            return true;
+        }
+        let has_non_text = item
+            .entries
+            .iter()
+            .any(|entry| !matches!(entry, ClipboardEntry::String(_)));
+        if !has_non_text {
+            return false;
+        }
+        for entry in &item.entries {
+            match entry {
+                ClipboardEntry::String(string) => {
+                    self.insert_text_at_caret(string.text(), window, cx);
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    self.add_paths(&paths.0, cx);
+                }
+                ClipboardEntry::Image(image) => {
+                    let ext = clipboard_image_extension(image.format).to_string();
+                    let bytes = image.bytes.clone();
+                    let id = image.id;
+                    let dir = default_data_dir().join("attachments");
+                    cx.spawn(async move |this, cx| {
+                        let saved = cx
+                            .background_executor()
+                            .spawn(async move { save_clipboard_image(&dir, &ext, &bytes, id) })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Ok(path) = saved {
+                                this.model.attach_saved_image_path(path, "Pasted image");
+                                cx.notify();
+                            }
+                            // On failure no chip is added and nothing is logged.
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Send the draft to the agent. Returns whether a send began.
+    fn send(&mut self, cx: &mut Context<Self>) -> bool {
         let Some((message, attachments, delivery)) = self.model.begin_send_request() else {
-            return;
+            return false;
         };
         self.deliver_with(message, attachments, delivery, cx);
+        true
     }
 
     /// Send the failed message again. The chips went with the first attempt:
@@ -1181,13 +1294,137 @@ impl Composer {
         .detach();
     }
 
-    /// The draft as the reader typed it, for the box to draw.
-    fn draft_text(&self) -> String {
-        if self.model.draft().is_empty() {
-            String::new()
-        } else {
-            format!("{}▏", self.model.draft())
+    /// The Dictate affordance: start a recording, stop one, or wait out a
+    /// transcription already in progress.
+    fn toggle_dictation(&mut self, cx: &mut Context<Self>) {
+        match self.dictate {
+            DictateState::Idle => self.start_dictation(cx),
+            DictateState::Recording => self.stop_dictation(cx),
+            DictateState::Transcribing => {}
         }
+    }
+
+    /// Start capturing the microphone. The capture runs on its own thread;
+    /// this stores the handle, then drains the samples in the background
+    /// until the channel closes, and only then transcribes and appends.
+    #[cfg(windows)]
+    fn start_dictation(&mut self, cx: &mut Context<Self>) {
+        let (voice_enabled, voice_model_path) = crate::settings::voice_prefs(cx);
+        if self.blocked
+            || !voice_enabled
+            || voice_model_path.trim().is_empty()
+            || self.dictate != DictateState::Idle
+        {
+            return;
+        }
+        let model_path = voice_model_path.trim().to_string();
+        self.dictate_note = None;
+        let (service, samples) = crate::voice::capture::start_capture();
+        self.voice_capture = Some(service);
+        self.dictate = DictateState::Recording;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // The capture thread drops its sender on stop, on the 60 s cap
+            // or on error: the closed channel is the signal to transcribe.
+            // Samples stay in memory; nothing is logged or persisted.
+            let mut audio = Vec::new();
+            while let Ok(chunk) = samples.recv_async().await {
+                audio.extend_from_slice(&chunk);
+            }
+            let transcribe = this
+                .update(cx, |this, cx| {
+                    if this.dictate != DictateState::Recording {
+                        // The box was reset while recording: the audio
+                        // belongs to the agent that is gone.
+                        return false;
+                    }
+                    this.dictate = DictateState::Transcribing;
+                    this.voice_capture = None;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !transcribe || audio.is_empty() {
+                let _ = this.update(cx, |this, cx| {
+                    this.dictate = DictateState::Idle;
+                    cx.notify();
+                });
+                return;
+            }
+            let path = std::path::PathBuf::from(model_path);
+            let text = cx
+                .background_executor()
+                .spawn(async move {
+                    use crate::voice::transcribe::{
+                        is_whisper_runtime_active, load_model, transcribe_bytes,
+                    };
+                    if !is_whisper_runtime_active() && !load_model(&path) {
+                        // The samples are dropped with this task.
+                        return None;
+                    }
+                    Some(transcribe_bytes(&audio))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.dictate = DictateState::Idle;
+                match text {
+                    Some(text) => this.model.append_transcript(&text),
+                    None => {
+                        this.dictate_note =
+                            Some("The voice model could not be loaded.".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Non-Windows: the voice seam is not compiled (whisper-rs is a
+    /// Windows-only dependency), so there is nothing to start.
+    #[cfg(not(windows))]
+    fn start_dictation(&mut self, _cx: &mut Context<Self>) {}
+
+    /// Stop the capture. The capture thread exits on its own and the drain
+    /// task picks the transcription up; the UI thread never waits on it.
+    fn stop_dictation(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Some(service) = self.voice_capture.as_ref() {
+            service.stop();
+        }
+        cx.notify();
+    }
+
+    /// The Dictate affordance: records the microphone, transcribes the
+    /// samples locally with Whisper, and appends the words to the draft.
+    /// It is disabled until voice is enabled with a model path, says Stop
+    /// while recording, and Transcribing… while the model works.
+    fn dictate_button(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let (voice_enabled, voice_model_path) = crate::settings::voice_prefs(cx);
+        let shape = dictate_affordance(
+            cfg!(windows),
+            self.blocked,
+            voice_enabled,
+            &voice_model_path,
+            self.dictate,
+        );
+        let hint = match (self.dictate, &self.dictate_note) {
+            (DictateState::Idle, Some(note)) => note.clone(),
+            _ => shape.hint.clone(),
+        };
+        Button::new("composer-affordance-dictate-button")
+            .label(shape.label)
+            .ghost()
+            .xsmall()
+            .h(px(TOUCH_TARGET_PX))
+            .min_h(px(TOUCH_TARGET_PX))
+            .accessibility_label(format!("Dictate: {hint}"))
+            .tooltip(hint)
+            .disabled(!shape.enabled)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_dictation(cx);
+            }))
+            .into_any_element()
     }
 
     /// The model affordance: a picker when the provider names models, and a
@@ -1317,11 +1554,14 @@ impl Composer {
         let options = self.model.mention_options().to_vec();
         if options.is_empty() {
             return button
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     if this.blocked {
                         return;
                     }
+                    // Records the token; the insert re-mirrors the draft
+                    // from the textarea, at the caret.
                     this.model.insert_mention("@file");
+                    this.insert_text_at_caret("@file", window, cx);
                     cx.notify();
                 }))
                 .into_any_element();
@@ -1334,9 +1574,9 @@ impl Composer {
                     let option = option.clone();
                     let view = view.clone();
                     menu = menu.item(PopupMenuItem::new(format!("@{}", option.label)).on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             view.update(cx, |this, cx| {
-                                this.choose_mention(option.clone());
+                                this.choose_mention(option.clone(), window, cx);
                                 cx.notify();
                             });
                         },
@@ -1363,11 +1603,14 @@ impl Composer {
         let options = self.model.command_options().to_vec();
         if options.is_empty() {
             return button
-                .on_click(cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     if this.blocked {
                         return;
                     }
+                    // Records the token; the insert re-mirrors the draft
+                    // from the textarea, at the caret.
                     this.model.insert_slash_command("/review");
+                    this.insert_text_at_caret("/review", window, cx);
                     cx.notify();
                 }))
                 .into_any_element();
@@ -1380,10 +1623,13 @@ impl Composer {
                     let option = option.clone();
                     let view = view.clone();
                     menu = menu.item(PopupMenuItem::new(format!("/{}", option.name)).on_click(
-                        move |_, _, cx| {
+                        move |_, window, cx| {
                             view.update(cx, |this, cx| {
-                                this.model
-                                    .insert_slash_command(&format!("/{} ", option.name));
+                                let token = format!("/{} ", option.name);
+                                // Records the token; the insert re-mirrors
+                                // the draft from the textarea, at the caret.
+                                this.model.insert_slash_command(&token);
+                                this.insert_text_at_caret(&token, window, cx);
                                 cx.notify();
                             });
                         },
@@ -1396,7 +1642,12 @@ impl Composer {
 
     /// A chosen `@` source: a path becomes a chip, and a reference chip is
     /// kept without adding text to the prompt.
-    fn choose_mention(&mut self, option: MentionOption) {
+    fn choose_mention(
+        &mut self,
+        option: MentionOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use orion_core::engine::composer::AttachmentKind;
         let kind = match option.kind.as_str() {
             "file" => Some(AttachmentKind::File),
@@ -1419,9 +1670,9 @@ impl Composer {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.clone());
-            self.model.type_text(&format!("@{name} "));
+            self.insert_text_at_caret(&format!("@{name} "), window, cx);
         } else {
-            self.model.type_text(&format!("@{} ", option.label));
+            self.insert_text_at_caret(&format!("@{} ", option.label), window, cx);
         }
     }
 
@@ -1521,6 +1772,18 @@ impl Composer {
                     })),
             );
 
+        let dictate = div()
+            .id("composer-affordance-dictate")
+            .debug_selector(|| "composer-affordance-dictate".to_string())
+            .test_support()
+            .aria_label("Dictate a message")
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(TOUCH_TARGET_PX))
+            .min_w(px(TOUCH_TARGET_PX))
+            .child(self.dictate_button(cx));
+
         // The permissive class (full access) tints the chip amber; every
         // other mode stays on the neutral panel fill.
         let permissive = self.model.access_is_permissive();
@@ -1562,38 +1825,6 @@ impl Composer {
             .text_color(theme.token_text_muted())
             .child(self.model_picker(cx, model_text));
 
-        let _mic = div()
-            .id("composer-affordance-mic")
-            .debug_selector(|| "composer-affordance-mic".to_string())
-            .test_support()
-            .aria_label("Voice dictation")
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(TOUCH_TARGET_PX))
-            .min_w(px(TOUCH_TARGET_PX))
-            .child(
-                Button::new("composer-affordance-mic-button")
-                    .label(if self.model.is_listening() {
-                        "Listening…"
-                    } else {
-                        "Mic"
-                    })
-                    .primary()
-                    .disabled(
-                        self.model.is_listening()
-                            || self.model.is_blocked()
-                            || self.model.is_model_path_empty(),
-                    )
-                    .on_click(cx.listener(|this, _, _, _| {
-                        if this.model.is_listening() {
-                            this.model.stop_listening();
-                        } else {
-                            this.model.start_listening();
-                        }
-                    })),
-            );
-
         div()
             .id("composer-affordances")
             .debug_selector(|| "composer-affordances".to_string())
@@ -1611,7 +1842,8 @@ impl Composer {
                     .child(mention)
                     .child(command)
                     .child(attach)
-                    .child(delivery_button),
+                    .child(delivery_button)
+                    .child(dictate),
             )
             .child(
                 div()
@@ -1774,7 +2006,6 @@ impl Composer {
 impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::current();
-        let draft = self.draft_text();
         let placeholder = if self.blocked {
             self.answer_hint
                 .clone()
@@ -1782,6 +2013,23 @@ impl Render for Composer {
         } else {
             "Ask anything, @ to mention files, / for commands".to_string()
         };
+        self.sync_textarea_to_model(&placeholder, window, cx);
+
+        // The textarea owns the text keys, the caret and the paste; the
+        // wrapper keeps the box's look, its click target and Escape (stop).
+        let view = cx.entity().downgrade();
+        let textarea = Textarea::new(&self.textarea)
+            .appearance(false)
+            .bordered(false)
+            .disabled(self.blocked)
+            .text_size(px(theme.font_ui_body()))
+            .aria_label("Message")
+            .on_paste(move |item, window, cx| {
+                matches!(
+                    view.update(cx, |this, cx| this.handle_paste(item, window, cx)),
+                    Ok(true)
+                )
+            });
 
         let input = div()
             .id("composer-input")
@@ -1789,7 +2037,6 @@ impl Render for Composer {
             .when(self.focus_handle.is_focused(window), |el| {
                 el.focus_ring_style(window, cx)
             })
-            .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
             .gap(px(theme.space_1()))
@@ -1798,13 +2045,13 @@ impl Render for Composer {
             .px(px(theme.space_3()))
             .py(px(theme.space_2()))
             .text_size(px(theme.font_ui_body()))
-            .text_color(if self.blocked || draft.is_empty() {
+            .text_color(if self.blocked {
                 theme.token_text_dim()
             } else {
                 theme.text_primary()
             })
             .on_key_down(cx.listener(|this, ev, _, cx| {
-                this.on_key(ev, cx);
+                this.on_escape_key(ev, cx);
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1816,11 +2063,7 @@ impl Render for Composer {
                     }
                 }),
             )
-            .child(if draft.is_empty() {
-                placeholder.to_string()
-            } else {
-                draft
-            });
+            .child(textarea);
 
         let can_send = self.model.can_send() && !self.blocked;
         let can_stop = self.running && self.model.can_stop() && !self.blocked;
@@ -1847,9 +2090,8 @@ impl Render for Composer {
                     .accessibility_label("Send")
                     .tooltip("Send")
                     .disabled(!can_send)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.send(cx);
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit(false, window, cx);
                     })),
             );
         }
@@ -1982,74 +2224,239 @@ mod tests {
         );
     }
 
-    #[::core::prelude::v1::test]
-    fn enter_sends_and_shift_enter_writes_the_next_line() {
-        let mut text = String::new();
-        assert_eq!(
-            apply_composer_key(&mut text, "enter", None, false, false),
-            ComposerKey::Send
-        );
-        assert_eq!(
-            apply_composer_key(&mut text, "enter", None, true, false),
-            ComposerKey::Changed
-        );
-        assert_eq!(text, "\n");
-        assert_eq!(
-            apply_composer_key(&mut text, "escape", None, false, false),
-            ComposerKey::Stop
-        );
+    /// A seam that records what the composer sent and stopped.
+    #[derive(Default)]
+    struct RecordingSeam {
+        submitted: std::sync::Mutex<Vec<String>>,
+        stops: std::sync::Mutex<usize>,
     }
 
-    #[::core::prelude::v1::test]
-    fn the_composer_types_backspaces_and_ignores_chords() {
-        let mut text = String::new();
-        assert_eq!(
-            apply_composer_key(&mut text, "a", None, false, false),
-            ComposerKey::Changed
-        );
-        assert_eq!(
-            apply_composer_key(&mut text, "1", None, false, false),
-            ComposerKey::Changed
-        );
-        assert_eq!(text, "a1");
-        assert_eq!(
-            apply_composer_key(&mut text, "backspace", None, false, false),
-            ComposerKey::Changed
-        );
-        assert_eq!(text, "a");
-        assert_eq!(
-            apply_composer_key(&mut text, "v", None, false, true),
-            ComposerKey::Ignored,
-            "ctrl+v is a shortcut, not text"
-        );
-        assert_eq!(text, "a");
+    impl PaneSeam for RecordingSeam {
+        fn submit(&self, message: &str) -> Result<(), String> {
+            self.submitted
+                .lock()
+                .expect("lock")
+                .push(message.to_string());
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), String> {
+            *self.stops.lock().expect("lock") += 1;
+            Ok(())
+        }
+
+        fn answer(&self, _prompt_id: &str, _option_index: usize) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+
+        fn answer_typed(&self, _prompt_id: &str, _text: &str) -> Result<(), String> {
+            Err("unused".to_string())
+        }
+
+        fn prompt(&self) -> Option<orion_core::prompt::DetectedPrompt> {
+            None
+        }
+
+        fn is_working(&self) -> bool {
+            false
+        }
+
+        fn status(&self) -> orion_core::protocol::AgentStatus {
+            orion_core::protocol::AgentStatus::Idle
+        }
+
+        fn agent_label(&self) -> String {
+            "Agent".to_string()
+        }
     }
 
+    /// A composer in a window, clicked into focus the way a reader does.
+    fn focused_composer(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (gpui_kit::Entity<Composer>, gpui_kit::VisualTestContext) {
+        let (root, cx) = cx.add_window_view(Composer::new);
+        cx.update(|window, cx| window.render_frame(cx));
+        let bounds = cx.debug_bounds("composer-input").expect("the box");
+        cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
+        (root, cx.clone())
+    }
+
+    fn dispatch(cx: &mut gpui_kit::VisualTestContext, keystroke: &'static str) {
+        cx.update(|window, app| {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(keystroke).unwrap(), app);
+        });
+    }
+
+    crate::orion_test!(
+        fn typing_in_the_textarea_updates_the_draft(cx: &mut gpui_kit::TestAppContext) {
+            let (root, mut cx) = focused_composer(cx);
+            cx.simulate_input("hello");
+
+            assert_eq!(
+                cx.update(|_, app| root.read(app).model().draft().to_string()),
+                "hello",
+                "typed words land in the model draft"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).textarea.read(app).value().to_string()),
+                "hello",
+                "and in the textarea that shows them"
+            );
+
+            dispatch(&mut cx, "backspace");
+            assert_eq!(
+                cx.update(|_, app| root.read(app).model().draft().to_string()),
+                "hell",
+                "the textarea's own editing reaches the draft"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn shift_enter_writes_the_next_line_and_enter_sends(cx: &mut gpui_kit::TestAppContext) {
+            let recording = Arc::new(RecordingSeam::default());
+            let seam: Arc<dyn PaneSeam> = recording.clone();
+            let (root, mut cx) = focused_composer(cx);
+            cx.update(|_, app| root.update(app, |view, _| view.attach(seam)));
+            cx.simulate_input("hello");
+
+            dispatch(&mut cx, "shift-enter");
+            assert_eq!(
+                cx.update(|_, app| root.read(app).model().draft().to_string()),
+                "hello\n",
+                "shift+enter inserts a newline instead of sending"
+            );
+            assert!(
+                recording.submitted.lock().expect("lock").is_empty(),
+                "shift+enter never sends"
+            );
+
+            dispatch(&mut cx, "enter");
+            cx.run_until_parked();
+            assert_eq!(
+                recording.submitted.lock().expect("lock").clone(),
+                vec!["hello".to_string()],
+                "enter sends the trimmed draft"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).model().draft().to_string()),
+                "",
+                "the draft leaves with the send"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).textarea.read(app).value().to_string()),
+                "",
+                "and the textarea is cleared with it"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn escape_stops_the_agent_only_while_it_is_running(cx: &mut gpui_kit::TestAppContext) {
+            let recording = Arc::new(RecordingSeam::default());
+            let seam: Arc<dyn PaneSeam> = recording.clone();
+            let (root, mut cx) = focused_composer(cx);
+            cx.update(|_, app| {
+                root.update(app, |view, _| {
+                    view.attach(seam);
+                    view.set_running(true);
+                })
+            });
+
+            dispatch(&mut cx, "escape");
+            cx.run_until_parked();
+            assert_eq!(
+                *recording.stops.lock().expect("lock"),
+                1,
+                "escape interrupts a running agent"
+            );
+
+            cx.update(|_, app| root.update(app, |view, _| view.set_running(false)));
+            dispatch(&mut cx, "escape");
+            cx.run_until_parked();
+            assert_eq!(
+                *recording.stops.lock().expect("lock"),
+                1,
+                "an idle agent is not sent an interrupt"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn a_blocked_composer_does_not_send(cx: &mut gpui_kit::TestAppContext) {
+            let recording = Arc::new(RecordingSeam::default());
+            let seam: Arc<dyn PaneSeam> = recording.clone();
+            let (root, mut cx) = focused_composer(cx);
+            cx.update(|_, app| {
+                root.update(app, |view, _| {
+                    view.attach(seam);
+                    view.set_blocked(true);
+                    view.model_mut().type_text("hello");
+                })
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+
+            dispatch(&mut cx, "enter");
+            cx.simulate_input("more");
+            cx.run_until_parked();
+
+            assert!(
+                recording.submitted.lock().expect("lock").is_empty(),
+                "a blocked composer sends nothing"
+            );
+            assert!(
+                !cx.update(|_, app| root.read(app).model().state().is_pending()),
+                "and no send is left on its way"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).model().draft().to_string()),
+                "hello",
+                "the words stay put while the card owns the keyboard"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn pasted_paths_become_chips(cx: &mut gpui_kit::TestAppContext) {
+            let (root, mut cx) = focused_composer(cx);
+
+            cx.write_to_clipboard(gpui_kit::ClipboardItem {
+                entries: vec![ClipboardEntry::ExternalPaths(ExternalPaths(
+                    vec![std::path::PathBuf::from("README.md")]
+                        .into_iter()
+                        .collect(),
+                ))],
+            });
+            cx.simulate_keystrokes("ctrl-v");
+
+            let attachments = cx.update(|_, app| {
+                root.read(app)
+                    .model()
+                    .attachments()
+                    .iter()
+                    .map(|chip| (chip.path.clone().unwrap_or_default(), chip.label.clone()))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(
+                attachments,
+                vec![("README.md".to_string(), "README.md".to_string())],
+                "a pasted path is one chip, and no text is typed for it"
+            );
+        }
+    );
+
     #[::core::prelude::v1::test]
-    fn the_composer_types_the_character_the_key_produced() {
-        let mut text = String::new();
+    fn typed_character_reports_the_character_the_key_produced() {
         // The platform reports the character a shifted key produced.
-        assert_eq!(
-            apply_composer_key(&mut text, "h", Some("H"), true, false),
-            ComposerKey::Changed
-        );
-        assert_eq!(text, "H");
+        assert_eq!(typed_character("h", Some("H"), true), Some("H".to_string()));
 
         // A platform that reports no character falls back to the key name.
-        let mut text = String::new();
         assert_eq!(
-            apply_composer_key(&mut text, "h", None, true, false),
-            ComposerKey::Changed
+            typed_character("h", None, true),
+            Some("H".to_string()),
+            "a shifted letter is a capital"
         );
-        assert_eq!(text, "H", "a shifted letter is a capital");
-
-        // Space is a word of its own.
-        let mut text = String::new();
-        assert_eq!(
-            apply_composer_key(&mut text, "space", None, false, false),
-            ComposerKey::Changed
-        );
-        assert_eq!(text, " ");
+        assert_eq!(typed_character("h", None, false), Some("h".to_string()));
     }
 
     #[::core::prelude::v1::test]
@@ -2218,7 +2625,7 @@ mod tests {
 
     crate::orion_test!(
         fn the_composer_input_is_a_keyboard_tab_stop(cx: &mut gpui_kit::TestAppContext) {
-            let composer = cx.update(|app| app.new(Composer::new));
+            let composer = cx.add_window_view(Composer::new).0;
             cx.update(|app| {
                 assert!(
                     composer.read(app).focus_handle().tab_stop,
@@ -2230,7 +2637,7 @@ mod tests {
 
     crate::orion_test!(
         fn affordance_controls_render_at_touch_target_height(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            let (root, cx) = cx.add_window_view(Composer::new);
             cx.update(|_, app| {
                 root.update(app, |view, _| {
                     view.model.set_access_mode_label("Read-write".to_string());
@@ -2273,7 +2680,7 @@ mod tests {
 
     crate::orion_test!(
         fn affordance_clicks_insert_local_tokens(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            let (root, cx) = cx.add_window_view(Composer::new);
             cx.update(|window, cx| window.render_frame(cx));
 
             cx.update(|window, cx| window.click("composer-affordance-mention-button", cx));
@@ -2292,8 +2699,64 @@ mod tests {
     );
 
     crate::orion_test!(
+        fn the_delivery_button_names_what_enter_and_ctrl_enter_do(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx) = cx.add_window_view(Composer::new);
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label(
+                        "Delivery: Enter queues behind the turn; Ctrl+Enter steers into it"
+                    )
+                    .is_some()),
+                "in Queue mode the accessible label explains Enter and Ctrl+Enter"
+            );
+
+            cx.update(|window, cx| window.click("composer-affordance-delivery-button", cx));
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label(
+                        "Delivery: Enter steers into the turn; Ctrl+Enter queues behind it"
+                    )
+                    .is_some()),
+                "toggling to Steer flips the label and hint to match submit"
+            );
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label(
+                        "Delivery: Enter queues behind the turn; Ctrl+Enter steers into it"
+                    )
+                    .is_none()),
+                "the old Queue hint is gone after the toggle"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).model().delivery()),
+                Delivery::Steer,
+                "the click toggled the delivery mode the hint describes"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn there_is_no_mic_affordance(cx: &mut gpui_kit::TestAppContext) {
+            let (_root, cx) = cx.add_window_view(Composer::new);
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window.try_find("composer-affordance-mic").is_none()),
+                "the dead mic affordance is not rendered"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("composer-affordance-mic-button").is_none()),
+                "no mic button is rendered"
+            );
+        }
+    );
+
+    crate::orion_test!(
         fn a_blocked_prompt_keeps_affordances_inert(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            let (root, cx) = cx.add_window_view(Composer::new);
             cx.update(|_, app| root.update(app, |view, _| view.set_blocked(true)));
             cx.update(|window, cx| window.render_frame(cx));
 
@@ -2323,7 +2786,7 @@ mod tests {
 
     crate::orion_test!(
         fn the_model_picker_shows_the_selected_option_label(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            let (root, cx) = cx.add_window_view(Composer::new);
             cx.update(|_, app| {
                 root.update(app, |view, _| {
                     view.model.set_model_options(vec![
@@ -2352,7 +2815,7 @@ mod tests {
 
     crate::orion_test!(
         fn the_model_picker_is_disabled_without_known_models(cx: &mut gpui_kit::TestAppContext) {
-            let (_root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            let (_root, cx) = cx.add_window_view(Composer::new);
             cx.update(|window, cx| window.render_frame(cx));
 
             let disabled = cx.update(|window, _| {
@@ -2371,7 +2834,7 @@ mod tests {
 
     crate::orion_test!(
         fn the_access_picker_names_the_mode_and_where_it_lands(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            let (root, cx) = cx.add_window_view(Composer::new);
             cx.update(|_, app| {
                 root.update(app, |view, _| {
                     view.model.set_access_options(vec![
@@ -2405,7 +2868,7 @@ mod tests {
         fn the_access_picker_is_disabled_without_a_verified_flag(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let (_root, cx) = cx.add_window_view(|_, cx| Composer::new(cx));
+            let (_root, cx) = cx.add_window_view(Composer::new);
             cx.update(|window, cx| window.render_frame(cx));
 
             let disabled = cx.update(|window, _| {
@@ -2659,5 +3122,88 @@ mod tests {
             1,
             "a second identical capture adds no second chip"
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_transcript_appends_with_exactly_one_separating_space() {
+        let mut model = ComposerModel::new();
+        model.append_transcript("  hello  ");
+        assert_eq!(
+            model.draft(),
+            "hello",
+            "an empty draft gets the words with no leading space"
+        );
+
+        model.append_transcript("world");
+        assert_eq!(
+            model.draft(),
+            "hello world",
+            "one space separates the words"
+        );
+
+        model.type_text(" ");
+        model.append_transcript("again");
+        assert_eq!(
+            model.draft(),
+            "hello world again",
+            "a draft that already ends in whitespace is not given a second space"
+        );
+
+        model.append_transcript("   ");
+        assert_eq!(
+            model.draft(),
+            "hello world again",
+            "an empty transcript changes nothing"
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_waits_for_voice_to_be_enabled_with_a_model() {
+        let no_voice = dictate_affordance(true, false, false, "model.bin", DictateState::Idle);
+        assert!(!no_voice.enabled);
+        assert_eq!(no_voice.label, "Dictate");
+        assert!(
+            no_voice.hint.contains("Settings"),
+            "the disabled affordance says where to turn voice on"
+        );
+
+        let no_model = dictate_affordance(true, false, true, "  ", DictateState::Idle);
+        assert!(
+            !no_model.enabled,
+            "an empty model path offers nothing to load"
+        );
+
+        let ready = dictate_affordance(true, false, true, "model.bin", DictateState::Idle);
+        assert!(ready.enabled);
+        assert_eq!(ready.label, "Dictate");
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_stops_a_recording_and_is_disabled_while_transcribing() {
+        let recording = dictate_affordance(true, true, true, "model.bin", DictateState::Recording);
+        assert!(
+            recording.enabled,
+            "a recording holds the mic and must be stoppable"
+        );
+        assert_eq!(recording.label, "Stop");
+
+        let transcribing =
+            dictate_affordance(true, false, true, "model.bin", DictateState::Transcribing);
+        assert!(!transcribing.enabled);
+        assert_eq!(transcribing.label, "Transcribing…");
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_is_disabled_off_windows() {
+        let off = dictate_affordance(false, false, true, "model.bin", DictateState::Idle);
+        assert!(!off.enabled, "the voice seam is Windows-only");
+        assert!(off.hint.contains("Windows"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_is_disabled_while_a_prompt_card_waits() {
+        let blocked = dictate_affordance(true, true, true, "model.bin", DictateState::Idle);
+        assert!(!blocked.enabled);
+        assert_eq!(blocked.hint, "Answer the question above first");
     }
 }

@@ -39,4 +39,7 @@ pub mod terminal_tree;
 pub mod test_support;
 pub mod theme;
 pub mod tool_card;
+// The voice seam (WASAPI capture + whisper-rs) is Windows-only: whisper-rs is a Windows-only dependency in Cargo.toml.
+#[cfg(windows)]
+pub mod voice;
 pub mod workspace;

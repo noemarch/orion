@@ -7,7 +7,7 @@
 //! Binary files show a stub row; images show a placeholder row (no image
 //! decode in P3).
 //!
-//! Polling: the reader polls on the shared 2s timer like `ChatView` — the
+//! Polling: the reader polls on the shared 5s timer like `ChatView` — the
 //! engine already owns `notify` watchers for session-changed, and GPUI views
 //! poll rather than adding a second watcher to `orion-ui`. The poll only
 //! runs while the reader is visible (the Changes lens is active).
@@ -124,7 +124,7 @@ impl FileReader {
         self.refresh(cx);
     }
 
-    /// Whether the 2s poll runs (the Changes lens is active).
+    /// Whether the 5s poll runs (the Changes lens is active).
     pub fn set_visible(&mut self, cx: &mut Context<Self>, visible: bool) {
         self.visible = visible;
         if visible {

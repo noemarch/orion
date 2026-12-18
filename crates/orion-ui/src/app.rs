@@ -5,7 +5,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::toolbar::Toolbar;
-use gpui_kit::component::{Icon, Sizable, ThemeStyled, WindowExt};
+use gpui_kit::component::{Icon, Selectable, Sizable, WindowExt};
 use gpui_kit::prelude::{FluentBuilder, StatefulInteractiveElement};
 use gpui_kit::*;
 use gpui_kit::{
@@ -28,9 +28,9 @@ use crate::review_pane::ReviewPane;
 use crate::session_status;
 use crate::settings::{KeyBarExtras, Preferences, SettingsModal};
 use crate::shell_model::{
-    clamp_window_bounds, effective_conversation_width, reference_layout,
-    review_column_visible_for_terminal, sidebar_visible, LensBook, RightColumnMode, ShellLayout,
-    WindowGeometry, FILES_SURFACE_WIDTH_WIDE,
+    clamp_window_bounds, cycle_lens, effective_conversation_width, lens_segment_state,
+    reference_layout, review_column_visible_for_terminal, sidebar_visible, LensBook,
+    RightColumnMode, ShellLayout, WindowGeometry, FILES_SURFACE_WIDTH_WIDE, LENS_ORDER,
 };
 use crate::shell_picker::{ShellPickerEvent, ShellPickerModal};
 use crate::sidebar::{focus_search, FocusSidebarSearch, SidebarEvent, TabEntry, WorkspaceEntry};
@@ -55,6 +55,24 @@ pub enum Lens {
     Terminal,
     Changes,
 }
+
+impl Lens {
+    /// The segment's name, in the tab strip and in assistive technology.
+    fn label(self) -> &'static str {
+        match self {
+            Lens::Chat => "Chat",
+            Lens::Terminal => "Terminal",
+            Lens::Changes => "Changes",
+        }
+    }
+}
+
+// Shell shortcuts with shipped defaults the saved keybindings can replace,
+// on the same pattern as the sidebar search command.
+gpui_kit::actions!(
+    shell,
+    [NextLens, PreviousLens, ToggleReviewColumn, ToggleSidebar]
+);
 
 pub struct OrionApp {
     workspace_sidebar: Entity<WorkspaceSidebar>,
@@ -573,6 +591,26 @@ fn spawn_exit_watcher(
     .detach();
 }
 
+/// Whether any agent pane in `tab_id` is running or waiting, by the same
+/// condition the sidebar uses to ask before closing a pane: the pane's wire
+/// status through `session_status` into `SessionState::is_working` (Working,
+/// Blocked/waiting, or Starting). Shell panes are not agents and never count,
+/// exactly as the sidebar's row state treats them.
+fn tab_has_running_agent(snapshot: Option<&Value>, tab_id: &str) -> bool {
+    let Some(panes) = snapshot
+        .and_then(|snapshot| snapshot.get("panes"))
+        .and_then(Value::as_array)
+    else {
+        return false;
+    };
+    panes.iter().any(|pane| {
+        pane.get("tab_id").and_then(Value::as_str) == Some(tab_id)
+            && !pane_is_shell(pane)
+            && session_status::state_from_wire(pane.get("agent_status").and_then(Value::as_str))
+                .is_working()
+    })
+}
+
 fn pane_is_shell(pane: &Value) -> bool {
     if pane.get("pane_kind").and_then(Value::as_str) == Some("shell") {
         return true;
@@ -664,8 +702,8 @@ impl OrionApp {
     ) -> Self {
         let workspace_sidebar = cx.new(|cx| WorkspaceSidebar::new(window, cx));
         let terminal_pane = cx.new(TerminalPane::new);
-        let chat_view = cx.new(ChatView::new);
-        let transcript_view = cx.new(ChatView::new);
+        let chat_view = cx.new(|cx| ChatView::new(window, cx));
+        let transcript_view = cx.new(|cx| ChatView::new(window, cx));
         transcript_view.update(cx, |view, _cx| view.set_read_only(true));
         let file_tree = cx.new(FileTree::new);
         let changes_view = cx.new(ChangesView::new);
@@ -674,7 +712,7 @@ impl OrionApp {
         let settings = cx.new(SettingsModal::new);
         let new_workspace = cx.new(|cx| NewWorkspaceModal::new(window, cx));
         let shell_picker = cx.new(ShellPickerModal::new);
-        let split_chat_view = cx.new(ChatView::new);
+        let split_chat_view = cx.new(|cx| ChatView::new(window, cx));
         let split_terminal_pane = cx.new(TerminalPane::new);
         let split_file_tree = cx.new(FileTree::new);
         let split_changes_view = cx.new(ChangesView::new);
@@ -1519,6 +1557,28 @@ impl OrionApp {
             .content(Self::render_window_controls(window, &theme))
     }
 
+    /// The tab-strip twin of `confirm_close_pane`: closing a tab whose agent
+    /// is still running asks first, and only the confirmation closes it (off
+    /// the UI thread, like an immediate close).
+    fn confirm_close_tab(&self, tab_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let app_entity = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let app_entity = app_entity.clone();
+            let tab_id = tab_id.clone();
+            alert
+                .title("Close running agent?")
+                .description("The agent is still running. Closing it will terminate it.")
+                .confirm()
+                .ok_text("Close")
+                .on_ok(move |_, _, app| {
+                    app_entity.update(app, |this, app_cx| {
+                        this.close_tab_off_thread(tab_id.clone(), app_cx);
+                    });
+                    true
+                })
+        });
+    }
+
     fn confirm_close_pane(&self, pane_id: String, window: &mut Window, cx: &mut Context<Self>) {
         let app_entity = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -1781,8 +1841,15 @@ impl OrionApp {
         cx.notify();
     }
 
-    fn close_tab_by_id(&mut self, tab_id: String, cx: &mut Context<Self>) {
-        self.close_tab_off_thread(tab_id, cx);
+    fn close_tab_by_id(&mut self, tab_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let running = self.workspace_sidebar.update(cx, |view, _cx| {
+            tab_has_running_agent(view.snapshot().as_ref(), &tab_id)
+        });
+        if running {
+            self.confirm_close_tab(tab_id, window, cx);
+        } else {
+            self.close_tab_off_thread(tab_id, cx);
+        }
     }
 
     fn create_tab(
@@ -1830,6 +1897,104 @@ impl OrionApp {
     fn set_lens_from_menu(&mut self, lens: Lens, cx: &mut Context<Self>) {
         self.set_lens(lens, cx);
         cx.notify();
+    }
+
+    /// Whether a modal (settings, new workspace, shell picker) is open: the
+    /// shell shortcuts leave the keyboard to it, as search focus does.
+    fn any_modal_open(&self, cx: &App) -> bool {
+        self.settings.read(cx).is_open()
+            || self.new_workspace.read(cx).is_open()
+            || self.shell_picker.read(cx).is_open()
+    }
+
+    /// The segmented lens switcher in the tab strip: three named segments in
+    /// `LENS_ORDER`, the current lens selected (painted and pressed, never
+    /// colour alone). Clicking a segment takes the same `set_lens` path as
+    /// the overflow menu's View items; the segments are ordinary tab stops.
+    fn render_lens_segments(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let (chat, terminal, changes) = lens_segment_state(self.current_lens());
+        let selected = [chat, terminal, changes];
+        let mut segments = div()
+            .id("lens-segments")
+            .test_support()
+            .aria_label("Lens")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1();
+        for (index, lens) in LENS_ORDER.iter().enumerate() {
+            let lens = *lens;
+            let is_selected = selected[index];
+            let id = match lens {
+                Lens::Chat => "lens-segment-chat",
+                Lens::Terminal => "lens-segment-terminal",
+                Lens::Changes => "lens-segment-changes",
+            };
+            segments = segments.child(
+                div()
+                    .id(id)
+                    .test_support()
+                    .aria_selected(is_selected)
+                    .child(
+                        Button::new(format!("{id}-button"))
+                            .label(lens.label())
+                            .xsmall()
+                            .selected(is_selected)
+                            .toggled(is_selected)
+                            .tooltip("Lens — Ctrl+Tab next, Ctrl+Shift+Tab previous")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_lens_from_menu(lens, cx);
+                            })),
+                    ),
+            );
+        }
+        segments.into_any_element()
+    }
+
+    /// The right column's mode switch: three named segments, the current
+    /// mode selected (painted and pressed). Each names its mode, so the
+    /// reader never has to click through the cycle to discover one.
+    fn render_right_column_modes(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let mut modes = div()
+            .id("right-column-modes")
+            .test_support()
+            .aria_label("Right column mode")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1();
+        for mode in [
+            RightColumnMode::Review,
+            RightColumnMode::Transcript,
+            RightColumnMode::SourceControl,
+        ] {
+            let is_selected = mode == self.right_column_mode;
+            let id = match mode {
+                RightColumnMode::Review => "right-column-mode-review",
+                RightColumnMode::Transcript => "right-column-mode-transcript",
+                RightColumnMode::SourceControl => "right-column-mode-source-control",
+            };
+            modes = modes.child(
+                div()
+                    .id(id)
+                    .test_support()
+                    .aria_selected(is_selected)
+                    .child(
+                        Button::new(format!("{id}-button"))
+                            .label(mode.label())
+                            .small()
+                            .selected(is_selected)
+                            .toggled(is_selected)
+                            .h(px(TOUCH_TARGET_PX))
+                            .min_h(px(TOUCH_TARGET_PX))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.right_column_mode = mode;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        modes.into_any_element()
     }
 
     /// The focused workspace's tabs, above the lens content (TabStrip
@@ -1962,8 +2127,8 @@ impl OrionApp {
                                                 style.visible()
                                             })
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_tab_by_id(close_id.clone(), cx);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_tab_by_id(close_id.clone(), window, cx);
                                     })),
                             ),
                     );
@@ -1983,6 +2148,7 @@ impl OrionApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
+                    .child(self.render_lens_segments(cx))
                     .child(
                         Button::new("tab-new-terminal")
                             .ghost()
@@ -2630,7 +2796,7 @@ impl Render for OrionApp {
                 .update(cx, |view, _cx| view.set_agent_label(&agent_label));
         }
 
-        // The Changes lens' 2s polls run only while it is active; views are
+        // The Changes lens' 5s polls run only while it is active; views are
         // preserved between lens switches (entities stay mounted above).
         let prefs = self.settings.update(cx, |view, cx| view.prefs(cx));
         if self.last_render_prefs.as_ref() != Some(&prefs) {
@@ -3003,15 +3169,11 @@ impl Render for OrionApp {
                                         .aria_label("right column mode")
                                         .h(px(TOUCH_TARGET_PX))
                                         .min_w(px(TOUCH_TARGET_PX))
-                                        .child(
-                                            Button::new("right-column-mode-button")
-                                                .label(self.right_column_mode.label())
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.right_column_mode =
-                                                        this.right_column_mode.next();
-                                                    cx.notify();
-                                                })),
-                                        ),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(self.render_right_column_modes(cx)),
                                 )
                                 .when(
                                     self.right_column_mode == RightColumnMode::Transcript,
@@ -3104,9 +3266,6 @@ impl Render for OrionApp {
             .size_full()
             .bg(theme.window_bg())
             .track_focus(&self.focus_handle)
-            .when(self.focus_handle.is_focused(window), |el| {
-                el.focus_ring_style(window, cx)
-            })
             .on_action(cx.listener(|this, _: &FocusSidebarSearch, window, cx| {
                 let focused = window.focused(cx);
                 let text_entry = [
@@ -3115,9 +3274,7 @@ impl Render for OrionApp {
                     this.chat_view.read(cx).composer_focus(cx),
                     this.split_chat_view.read(cx).composer_focus(cx),
                 ];
-                let in_modal = this.settings.read(cx).is_open()
-                    || this.new_workspace.read(cx).is_open()
-                    || this.shell_picker.read(cx).is_open();
+                let in_modal = this.any_modal_open(cx);
                 if in_modal
                     || text_entry
                         .iter()
@@ -3132,6 +3289,36 @@ impl Render for OrionApp {
                     return;
                 }
                 focus_search(&this.workspace_sidebar, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextLens, _, cx| {
+                if this.any_modal_open(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                let next = cycle_lens(this.current_lens(), true);
+                this.set_lens_from_menu(next, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PreviousLens, _, cx| {
+                if this.any_modal_open(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                let previous = cycle_lens(this.current_lens(), false);
+                this.set_lens_from_menu(previous, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleReviewColumn, _, cx| {
+                if this.any_modal_open(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                this.toggle_review(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                if this.any_modal_open(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                this.toggle_sidebar(cx);
             }))
             .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                 this.handle_editing_key(ev, cx)
@@ -3223,9 +3410,16 @@ pub fn register_search_shortcuts(cx: &mut App) {
     bind_search_keys(cx, &[]);
 }
 
-/// The saved keybinding rules on top of the defaults. A rule naming the search
-/// command replaces both default keys; other commands are left to their own
-/// registration.
+/// The shell shortcuts' shipped defaults, on the search registration pattern:
+/// bound once at startup, then any saved rule naming the command replaces
+/// them (see `register_saved_shortcuts`).
+pub fn register_shell_shortcuts(cx: &mut App) {
+    bind_shell_keys(cx, &[]);
+}
+
+/// The saved keybinding rules on top of the defaults. A rule naming a command
+/// replaces its default keys; commands with no rule keep their defaults (and
+/// are bound again here, as search always was).
 pub fn register_saved_shortcuts(cx: &mut App, document: &Value) {
     let rules = document
         .get("keybindings")
@@ -3233,6 +3427,7 @@ pub fn register_saved_shortcuts(cx: &mut App, document: &Value) {
         .cloned()
         .unwrap_or_default();
     bind_search_keys(cx, &rules);
+    bind_shell_keys(cx, &rules);
 }
 
 /// The command id the search shortcut rules name.
@@ -3240,6 +3435,20 @@ pub const FOCUS_SEARCH_COMMAND: &str = "sidebar.focusSearch";
 
 /// The keys the search command is bound to when nothing overrode it.
 pub const DEFAULT_SEARCH_KEYS: [&str; 2] = ["/", "ctrl-k"];
+
+/// The command ids the shell shortcut rules name.
+pub const NEXT_LENS_COMMAND: &str = "shell.nextLens";
+pub const PREVIOUS_LENS_COMMAND: &str = "shell.previousLens";
+pub const TOGGLE_REVIEW_COLUMN_COMMAND: &str = "shell.toggleReviewColumn";
+pub const TOGGLE_SIDEBAR_COMMAND: &str = "shell.toggleSidebar";
+
+/// The keys each shell command is bound to when nothing overrode it. Lens
+/// cycling follows the browser tab chords; the toggles follow the usual
+/// primary/secondary sidebar chords. None collides with search (`/`, Ctrl+K).
+pub const DEFAULT_NEXT_LENS_KEYS: [&str; 1] = ["ctrl-tab"];
+pub const DEFAULT_PREVIOUS_LENS_KEYS: [&str; 1] = ["ctrl-shift-tab"];
+pub const DEFAULT_TOGGLE_REVIEW_COLUMN_KEYS: [&str; 1] = ["ctrl-alt-b"];
+pub const DEFAULT_TOGGLE_SIDEBAR_KEYS: [&str; 1] = ["ctrl-b"];
 
 /// Parse the settings field's comma-separated keys: trimmed, non-empty,
 /// de-duplicated, and capped so a pasted novel cannot flood the keymap.
@@ -3260,23 +3469,24 @@ const MAX_SEARCH_KEYS: usize = 8;
 
 /// The saved search keys, or the defaults when nothing overrode them.
 pub fn saved_search_keys(document: &Value) -> Vec<String> {
+    saved_keys_for_command(document, FOCUS_SEARCH_COMMAND, &DEFAULT_SEARCH_KEYS)
+}
+
+/// The saved keys naming `command`, or `defaults` when no rule overrode them:
+/// the one resolution every shortcut command shares.
+pub fn saved_keys_for_command(document: &Value, command: &str, defaults: &[&str]) -> Vec<String> {
     let rules: Vec<&Value> = document
         .get("keybindings")
         .and_then(Value::as_array)
         .map(|rules| {
             rules
                 .iter()
-                .filter(|rule| {
-                    rule.get("command").and_then(Value::as_str) == Some(FOCUS_SEARCH_COMMAND)
-                })
+                .filter(|rule| rule.get("command").and_then(Value::as_str) == Some(command))
                 .collect()
         })
         .unwrap_or_default();
     if rules.is_empty() {
-        return DEFAULT_SEARCH_KEYS
-            .iter()
-            .map(|key| key.to_string())
-            .collect();
+        return defaults.iter().map(|key| key.to_string()).collect();
     }
     rules
         .iter()
@@ -3294,19 +3504,55 @@ fn bind_search_keys(cx: &mut App, rules: &[Value]) {
     }
 }
 
+fn bind_shell_keys(cx: &mut App, rules: &[Value]) {
+    let document = json!({ "keybindings": rules });
+    // `KeyBinding` keeps its key for the process lifetime, and this runs
+    // once at startup with at most a handful of short keys.
+    for key in saved_keys_for_command(&document, NEXT_LENS_COMMAND, &DEFAULT_NEXT_LENS_KEYS) {
+        let key: &'static str = Box::leak(key.into_boxed_str());
+        cx.bind_keys([KeyBinding::new(key, NextLens, None)]);
+    }
+    for key in saved_keys_for_command(
+        &document,
+        PREVIOUS_LENS_COMMAND,
+        &DEFAULT_PREVIOUS_LENS_KEYS,
+    ) {
+        let key: &'static str = Box::leak(key.into_boxed_str());
+        cx.bind_keys([KeyBinding::new(key, PreviousLens, None)]);
+    }
+    for key in saved_keys_for_command(
+        &document,
+        TOGGLE_REVIEW_COLUMN_COMMAND,
+        &DEFAULT_TOGGLE_REVIEW_COLUMN_KEYS,
+    ) {
+        let key: &'static str = Box::leak(key.into_boxed_str());
+        cx.bind_keys([KeyBinding::new(key, ToggleReviewColumn, None)]);
+    }
+    for key in saved_keys_for_command(
+        &document,
+        TOGGLE_SIDEBAR_COMMAND,
+        &DEFAULT_TOGGLE_SIDEBAR_KEYS,
+    ) {
+        let key: &'static str = Box::leak(key.into_boxed_str());
+        cx.bind_keys([KeyBinding::new(key, ToggleSidebar, None)]);
+    }
+}
+
 pub fn run() {
     gpui_kit::application().with_assets(ShellAssets).run(|cx| {
         gpui_kit::init(cx);
         let document = Store::at(default_data_dir()).load_preferences();
         let saved = document.get("settings").cloned();
         register_search_shortcuts(cx);
+        register_shell_shortcuts(cx);
         register_saved_shortcuts(cx, &document);
         let prefs = saved
             .as_ref()
             .map(crate::settings::Preferences::from_settings)
             .unwrap_or_default();
-        let display = cx
-            .displays()
+        let displays = cx.displays();
+        let display_id = displays.first().map(|display| display.id());
+        let display = displays
             .first()
             .map(|display| display.bounds())
             .unwrap_or_else(|| Bounds::new(Point::default(), Size::new(px(1920.0), px(1080.0))));
@@ -3324,7 +3570,7 @@ pub fn run() {
                     Size::new(px(clamped.width), px(clamped.height)),
                 ))
             }
-            None => WindowBounds::centered(None, Size::new(px(1600.0), px(900.0)), cx),
+            None => WindowBounds::centered(display_id, Size::new(px(1600.0), px(900.0)), cx),
         };
         gpui_kit::open_window(
             WindowOptions {
@@ -3374,6 +3620,37 @@ mod tests {
             vec!["/".to_string(), "ctrl-k".to_string()]
         );
         println!("QA keybindings: saved rules replace the default search keys");
+    }
+
+    #[::core::prelude::v1::test]
+    fn saved_shell_keys_override_their_defaults() {
+        let document = json!({ "keybindings": [
+            { "key": "ctrl-.", "command": NEXT_LENS_COMMAND },
+            { "key": "ctrl-j", "command": "other.command" }
+        ]});
+        assert_eq!(
+            saved_keys_for_command(&document, NEXT_LENS_COMMAND, &DEFAULT_NEXT_LENS_KEYS),
+            vec!["ctrl-.".to_string()],
+            "a saved rule replaces the next-lens default"
+        );
+        assert_eq!(
+            saved_keys_for_command(
+                &document,
+                TOGGLE_SIDEBAR_COMMAND,
+                &DEFAULT_TOGGLE_SIDEBAR_KEYS
+            ),
+            vec!["ctrl-b".to_string()],
+            "a command with no rule keeps its default"
+        );
+        assert_eq!(
+            saved_keys_for_command(
+                &json!({}),
+                PREVIOUS_LENS_COMMAND,
+                &DEFAULT_PREVIOUS_LENS_KEYS
+            ),
+            vec!["ctrl-shift-tab".to_string()],
+            "no document at all still yields the shipped defaults"
+        );
     }
 
     crate::orion_test!(
@@ -4219,6 +4496,18 @@ mod tests {
         })
     }
 
+    /// The shell snapshot with every pane settled: closing its tab must not
+    /// ask for confirmation.
+    fn idle_shell_snapshot() -> Value {
+        let mut snapshot = shell_snapshot();
+        snapshot["workspaces"][0]["agent_status"] = json!("idle");
+        snapshot["tabs"][0]["agent_status"] = json!("idle");
+        for pane in snapshot["panes"].as_array_mut().expect("panes") {
+            pane["agent_status"] = json!("idle");
+        }
+        snapshot
+    }
+
     fn one_host() -> Value {
         json!({ "machines": [{
             "id": "local", "name": "This PC", "kind": "local",
@@ -4281,22 +4570,11 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
         runtime: Arc<dyn Runtime>,
     ) -> (gpui_kit::AnyWindowHandle, Entity<OrionApp>) {
-        let task = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        Default::default(),
-                        size(px(1280.0), px(800.0)),
-                    ))),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| OrionApp::with_runtime(window, cx, runtime, None)),
-            )
+        let window = cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
+            OrionApp::with_runtime(window, cx, runtime, None)
         });
-        cx.foreground_executor()
-            .block_test(task)
-            .expect("the shell window")
+        let root = window.root(cx).expect("the shell window");
+        (window.into(), root)
     }
 
     crate::orion_test!(
@@ -4405,7 +4683,7 @@ mod tests {
             );
 
             let _ = cx.update_window(handle, |_, window, cx| {
-                window.click("right-column-mode-button", cx)
+                window.click("right-column-mode-source-control", cx)
             });
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
@@ -4630,10 +4908,17 @@ mod tests {
         }
     );
 
-    fn click_mode_button(cx: &mut gpui_kit::TestAppContext, handle: gpui_kit::AnyWindowHandle) {
-        let _ = cx.update_window(handle, |_, window, cx| {
-            window.click("right-column-mode-button", cx)
-        });
+    fn click_mode_button(
+        cx: &mut gpui_kit::TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        mode: RightColumnMode,
+    ) {
+        let selector = match mode {
+            RightColumnMode::Review => "right-column-mode-review",
+            RightColumnMode::Transcript => "right-column-mode-transcript",
+            RightColumnMode::SourceControl => "right-column-mode-source-control",
+        };
+        let _ = cx.update_window(handle, |_, window, cx| window.click(selector, cx));
         cx.run_until_parked();
         let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
     }
@@ -4674,11 +4959,11 @@ mod tests {
                 "Transcript mode names Transcript on the mode control"
             );
 
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::SourceControl);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
                 RightColumnMode::SourceControl,
-                "the first click reaches Source Control"
+                "the Source Control segment reaches Source Control"
             );
 
             assert!(
@@ -4730,11 +5015,11 @@ mod tests {
                 Vec::<String>::new(),
                 "reaching and rendering the panel issues no POST"
             );
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::Review);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
                 RightColumnMode::Review,
-                "one more click still reaches Review"
+                "the Review segment reaches Review directly"
             );
             println!(
                 "QA source_control_mode: third mode reachable, control height={}, panel selectors present, POSTs={:?}",
@@ -4754,7 +5039,7 @@ mod tests {
             let (handle, root) = open_shell(cx, runtime);
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::SourceControl);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
                 RightColumnMode::SourceControl,
@@ -4841,7 +5126,7 @@ mod tests {
                 )
             });
 
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::SourceControl);
             cx.update_window(handle, |_, window, cx| {
                 root.update(cx, |app, cx| {
                     app.source_control.update(cx, |panel, cx| {
@@ -4857,11 +5142,11 @@ mod tests {
                 "the reader's words are in the Source Control draft"
             );
 
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::Review);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
                 RightColumnMode::Review,
-                "one click returns to Review"
+                "the Review segment returns to Review"
             );
             assert!(
                 cx.update_window(handle, |_, window, _| window
@@ -4870,8 +5155,8 @@ mod tests {
                     .expect("the window"),
                 "Review is functional after the round trip"
             );
-            click_mode_button(cx, handle);
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::Transcript);
+            click_mode_button(cx, handle, RightColumnMode::SourceControl);
             assert_eq!(
                 cx.update(|app| root.read(app).right_column_mode),
                 RightColumnMode::SourceControl,
@@ -4944,7 +5229,7 @@ mod tests {
             let (handle, root) = open_shell(cx, runtime);
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::SourceControl);
 
             let (ready, blocked) = cx
                 .update_window(handle, |_, window, _| {
@@ -4996,7 +5281,7 @@ mod tests {
             let (handle, root) = open_shell(cx, runtime);
             cx.run_until_parked();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
-            click_mode_button(cx, handle);
+            click_mode_button(cx, handle, RightColumnMode::SourceControl);
 
             assert!(
                 cx.update_window(handle, |_, window, _| window
@@ -5097,7 +5382,12 @@ mod tests {
 
     crate::orion_test!(
         fn closing_a_tab_dispatches_off_the_ui_thread(cx: &mut gpui_kit::TestAppContext) {
-            let fixture = Arc::new(ShellFixture::new());
+            // An idle tab closes immediately, so this test still reaches the
+            // dispatch it measures; a running one asks first (covered below).
+            let fixture = Arc::new(ShellFixture {
+                snapshot: idle_shell_snapshot(),
+                ..ShellFixture::new()
+            });
             let (close_threads, close_thread_rx) = flume::unbounded();
             let runtime: Arc<dyn Runtime> = Arc::new(CloseThreadFixture {
                 inner: Arc::clone(&fixture),
@@ -5127,6 +5417,299 @@ mod tests {
                 1,
                 "the close is still dispatched exactly once"
             );
+        }
+    );
+
+    crate::orion_test!(
+        fn closing_a_tab_with_a_running_agent_asks_first_and_cancel_keeps_it(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            // The default shell snapshot's tab-1 panes are working. The
+            // shell is opened under a kit Root (as production's
+            // `gpui_kit::open_window` puts it) because the confirmation
+            // dialog is a Root-owned overlay the plain test window lacks.
+            let fixture = Arc::new(ShellFixture::new());
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (_shell, cx) = cx.add_window_view(|window, cx| {
+                let view = cx.new(|cx| OrionApp::with_runtime(window, cx, runtime, None));
+                gpui_kit::base::Root::new(view, window, cx)
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+
+            cx.update(|window, cx| window.click("tab-close-tab-1", cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update(|window, _| window.try_find_by_label("Close running agent?").is_some()),
+                "a tab with a running agent asks for confirmation first"
+            );
+            assert_eq!(
+                posts(&fixture)
+                    .into_iter()
+                    .filter(|path| path == "/api/tab/close")
+                    .count(),
+                0,
+                "nothing is closed before the reader confirms"
+            );
+
+            cx.update(|window, cx| window.click("cancel", cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert_eq!(
+                posts(&fixture)
+                    .into_iter()
+                    .filter(|path| path == "/api/tab/close")
+                    .count(),
+                0,
+                "cancel leaves the running tab untouched"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find_by_label("Close running agent?").is_none()),
+                "cancel dismisses the confirmation"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn closing_an_idle_tab_closes_immediately(cx: &mut gpui_kit::TestAppContext) {
+            let fixture = Arc::new(ShellFixture {
+                snapshot: idle_shell_snapshot(),
+                ..ShellFixture::new()
+            });
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, _root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            let _ = cx.update_window(handle, |_, window, cx| window.click("tab-close-tab-1", cx));
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Close running agent?")
+                    .is_none())
+                    .expect("the window"),
+                "an idle tab asks for no confirmation"
+            );
+
+            // The close runs on its own thread; wait for that dispatch the
+            // way the off-thread test does, by observing the wire.
+            let mut dispatched = false;
+            for _ in 0..500 {
+                if posts(&fixture)
+                    .into_iter()
+                    .filter(|path| path == "/api/tab/close")
+                    .count()
+                    == 1
+                {
+                    dispatched = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(dispatched, "an idle tab closes immediately, exactly once");
+        }
+    );
+
+    crate::orion_test!(
+        fn clicking_a_lens_segment_switches_the_lens_and_marks_it_selected(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let fixture = Arc::new(ShellFixture::new());
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            let selected = |cx: &mut gpui_kit::TestAppContext, id: &'static str| {
+                cx.update_window(handle, |_, window, _| window.find(id).selected())
+                    .expect("the window")
+            };
+            assert_eq!(
+                cx.update(|app| root.read(app).current_lens()),
+                Lens::Chat,
+                "the shell starts on the Chat lens"
+            );
+            assert_eq!(
+                selected(cx, "lens-segment-chat"),
+                Some(true),
+                "the Chat segment starts selected"
+            );
+            assert_eq!(
+                selected(cx, "lens-segment-terminal"),
+                Some(false),
+                "the Terminal segment starts unselected"
+            );
+
+            let _ = cx.update_window(handle, |_, window, cx| {
+                window.click("lens-segment-terminal", cx)
+            });
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            assert_eq!(
+                cx.update(|app| root.read(app).current_lens()),
+                Lens::Terminal,
+                "clicking the Terminal segment switches to it"
+            );
+            assert_eq!(
+                selected(cx, "lens-segment-terminal"),
+                Some(true),
+                "the Terminal segment now reads selected"
+            );
+            assert_eq!(
+                selected(cx, "lens-segment-chat"),
+                Some(false),
+                "and Chat no longer does"
+            );
+
+            let _ = cx.update_window(handle, |_, window, cx| {
+                window.click("lens-segment-changes", cx)
+            });
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            assert_eq!(
+                cx.update(|app| root.read(app).current_lens()),
+                Lens::Changes,
+                "clicking the Changes segment switches to it"
+            );
+            assert_eq!(
+                selected(cx, "lens-segment-changes"),
+                Some(true),
+                "the Changes segment now reads selected"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn shell_shortcuts_cycle_the_lens_and_toggle_the_columns(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            cx.update(register_shell_shortcuts);
+            let fixture = Arc::new(ShellFixture::new());
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            // Dispatch from the app root, the surface the actions hang on.
+            cx.update_window(handle, |_, window, app| {
+                let focus = root.read(app).focus_handle.clone();
+                focus.focus(window, app);
+            })
+            .expect("the window");
+
+            let press = |cx: &mut gpui_kit::TestAppContext, key: &str| {
+                // Each press starts from the app root: switching to the
+                // Terminal lens leaves focus in the terminal, which rightly
+                // keeps its own Tab chords (backtab goes to the agent).
+                let _ = cx.update_window(handle, |_, window, app| {
+                    let focus = root.read(app).focus_handle.clone();
+                    focus.focus(window, app);
+                    window.press(key, app)
+                });
+                cx.run_until_parked();
+                let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+            };
+
+            press(cx, "ctrl-tab");
+            assert_eq!(
+                cx.update(|app| root.read(app).current_lens()),
+                Lens::Terminal,
+                "ctrl-tab cycles Chat forward to Terminal"
+            );
+            press(cx, "ctrl-tab");
+            assert_eq!(
+                cx.update(|app| root.read(app).current_lens()),
+                Lens::Changes,
+                "ctrl-tab again reaches Changes"
+            );
+            press(cx, "ctrl-shift-tab");
+            assert_eq!(
+                cx.update(|app| root.read(app).current_lens()),
+                Lens::Terminal,
+                "ctrl-shift-tab cycles back"
+            );
+
+            assert!(
+                cx.update(|app| root.read(app).review_open),
+                "the review column starts open"
+            );
+            press(cx, "ctrl-alt-b");
+            assert!(
+                !cx.update(|app| root.read(app).review_open),
+                "ctrl-alt-b toggles the review column closed"
+            );
+            press(cx, "ctrl-alt-b");
+            assert!(
+                cx.update(|app| root.read(app).review_open),
+                "and open again"
+            );
+
+            assert!(
+                cx.update(|app| root.read(app).sidebar_open),
+                "the sidebar starts open"
+            );
+            press(cx, "ctrl-b");
+            assert!(
+                !cx.update(|app| root.read(app).sidebar_open),
+                "ctrl-b toggles the sidebar closed"
+            );
+            press(cx, "ctrl-b");
+            assert!(
+                cx.update(|app| root.read(app).sidebar_open),
+                "and open again"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn right_column_segments_select_each_mode(cx: &mut gpui_kit::TestAppContext) {
+            let fixture = Arc::new(ShellFixture::new());
+            let runtime: Arc<dyn Runtime> = fixture.clone();
+            let (handle, root) = open_shell(cx, runtime);
+            cx.run_until_parked();
+            let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+            let selected = |cx: &mut gpui_kit::TestAppContext, id: &'static str| {
+                cx.update_window(handle, |_, window, _| window.find(id).selected())
+                    .expect("the window")
+            };
+            assert_eq!(
+                cx.update(|app| root.read(app).right_column_mode),
+                RightColumnMode::Transcript,
+                "the right column defaults to Transcript"
+            );
+            assert_eq!(
+                selected(cx, "right-column-mode-transcript"),
+                Some(true),
+                "the Transcript segment starts selected"
+            );
+
+            for (selector, mode) in [
+                ("right-column-mode-review", RightColumnMode::Review),
+                (
+                    "right-column-mode-source-control",
+                    RightColumnMode::SourceControl,
+                ),
+                ("right-column-mode-transcript", RightColumnMode::Transcript),
+            ] {
+                let _ = cx.update_window(handle, |_, window, cx| window.click(selector, cx));
+                cx.run_until_parked();
+                let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+                assert_eq!(
+                    cx.update(|app| root.read(app).right_column_mode),
+                    mode,
+                    "clicking {selector} selects {mode:?}"
+                );
+                assert_eq!(
+                    selected(cx, selector),
+                    Some(true),
+                    "the {mode:?} segment reads selected"
+                );
+            }
         }
     );
 }

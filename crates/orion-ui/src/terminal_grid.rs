@@ -25,9 +25,8 @@ use crate::sprites::{block_rects, classify_block_sprite, snap_rect, BlockSprite}
 use crate::theme::Theme;
 use gpui_kit::{
     fill, point, px, size, App, Bounds, ContentMask, Element, ElementId, Font, FontStyle,
-    FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point,
-    Refineable, Rgba, SharedString, Style, StyleRefinement, Styled, TextAlign, TextRun,
-    UnderlineStyle, Window,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point, Refineable,
+    Rgba, SharedString, Style, StyleRefinement, Styled, TextAlign, TextRun, UnderlineStyle, Window,
 };
 use orion_core::terminal_engine::TermCell;
 use std::cell::RefCell;

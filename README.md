@@ -7,21 +7,20 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-666666?labelColor=333333" alt="MIT license"></a>
-  <a href="#desktop-app"><img src="https://img.shields.io/badge/desktop-GPUI%20%7C%20pure%20Rust-blue?labelColor=222222" alt="GPUI, pure Rust"></a>
+  <a href="#architecture"><img src="https://img.shields.io/badge/desktop-GPUI%20%7C%20pure%20Rust-blue?labelColor=222222" alt="GPUI, pure Rust"></a>
   <a href="#supported-agents"><img src="https://img.shields.io/badge/agents-Claude%20%7C%20Codex%20%7C%20Agy%20%7C%20OpenCode-emerald?labelColor=222222" alt="Supported Agents"></a>
-  <a href="#mobile-remote"><img src="https://img.shields.io/badge/companion-PWA%20%2B%20Tailscale-purple?labelColor=222222" alt="Mobile PWA"></a>
 </p>
 
 ---
 
 ## What is Orion?
 
-Orion is a standalone, local-first control center for autonomous and interactive AI coding agents. Run multiple agents in parallel across separate git worktrees, monitor their thoughts and tool executions as clean conversational chat turns, approve permissions with a tap from your phone, and instantly drop into live terminal sessions whenever you need low-level control.
+Orion is a standalone, local-first control center for autonomous and interactive AI coding agents. Run multiple agents in parallel across separate git worktrees, monitor their thoughts and tool executions as clean conversational chat turns, approve permissions with a tap, and instantly drop into live terminal sessions whenever you need low-level control.
 
 Orion brings the best concepts of modern agent tooling together into an independent, high-performance architecture:
 - **Zero Daemon Dependencies:** Does not depend on external terminal multiplexers. Orion natively allocates PTYs and supervises processes using Rust.
 - **Native GPUI Desktop App:** A pure-Rust desktop application for macOS, Windows, and Linux. No web view, no JavaScript, no bundler.
-- **Mobile Companion PWA:** Zero-install mobile client served over your private Tailscale tailnet (`tailscale serve`) or local Wi-Fi with instant QR code pairing.
+- **Remote & Headless:** The same engine runs headless through `orion serve` over your private Tailscale tailnet or LAN, with `orion-rt` for agent-facing CLI control and device pairing from Settings → Devices.
 - **Bring Your Own Subscriptions:** Works directly with the agent CLIs you already have authenticated (`claude`, `codex`, `opencode`, `cursor`, `grok`, etc.). No extra tokens or subscription markups.
 - **Private & Telemetry-Free:** Your code, transcripts, and credentials never touch a remote SaaS server.
 
@@ -37,7 +36,7 @@ Orion brings the best concepts of modern agent tooling together into an independ
     </td>
     <td width="50%" valign="top">
       <b>One-Tap Prompt Approvals</b><br>
-      Elevates tool approval requests (`git push`, file edits, shell commands) and multi-choice questions into interactive cards you can answer with one thumb from your phone.
+      Elevates tool approval requests (`git push`, file edits, shell commands) and multi-choice questions into interactive cards you can answer with one click.
     </td>
   </tr>
   <tr>
@@ -52,12 +51,12 @@ Orion brings the best concepts of modern agent tooling together into an independ
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <b>Tailscale Remote Pairing</b><br>
-      Instant secure pairing via Tailscale Serve. Scan the desktop QR code with your phone to open your full dashboard anywhere—on the couch, commute, or walking.
+      <b>Tailscale Remote Access</b><br>
+      Reach the gateway over your private tailnet with <code>tailscale serve --https</code>, or stay on the LAN. Devices pair with a short code from Settings → Devices - no account, no cloud service.
     </td>
     <td width="50%" valign="top">
-      <b>Hands-Free Voice Dictation</b><br>
-      Dictate complex prompts and reviews into the composer using browser speech recognition or high-fidelity local/OpenAI Whisper transcription.
+      <b>Source Control, In-App</b><br>
+      Review changed files, stage, commit, push, and open a pull request through the <code>gh</code> CLI - no third-party git bindings and no extra Cargo dependencies.
     </td>
   </tr>
 </table>
@@ -93,11 +92,6 @@ graph LR
         Gpui <--> Core
     end
 
-    subgraph Mobile ["Phone Companion"]
-        Browser["Mobile Safari / Chrome PWA"]
-        TS["Tailscale Serve (HTTPS)"]
-        Browser <--> TS <--> Axum
-    end
 ```
 
 ---
@@ -145,11 +139,11 @@ Run in Headless Server mode (for remote devboxes or Tailscale):
 cargo run --bin orion -- serve --port 7317
 ```
 
-### 3. Connect from Mobile
-1. Ensure [Tailscale](https://tailscale.com) is running on your host and phone.
-2. Open the desktop app or run `orion pair`.
-3. Scan the generated QR code with your phone camera.
-4. Add the page to your Home Screen as an installable PWA.
+### 3. Remote Access
+1. Ensure [Tailscale](https://tailscale.com) is running on the host - or use the LAN address.
+2. Start the headless gateway: `cargo run --bin orion -- serve --port 7317`.
+3. Authenticate: set `ORION_TOKEN` in the server environment, or pair a device from the desktop app (Settings → Devices → "Pair new device").
+4. Expose it remotely with `tailscale serve --https` - never `tailscale funnel`. See [docs/pairing.md](docs/pairing.md).
 
 ---
 
@@ -159,8 +153,9 @@ cargo run --bin orion -- serve --port 7317
 orion/
 ├── crates/orion-core/       # Core Rust engine: PTY, runtime daemon, transcripts, Axum
 ├── crates/orion-ui/         # Native GPUI shell: workspace, chat, terminal, diff
-├── docs/                    # Architecture decisions, ADRs, performance records
-├── PLAN.md                  # Comprehensive engineering roadmap & implementation plan
+├── crates/libghostty-vt/    # Vendored terminal emulator (built with Zig)
+├── docs/                    # Architecture, ADRs, agent guides, performance records
+├── PLAN.md                  # Superseded architecture thesis (see docs/architecture.md)
 └── AGENTS.md                # System invariants, security rules, and contributor guidelines
 ```
 

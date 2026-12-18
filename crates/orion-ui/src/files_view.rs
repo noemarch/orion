@@ -19,7 +19,7 @@
 //! pushes the width the view actually receives in via
 //! [`FileTree::set_available_width`].
 //!
-//! Polling: 2s timer like `ChatView` (the engine already owns `notify`
+//! Polling: 5s timer like `ChatView` (the engine already owns `notify`
 //! watchers; GPUI views poll rather than adding a second watcher to
 //! `orion-ui`), and only while visible (the Changes lens is active).
 
@@ -240,7 +240,7 @@ impl FileTree {
         }
     }
 
-    /// Whether the 2s poll runs (the Changes lens is active).
+    /// Whether the 5s poll runs (the Changes lens is active).
     pub fn set_visible(&mut self, cx: &mut Context<Self>, visible: bool) {
         if self.visible == visible {
             return;

@@ -45,6 +45,12 @@ pub enum RowState {
     Offline,
 }
 
+/// What the sidebar may paint in a row's state slot.
+///
+/// `runtime_online` in [`row_state`] is the EFFECTIVE online state
+/// (the sidebar's `runtime_online` field), not the app-declared one:
+/// a failed poll folds effective offline in here, so every row paints
+/// `Offline` without touching the declared state.
 pub fn row_state(raw: Option<&str>, is_shell: bool, runtime_online: bool) -> RowState {
     if !runtime_online {
         return RowState::Offline;

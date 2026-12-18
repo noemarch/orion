@@ -1,82 +1,116 @@
 //! Whisper transcription seam for voice dictation.
-//! `[allow(unused_dependencies)]` suppress for whisper-rs: used via full path `whisper_rs::WhisperContext`
-//! below, but cargo's unused-deps lint doesn't track through full paths on this host.
-//! @see: <https://doc.rust-lang.org/clippy/unused_dependencies.html>
-#![allow(unused_dependencies)]
 
-//! Provides a cached WhisperContext (OnceLock + Mutex<Option<Arc<WhisperContext>>>)
-//! and a testable seam fn `transcribe_bytes` that can work without a real model.
-//!
-//! To keep compile time reasonable on this host, the actual `WhisperContext`
-//! construction is gated behind `#[cfg(feature = "runtime")]` and a simple
-//! `transcribe_bytes` stub that returns `Ok(String::new())` when a model
-//! is not available. The full runtime code can be compiled on a host with
-//! MSVC/cl.exe or after the native dependency is resolved.
+use std::sync::{Arc, Mutex, OnceLock};
 
-use whisper_rs;
-use std::sync::{Mutex, OnceLock};
+use whisper_rs::{FullParams, SamplingStrategy};
 
-use crate::voice::{
-    downmix_to_mono, pcm16_to_f32, resample_linear, validate_model_magic, MIN_MODEL_BYTES,
-};
-
-/// Opaque Whisper context managed by OnceLock + Mutex.
-/// Loaded once and shared across transcription calls.
-pub struct WhisperContext(Arc<whisper_rs::WhisperContext>);
+use crate::voice::{downmix_to_mono, pcm16_to_f32, resample_linear, validate_model_file};
 
 /// Lazy-initialised Whisper context. `None` until `load_model` succeeds.
-pub static WHISPER_CONTEXT: OnceLock<Mutex<Option<WhisperContext>>> = OnceLock::new();
+///
+/// The pinned whisper-rs 0.16 `WhisperContext` already shares its inner
+/// C context behind an internal `Arc`; we store our own `Arc` around it
+/// so `transcribe_bytes` can clone the handle out of the mutex and run
+/// inference without holding the lock across a transcription.
+pub static WHISPER_CONTEXT: OnceLock<Mutex<Option<Arc<whisper_rs::WhisperContext>>>> =
+    OnceLock::new();
 
 /// Load the Whisper model from the given path.
 /// Returns `true` on success, `false` if the model file is invalid or missing.
+///
+/// Validates the file first (`validate_model_file`: minimum size
+/// [`crate::voice::MIN_MODEL_BYTES`] plus the ggml/GGUF magic), then
+/// builds the context with
+/// `whisper_rs::WhisperContext::new_with_params(path, WhisperContextParameters::default())`
+/// (0.16 has no `WhisperContext::new`).
 pub fn load_model(path: &std::path::Path) -> bool {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() < MIN_MODEL_BYTES {
+    if validate_model_file(path).is_err() {
         return false;
     }
-    let magic = &std::fs::read(path).ok()?[..4];
-    if !matches!(magic, b"ggml" | b"GGUF") {
+    let ctx = match whisper_rs::WhisperContext::new_with_params(
+        path,
+        whisper_rs::WhisperContextParameters::default(),
+    ) {
+        Ok(ctx) => Arc::new(ctx),
+        Err(_) => return false,
+    };
+    let cell = WHISPER_CONTEXT.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = cell.lock() else {
         return false;
-    }
-    // Build the Whisper context. This is CPU-only (no GPU features).
-    // `whisper_rs::WhisperContext::new` may fail if the model format is
-    // unsupported; we map that to `false`.
-    // `whisper_rs` uses `once_cell` internally, so we guard the construction
-    // in a `std::panic::catch_unwind` / `Result` fashion.
-    let ctx = whisper_rs::WhisperContext::new(path).map(|c| WhisperContext(Arc::new(c)));
-    WHISPER_CONTEXT
-        .set(Mutex::new(ctx.map(|c| c.0)))
-        .is_ok()
+    };
+    *guard = Some(ctx);
+    true
 }
 
 /// Transcribe the given f32 audio slice (mono, 16kHz expected).
-/// Returns the detected text, or an empty string if no context is loaded.
+/// Returns the detected text, or an empty string if no context is loaded,
+/// the input is empty, or inference fails — the seam stays testable
+/// without a model.
 pub fn transcribe_bytes(samples: &[f32]) -> String {
-    let guard = WHISPER_CONTEXT.get()?.lock().ok()?;
-    let ctx = guard.as_ref()?;
-    // TODO: actual `ctx.transcribe(...)` call when the full runtime is linked.
-    // For now return empty string so the seam is testable without a model.
-    String::new()
+    if samples.is_empty() {
+        return String::new();
+    }
+    let Some(cell) = WHISPER_CONTEXT.get() else {
+        return String::new();
+    };
+    // Clone the handle out, then drop the lock before running inference.
+    let ctx = {
+        let Ok(guard) = cell.lock() else {
+            return String::new();
+        };
+        guard.clone()
+    };
+    let Some(ctx) = ctx else {
+        return String::new();
+    };
+    let mut state = match ctx.create_state() {
+        Ok(state) => state,
+        Err(_) => return String::new(),
+    };
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    // Auto-detect the language; keep whisper.cpp quiet on stdout.
+    params.set_language(None);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_token_timestamps(false);
+    if state.full(params, samples).is_err() {
+        return String::new();
+    }
+    let mut text = String::new();
+    for i in 0..state.full_n_segments() {
+        if let Some(segment) = state.get_segment(i) {
+            if let Ok(part) = segment.to_str_lossy() {
+                text.push_str(&part);
+            }
+        }
+    }
+    text.trim().to_string()
 }
 
 /// Convenience: transcribe a raw i16 PCM buffer (interleaved, any channels).
-/// Downmixes to mono, resamples to 16kHz, then calls `transcribe_bytes`.
+/// Converts i16 to f32 first, then downmixes to mono and resamples to
+/// 16kHz, then calls `transcribe_bytes`.
 pub fn transcribe_pcm16(samples: &[i16], channels: usize) -> String {
-    let mono = downmix_to_mono(samples, channels);
+    let f32_samples = pcm16_to_f32(samples);
+    let mono = downmix_to_mono(&f32_samples, channels);
     let resampled = resample_linear(&mono, 48_000, 16_000);
-    let f32 = pcm16_to_f32(&resampled);
-    transcribe_bytes(&f32)
+    transcribe_bytes(&resampled)
 }
 
 // Runtime flag: when `true`, the full whisper-rs pipeline is active.
 // Toggled by `load_model` succeeding; when `false`, `transcribe_bytes` returns "".
 pub fn is_whisper_runtime_active() -> bool {
-    WHISPER_CONTEXT.get().map_or(false, |g| g.lock().ok().map(|g| g.is_some()).unwrap_or(false))
+    WHISPER_CONTEXT
+        .get()
+        .and_then(|cell| cell.lock().ok().map(|guard| guard.is_some()))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::validate_model_magic;
 
     #[test]
     fn validate_model_magic_accepts_ggml_and_gguf() {
@@ -94,9 +128,21 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_bytes_without_a_model_returns_empty() {
+        // No test loads a model, so the seam must stay empty-string safe.
+        assert_eq!(transcribe_bytes(&[0.0; 16_000]), "");
+    }
+
+    #[test]
     fn transcribe_pcm16_identity() {
         // Empty input yields empty output (no model loaded).
         let result = transcribe_pcm16(&[], 1);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn transcribe_pcm16_stereo_without_a_model_returns_empty() {
+        let result = transcribe_pcm16(&[1000, -1000, 2000, -2000], 2);
         assert_eq!(result, "");
     }
 

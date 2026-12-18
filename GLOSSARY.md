@@ -16,7 +16,7 @@ A top-level project container bound to a root working directory (`cwd`). A works
 A tab within a workspace that groups one or more agent panes in a specific layout (single, horizontal split, vertical split).
 
 #### Pane
-A dedicated, interactive AI agent instance. Orion strictly enforces an **agent-only invariant**: every pane owns a supervised process tree running an identified agent CLI (`claude`, `codex`, `opencode`, etc.) connected to a native PTY. Orion never runs generic shells (`bash`, `powershell`).
+A dedicated, interactive AI agent instance. Orion strictly enforces an **agent-only invariant**: every agent pane owns a supervised process tree running an identified agent CLI (`claude`, `codex`, `opencode`, etc.) connected to a native PTY. The one exception is the user-invoked shell pane (`POST /api/pane/shell`), which runs an allow-listed shell (`bash`, `powershell`, ...) and never runs agent status detection.
 _Avoid_: session row
 
 #### Agent

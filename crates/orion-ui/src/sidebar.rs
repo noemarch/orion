@@ -28,6 +28,7 @@ use crate::theme::{Theme, DOT_SIZE_PX, ICON_SIZE_PX, MARK_SIZE_PX, TOUCH_TARGET_
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{v_virtual_list, VirtualListScrollHandle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{
     button::Button, button::ButtonVariants, Icon, Sizable, ThemeStyled, WindowExt,
 };
@@ -56,6 +57,13 @@ const SPACE_4: f32 = 16.0; // --space-4: section padding
 const RADIUS_SM: f32 = 6.0; // --radius-sm: chips and inner controls
 const HEADER_ROW_PX: f32 = 30.0;
 const PANE_ROW_PX: f32 = 48.0;
+/// Character budget for worktree/cwd paths in location lines. Wide enough
+/// that sibling worktrees stay discriminable ("C:\rust-project…\orion"
+/// territory) instead of collapsing to a stub like "C:\r…\orion"; the
+/// row layout still truncates downstream.
+const LOCATION_PATH_CHARS: usize = 24;
+/// Rows travelled by PageUp/PageDown in the tree.
+const TREE_PAGE_ROWS: usize = 10;
 
 fn truncate_middle(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -219,7 +227,7 @@ impl ThreadEntry {
         if worktree.is_none() && branch.is_none() {
             return String::new();
         }
-        let path = truncate_middle(worktree.unwrap_or_default(), 10);
+        let path = truncate_middle(worktree.unwrap_or_default(), LOCATION_PATH_CHARS);
         match branch {
             Some(branch) if path.is_empty() => branch.to_string(),
             Some(branch) => format!("{branch} · {path}"),
@@ -295,7 +303,13 @@ enum TreeCursor {
 /// it in when the wire body changes (stale rows are swept with it).
 pub struct WorkspaceSidebar {
     engine: Option<Arc<dyn Runtime>>,
-    runtime_connected: bool,
+    /// The app-declared runtime notice (`set_runtime_online`): what the
+    /// app last told the sidebar about connectivity. A good poll must
+    /// never resurrect an app-declared offline — see `apply_session`.
+    runtime_notice_online: bool,
+    /// The EFFECTIVE runtime state the sidebar paints from. A failed or
+    /// non-200 poll forces this offline without touching the declared
+    /// notice; a 200 poll restores it to the declared state.
     runtime_online: bool,
     snapshot: Option<Value>,
     last_body: Option<String>,
@@ -338,7 +352,7 @@ impl WorkspaceSidebar {
         );
         let view = Self {
             engine: None,
-            runtime_connected: true,
+            runtime_notice_online: true,
             runtime_online: true,
             snapshot: None,
             last_body: None,
@@ -367,8 +381,12 @@ impl WorkspaceSidebar {
         self.refresh();
     }
 
+    /// The app declares the runtime's connectivity here (notice): both
+    /// the declared notice and the effective state move together. A
+    /// later failed poll can still force the effective state offline
+    /// without rewriting this notice (see `apply_session`).
     pub fn set_runtime_online(&mut self, online: bool, cx: &mut Context<Self>) {
-        self.runtime_connected = online;
+        self.runtime_notice_online = online;
         if self.runtime_online != online {
             self.runtime_online = online;
             cx.notify();
@@ -589,7 +607,9 @@ impl WorkspaceSidebar {
                 let status_line = match state {
                     session_status::RowState::Working => format!("working{suffix}"),
                     session_status::RowState::Idle => format!("idle{suffix}"),
-                    session_status::RowState::None => truncate_middle(&subtitle, 10),
+                    session_status::RowState::None => {
+                        truncate_middle(&subtitle, LOCATION_PATH_CHARS)
+                    }
                     session_status::RowState::Offline => "offline".to_string(),
                 };
                 let status_line =
@@ -643,6 +663,28 @@ impl WorkspaceSidebar {
                 agent.workspace_id.as_str(),
             ),
         }
+    }
+
+    /// The row-menu target a tree row owns, if it paints one. Only
+    /// workspace headers and pane rows carry row controls; project
+    /// headers and thread rows never open a menu.
+    fn row_menu_target(row: &TreeRow) -> Option<RowTarget> {
+        match row {
+            TreeRow::Header { workspace, .. } => Some(RowTarget::Workspace(workspace.id.clone())),
+            TreeRow::Pane { agent, .. } => Some(RowTarget::Pane(agent.pane_id.clone())),
+            TreeRow::ProjectHeader { .. } | TreeRow::Thread { .. } => None,
+        }
+    }
+
+    /// Whether `target` is still present in the visible rows. Used to
+    /// prune stale menu/hover mirrors whose row left the tree
+    /// (collapse, filter, snapshot removal): the framework popover
+    /// then unmounts silently and `on_open_change` never fires, so
+    /// without the prune the mirror would resurrect the next time
+    /// the row reappears.
+    fn target_in_rows(rows: &[TreeRow], target: &RowTarget) -> bool {
+        rows.iter()
+            .any(|row| Self::row_menu_target(row).as_ref() == Some(target))
     }
 
     fn cursor_index(&self, rows: &[TreeRow]) -> Option<usize> {
@@ -854,6 +896,10 @@ impl WorkspaceSidebar {
     fn move_cursor(&mut self, rows: &[TreeRow], index: usize) {
         let (cursor, _) = Self::row_target(&rows[index]);
         self.cursor = Some(cursor);
+        // Keyboard navigation moves away from any row the framework
+        // popover may be anchoring; drop the mirror so it cannot
+        // resurrect when its row scrolls back into view.
+        self.open_menu = None;
         self.scroll.scroll_to_item(index, ScrollStrategy::Top);
     }
 
@@ -886,7 +932,35 @@ impl WorkspaceSidebar {
                 self.move_cursor(&rows, index);
                 cx.notify();
             }
-            "escape" => self.clear_search(window, cx),
+            "home" => {
+                self.move_cursor(&rows, 0);
+                cx.notify();
+            }
+            "end" => {
+                self.move_cursor(&rows, rows.len() - 1);
+                cx.notify();
+            }
+            "pageup" => {
+                let index = match self.cursor_index(&rows) {
+                    Some(current) => current.saturating_sub(TREE_PAGE_ROWS),
+                    None => 0,
+                };
+                self.move_cursor(&rows, index);
+                cx.notify();
+            }
+            "pagedown" => {
+                let index = match self.cursor_index(&rows) {
+                    Some(current) => (current + TREE_PAGE_ROWS).min(rows.len() - 1),
+                    None => rows.len() - 1,
+                };
+                self.move_cursor(&rows, index);
+                cx.notify();
+            }
+            "escape" => {
+                // An open row menu holds focus (the framework popup owns
+                // Escape there), so reaching the tree means no menu is up.
+                self.clear_search(window, cx);
+            }
             "enter" => {
                 let Some(index) = self.cursor_index(&rows) else {
                     return;
@@ -1037,6 +1111,7 @@ impl WorkspaceSidebar {
     fn render_row_controls(
         &self,
         target: &RowTarget,
+        row_height: f32,
         scale: f32,
         reveal: bool,
         status: Option<String>,
@@ -1053,40 +1128,88 @@ impl WorkspaceSidebar {
             RowTarget::Workspace(id) => Some(id.clone()),
             RowTarget::Pane(_) => None,
         };
+        let entity = cx.entity();
+        // The framework popover owns the menu's open state; the row mirrors it
+        // so an open menu keeps the row controls revealed.
+        let mirror_target = target.clone();
         div()
             .absolute()
             .right_0()
             .top_0()
-            .h(px(TOUCH_TARGET_PX))
+            .h(px(row_height))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(2.0 * scale))
             .child(
                 div().when(!revealed, |el| el.invisible()).child(
-                    // gpui-component 1.0 names an icon-only button from its
-                    // tooltip, which would duplicate the row's own status
-                    // label. Name the button explicitly; the tooltip stays
-                    // as its description.
                     Button::new(format!("{prefix}-menu"))
                         .ghost()
                         .accessibility_label("Actions")
                         .icon(IconName::Ellipsis)
                         .tooltip(status.unwrap_or_else(|| "Actions".to_string()))
-                        .min_h(px(TOUCH_TARGET_PX))
+                        .h(px(row_height))
+                        .min_h(px(row_height))
                         .min_w(px(TOUCH_TARGET_PX))
-                        .on_click(cx.listener({
+                        // Framework limitation (pinned gpui-component 1.0.0,
+                        // `menu/popup_menu.rs`): `PopupMenuItem` has no
+                        // `Styled` impl and no size/min-height setter, so
+                        // each popup item's height is owned by the
+                        // framework (its theme menu metrics), not by this
+                        // row. The trigger and close buttons keep their
+                        // own row-height sizing; do not try to size the
+                        // items through the trigger.
+                        .dropdown_menu({
                             let target = target.clone();
-                            move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_menu = if this.open_menu.as_ref() == Some(&target) {
-                                    None
-                                } else {
-                                    Some(target.clone())
+                            let entity = entity.clone();
+                            let workspace_id = workspace_id_for_menu;
+                            move |menu, _, _| {
+                                let menu = match workspace_id.clone() {
+                                    Some(id) => {
+                                        let entity = entity.clone();
+                                        menu.item(PopupMenuItem::new("New terminal here").on_click(
+                                            move |_, _, cx| {
+                                                entity.update(cx, |this, cx| {
+                                                    this.create_pane(&id, cx);
+                                                    this.open_menu = None;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ))
+                                    }
+                                    None => menu,
                                 };
-                                cx.notify();
+                                menu.item(PopupMenuItem::new("Rename").on_click({
+                                    let target = target.clone();
+                                    let entity = entity.clone();
+                                    move |_, window, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.open_rename(target.clone(), window, cx)
+                                        });
+                                    }
+                                }))
+                                .item(
+                                    PopupMenuItem::new("Close").on_click({
+                                        let target = target.clone();
+                                        let entity = entity.clone();
+                                        move |_, window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.request_close(target.clone(), window, cx)
+                                            });
+                                        }
+                                    }),
+                                )
                             }
-                        })),
+                        })
+                        .on_open_change(move |open, _, cx| {
+                            let next = open.then(|| mirror_target.clone());
+                            entity.update(cx, |this, cx| {
+                                if this.open_menu != next {
+                                    this.open_menu = next;
+                                    cx.notify();
+                                }
+                            });
+                        }),
                 ),
             )
             .child(
@@ -1095,7 +1218,8 @@ impl WorkspaceSidebar {
                         .ghost()
                         .icon(IconName::X)
                         .tooltip("Close")
-                        .min_h(px(TOUCH_TARGET_PX))
+                        .h(px(row_height))
+                        .min_h(px(row_height))
                         .min_w(px(TOUCH_TARGET_PX))
                         .on_click(cx.listener({
                             let target = target.clone();
@@ -1106,62 +1230,6 @@ impl WorkspaceSidebar {
                         })),
                 ),
             )
-            .when(menu_open, |el| {
-                el.child(
-                    div()
-                        .id(format!("{prefix}-menu-items"))
-                        .test_support()
-                        .absolute()
-                        .top_full()
-                        .right_0()
-                        .flex()
-                        .flex_col()
-                        .bg(Theme::current().panel_bg())
-                        .when_some(workspace_id_for_menu.clone(), |el, id| {
-                            el.child(
-                                Button::new(format!("{prefix}-menu-terminal"))
-                                    .ghost()
-                                    .label("New terminal here")
-                                    .min_h(px(TOUCH_TARGET_PX))
-                                    .min_w(px(TOUCH_TARGET_PX))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.create_pane(&id, cx);
-                                        this.open_menu = None;
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new(format!("{prefix}-menu-rename"))
-                                .ghost()
-                                .label("Rename")
-                                .min_h(px(TOUCH_TARGET_PX))
-                                .min_w(px(TOUCH_TARGET_PX))
-                                .on_click(cx.listener({
-                                    let target = target.clone();
-                                    move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_rename(target.clone(), window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(format!("{prefix}-menu-close"))
-                                .ghost()
-                                .label("Close")
-                                .min_h(px(TOUCH_TARGET_PX))
-                                .min_w(px(TOUCH_TARGET_PX))
-                                .on_click(cx.listener({
-                                    let target = target.clone();
-                                    move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.request_close(target.clone(), window, cx);
-                                    }
-                                })),
-                        ),
-                )
-            })
     }
 
     fn render_tree_row(
@@ -1181,8 +1249,8 @@ impl WorkspaceSidebar {
                 collapsed,
                 thread_count,
             } => {
-                let focused = self.focus_handle.is_focused(window)
-                    && cursor == Some(&TreeCursor::Project(project_id.clone()));
+                let cursor_here = cursor == Some(&TreeCursor::Project(project_id.clone()));
+                let focused = self.focus_handle.is_focused(window) && cursor_here;
                 let chevron = if *collapsed {
                     IconName::ChevronRight
                 } else {
@@ -1202,6 +1270,7 @@ impl WorkspaceSidebar {
                     .role(gpui_kit::Role::TreeItem)
                     .aria_expanded(!collapsed)
                     .aria_label(label.clone())
+                    .when(cursor_here, |el| el.aria_active_descendant())
                     .when(focused, |el| el.bg(theme.selected_bg()))
                     .on_click(cx.listener({
                         let id = project_id.clone();
@@ -1256,15 +1325,19 @@ impl WorkspaceSidebar {
                         .and_then(Value::as_str)
                         == Some(pane_id)
                 });
-                let focused = self.focus_handle.is_focused(window)
-                    && cursor == Some(&TreeCursor::Thread(thread.id.clone()));
+                let cursor_here = cursor == Some(&TreeCursor::Thread(thread.id.clone()));
+                let focused = self.focus_handle.is_focused(window) && cursor_here;
                 let pane_id = thread.pane_id.clone();
                 div()
                     .id(format!("sidebar-thread-{}", thread.id))
                     .test_support()
                     .role(gpui_kit::Role::Row)
                     .aria_selected(selected)
-                    .aria_label(status_line.clone())
+                    .aria_label(thread.label.clone())
+                    .when(!status_line.is_empty(), |el| {
+                        el.aria_description(status_line.clone())
+                    })
+                    .when(cursor_here, |el| el.aria_active_descendant())
                     .h(px(PANE_ROW_PX))
                     .w_full()
                     .flex()
@@ -1389,8 +1462,8 @@ impl WorkspaceSidebar {
             } => {
                 let id = workspace.id.clone();
                 let editing = self.inline_edit.as_ref() == Some(&RowTarget::Workspace(id.clone()));
-                let focused = self.focus_handle.is_focused(window)
-                    && cursor == Some(&TreeCursor::Header(id.clone()));
+                let cursor_here = cursor == Some(&TreeCursor::Header(id.clone()));
+                let focused = self.focus_handle.is_focused(window) && cursor_here;
                 let chevron = if *collapsed {
                     IconName::ChevronRight
                 } else {
@@ -1416,7 +1489,9 @@ impl WorkspaceSidebar {
                     .pr(px(2.0 * TOUCH_TARGET_PX + SPACE_1 * scale))
                     .role(gpui_kit::Role::TreeItem)
                     .aria_expanded(!collapsed)
+                    .aria_label(workspace.label.clone())
                     .aria_selected(workspace.focused)
+                    .when(cursor_here, |el| el.aria_active_descendant())
                     .when(workspace.focused, |el| el.bg(theme.selected_bg()))
                     .when(focused, |el| {
                         el.child(
@@ -1490,6 +1565,7 @@ impl WorkspaceSidebar {
                     )
                     .child(self.render_row_controls(
                         &RowTarget::Workspace(id.clone()),
+                        HEADER_ROW_PX,
                         scale,
                         focused || rail,
                         None,
@@ -1508,6 +1584,13 @@ impl WorkspaceSidebar {
                 let editing = self.inline_edit.as_ref() == Some(&RowTarget::Pane(pane_id.clone()));
                 let needs_input = matches!(agent.status, AgentStatus::Blocked);
                 let selected = agent.selected;
+                let cursor_here =
+                    matches!(cursor, Some(TreeCursor::Pane(id)) if id == &agent.pane_id);
+                let row_title = if agent.title.is_empty() {
+                    display_name.clone()
+                } else {
+                    agent.title.clone()
+                };
                 let focused = self.focus_handle.is_focused(window)
                     && match cursor {
                         Some(TreeCursor::Pane(id)) => id == &agent.pane_id,
@@ -1529,7 +1612,11 @@ impl WorkspaceSidebar {
                     }))
                     .role(gpui_kit::Role::Row)
                     .aria_selected(selected)
-                    .aria_label(status_line.clone())
+                    .aria_label(row_title)
+                    .when(!status_line.is_empty(), |el| {
+                        el.aria_description(status_line.clone())
+                    })
+                    .when(cursor_here, |el| el.aria_active_descendant())
                     .h(px(PANE_ROW_PX))
                     .w_full()
                     .flex()
@@ -1649,6 +1736,7 @@ impl WorkspaceSidebar {
                             })
                             .child(self.render_row_controls(
                                 &RowTarget::Pane(pane_id.clone()),
+                                TOUCH_TARGET_PX,
                                 scale,
                                 keyboard_reveal || rail,
                                 Some(if status_line.is_empty() {
@@ -1913,12 +2001,18 @@ impl WorkspaceSidebar {
     }
 
     /// Apply one `/api/session` answer and report whether the snapshot moved.
+    ///
+    /// Notice-vs-poll: a 200 restores the effective state to the
+    /// app-declared notice (`runtime_notice_online`), so a good poll
+    /// never resurrects an app-declared offline; a non-200 forces the
+    /// effective state offline and leaves the declared notice
+    /// untouched.
     fn apply_session(&mut self, status: u16, body: Value) -> bool {
         if status != 200 {
             self.runtime_online = false;
             return true;
         }
-        self.runtime_online = self.runtime_connected;
+        self.runtime_online = self.runtime_notice_online;
         let encoded = body.to_string();
         if self.last_body.as_deref() == Some(encoded.as_str()) {
             return false;
@@ -2023,10 +2117,32 @@ impl WorkspaceSidebar {
         session_status::badge_color(session_status::state_of(status), theme, pulse)
     }
 
-    /// The offline warning, shown directly above the search row while the
-    /// runtime is unreachable. The app's full-width header owns the window
-    /// title and the sidebar toggle, so the sidebar carries no titlebar of
-    /// its own (Orca anatomy: one title row, then Search).
+    /// The runtime status live region, mounted directly above the search row
+    /// for the sidebar's whole lifetime. The app's full-width header owns the
+    /// window title and the sidebar toggle, so the sidebar carries no titlebar
+    /// of its own (Orca anatomy: one title row, then Search).
+    ///
+    /// The region is persistent and swaps its content: it keeps
+    /// `Role::Status` mounted whether or not the runtime is reachable, is an
+    /// empty zero-footprint node while online, and holds the offline warning
+    /// while unreachable. Screen readers announce changes to an
+    /// already-mounted live region, so persistence is what makes the offline
+    /// state reliably spoken. The region carries the "Runtime offline" label
+    /// only while offline.
+    fn render_runtime_status(&self, rail: bool, theme: &Theme, scale: f32) -> impl IntoElement {
+        div()
+            .id("sidebar-runtime-status")
+            .test_support()
+            .flex_shrink_0()
+            .role(gpui_kit::Role::Status)
+            .when(!self.runtime_online, |el| {
+                el.aria_label("Runtime offline")
+                    .child(self.render_offline_warning(rail, theme, scale))
+            })
+    }
+
+    /// The offline warning content inside the persistent runtime status
+    /// region: the alert icon and, outside the rail, the word "Offline".
     fn render_offline_warning(&self, rail: bool, theme: &Theme, scale: f32) -> impl IntoElement {
         div()
             .id("sidebar-offline-warning")
@@ -2038,7 +2154,6 @@ impl WorkspaceSidebar {
             .flex_shrink_0()
             .px(px(SPACE_4 * scale))
             .py(px(SPACE_2 * scale))
-            .aria_label("Runtime offline")
             .text_size(px(theme.font_ui_secondary()))
             .text_color(theme.warning_amber)
             .child(
@@ -2084,6 +2199,8 @@ impl WorkspaceSidebar {
                     })
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key.to_lowercase() == "escape" {
+                            // An open row menu holds focus and owns Escape;
+                            // reaching the search input means no menu is up.
                             this.clear_search(window, cx);
                         }
                     })),
@@ -2129,19 +2246,6 @@ impl WorkspaceSidebar {
                             .or_else(|| Some(this.focus_handle.clone()));
                         cx.emit(SidebarEvent::OpenSettings(opener));
                         cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("sidebar-help")
-                    .ghost()
-                    .small()
-                    .icon(Icon::new(IconName::CircleQuestionMark).size(theme.scaled_icon_size()))
-                    .tooltip("Focus search: / or Ctrl+K")
-                    .accessibility_label("Help")
-                    .min_h(px(TOUCH_TARGET_PX))
-                    .min_w(px(TOUCH_TARGET_PX))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus_search(window, cx);
                     })),
             )
             .child(div().flex_1())
@@ -2196,7 +2300,7 @@ fn pane_location_line(panes: Option<&Vec<Value>>, pane_id: &str, workspace_label
     let path = worktree
         .or_else(|| pane_field(panes, pane_id, "cwd"))
         .unwrap_or(workspace_label);
-    let path = truncate_middle(path, 10);
+    let path = truncate_middle(path, LOCATION_PATH_CHARS);
     match branch {
         Some(branch) => format!("{path} · {branch}"),
         None => path,
@@ -2227,6 +2331,24 @@ impl Render for WorkspaceSidebar {
         let rail = ShellLayout::for_width(f32::from(window.bounds().size.width)).rail;
         let query = self.search_input.read(cx).value().to_string();
         let rows = self.visible_rows(&query);
+        // Prune stale mirrors whose row left the tree (collapse,
+        // filter, snapshot removal). The popover unmounts silently
+        // in that case and `on_open_change` never fires, so a stale
+        // `open_menu` would resurrect the menu on re-expansion.
+        if self
+            .open_menu
+            .as_ref()
+            .is_some_and(|target| !Self::target_in_rows(&rows, target))
+        {
+            self.open_menu = None;
+        }
+        if self
+            .hovered_row
+            .as_ref()
+            .is_some_and(|target| !Self::target_in_rows(&rows, target))
+        {
+            self.hovered_row = None;
+        }
         let cursor = self
             .cursor
             .clone()
@@ -2254,6 +2376,32 @@ impl Render for WorkspaceSidebar {
                     "sidebar-tree",
                     sizes,
                     move |this, range, window, cx| {
+                        // Silent-unmount robustness for the virtualized
+                        // range: a row that scrolls out of the rendered
+                        // range unmounts its popover silently (no
+                        // `on_open_change`), leaving a stale mirror that
+                        // would resurrect when the row scrolls back.
+                        // Clear the mirrors for rows outside this range.
+                        // Skipped for empty ranges and for gpui-base's
+                        // `0..1` measure probe (`VirtualList::measure_item`
+                        // renders a single off-screen item to measure
+                        // it), which must never prune a live mirror.
+                        let is_measure_probe = range.start == 0 && range.end == 1;
+                        if !range.is_empty() && !is_measure_probe {
+                            let in_range = |target: &RowTarget| {
+                                rows.iter()
+                                    .position(|row| {
+                                        Self::row_menu_target(row).as_ref() == Some(target)
+                                    })
+                                    .is_some_and(|ix| range.contains(&ix))
+                            };
+                            if this.open_menu.as_ref().is_some_and(|t| !in_range(t)) {
+                                this.open_menu = None;
+                            }
+                            if this.hovered_row.as_ref().is_some_and(|t| !in_range(t)) {
+                                this.hovered_row = None;
+                            }
+                        }
                         range
                             .filter_map(|ix| rows.get(ix))
                             .map(|row| {
@@ -2315,9 +2463,7 @@ impl Render for WorkspaceSidebar {
             .size_full()
             .bg(theme.panel_bg())
             .rounded(px(theme.radius_panel()))
-            .when(!self.runtime_online, |el| {
-                el.child(self.render_offline_warning(rail, &theme, scale))
-            })
+            .child(self.render_runtime_status(rail, &theme, scale))
             .child(self.render_search_row(rail, &theme, scale, &query, cx))
             .child(
                 div()
@@ -2346,8 +2492,9 @@ impl Render for WorkspaceSidebar {
                                 .accessibility_label("New workspace")
                                 .min_h(px(TOUCH_TARGET_PX))
                                 .min_w(px(TOUCH_TARGET_PX))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.create_pane("", cx);
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(SidebarEvent::NewWorkspace);
+                                    cx.notify();
                                 })),
                         )
                     }),
@@ -2558,7 +2705,8 @@ mod tests {
         }]);
         assert_eq!(
             pane_location_line(panes.as_array(), "p1", "Orion"),
-            "C:/w…on-wt · feature/checkout-flow-v2"
+            "C:/work/orion-wt · feature/checkout-flow-v2",
+            "a 16-char worktree fits the 24-char location budget untruncated"
         );
     }
 
@@ -2575,12 +2723,16 @@ mod tests {
             cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
             cx.update(|window, cx| window.render_frame(cx));
 
-            assert!(
-                cx.update(|window, _| {
-                    window.try_find_by_label("working · C:/w…on-wt · feature/checkout-flow-v2")
-                })
-                .is_some(),
-                "the row's second line carries the middle-truncated worktree and exact branch"
+            let row = cx.update(|window, _| window.find("sidebar-pane-p1"));
+            assert_eq!(
+                row.label(),
+                Some("Build"),
+                "the pane row names itself by its title, not its status line"
+            );
+            assert_eq!(
+                row.description(),
+                Some("working · C:/work/orion-wt · feature/checkout-flow-v2"),
+                "the row's second line (worktree within the 24-char budget and exact branch) is its description"
             );
             assert!(
                 cx.update(|window, _| window.try_find_by_label("claude-sonnet-4-5"))
@@ -2594,6 +2746,33 @@ mod tests {
             );
         }
     );
+
+    #[::core::prelude::v1::test]
+    fn location_lines_use_the_wider_path_budget() {
+        let long_path = "C:\\rust-projects\\orion\\worktree-alpha";
+        let panes = serde_json::json!([{
+            "pane_id": "p1",
+            "cwd": "/work/orion",
+            "worktree_path": long_path,
+            "git_branch": "feature/x",
+        }]);
+        assert_eq!(
+            pane_location_line(panes.as_array(), "p1", "Orion"),
+            "C:\\rust-…\\worktree-alpha · feature/x",
+            "pane location truncates at 24 chars, keeping the final segment"
+        );
+
+        let thread = ThreadEntry::parse(&json!({
+            "id": "th-1", "project_id": "pr-1", "label": "Build",
+            "worktree_path": long_path, "branch": "thread/build", "pane": null
+        }))
+        .expect("a thread row");
+        assert_eq!(
+            thread.location_line(),
+            "thread/build · C:\\rust-…\\worktree-alpha",
+            "thread location uses the same 24-char budget"
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn status_parses_wire_names() {
@@ -2960,6 +3139,12 @@ mod tests {
                 cx.update(|window, _| window.try_find_by_label("opus · 2m").is_some()),
                 "the thread trailing joins model and the snapshot pane's age"
             );
+            let row = cx.update(|window, _| window.find("sidebar-thread-th-1"));
+            assert_eq!(
+                row.label(),
+                Some("Build"),
+                "the thread row names itself by its label, not its status line"
+            );
         }
     );
 
@@ -3185,9 +3370,23 @@ mod tests {
             let (_root, cx, _fixture) = open_tree_fixture(cx);
             cx.update(|window, cx| window.render_frame(cx));
 
-            for label in ["Working", "Waiting", "/bin/bash"] {
-                let _ = cx.update(|window, _| window.find_by_label(label));
+            for label in ["Working", "Waiting"] {
+                assert!(
+                    cx.update(|window, _| window.try_find_by_label(label).is_some()),
+                    "the {label} status indicator is named"
+                );
             }
+            let shell_row = cx.update(|window, _| window.find("sidebar-pane-p3"));
+            assert_eq!(
+                shell_row.label(),
+                Some("Deploy"),
+                "the shell pane row names itself by its title"
+            );
+            assert_eq!(
+                shell_row.description(),
+                Some("/bin/bash"),
+                "the shell path subtitle is the row's description"
+            );
             assert!(
                 cx.update(|window, _| window.try_find("sidebar-pane-p2-badge").is_some()),
                 "the needs-input badge is present"
@@ -3361,6 +3560,17 @@ mod tests {
                 let height = cx.update(|window, _| f32::from(window.find(id).bounds().size.height));
                 assert_eq!(height, HEADER_ROW_PX, "{id} keeps the 30px header bound");
             }
+            cx.update(|window, cx| window.hover("sidebar-workspace-ws-1", cx));
+            for id in [
+                "sidebar-workspace-ws-1-menu",
+                "sidebar-workspace-ws-1-close",
+            ] {
+                let height = cx.update(|window, _| f32::from(window.find(id).bounds().size.height));
+                assert!(
+                    height <= HEADER_ROW_PX,
+                    "{id} fits inside the 30px header row, got {height}px"
+                );
+            }
 
             assert_eq!(
                 cx.update(|window, _| window.find_all_by_role(gpui_kit::Role::TreeItem).len()),
@@ -3414,9 +3624,18 @@ mod tests {
             assert_eq!(ring_paths.len(), 1, "one rose ring only: {ring_paths:?}");
 
             assert_eq!(
-                cx.update(|window, _| window.find_all_by_label("working").len()),
+                cx.update(|window, _| {
+                    window
+                        .elements()
+                        .iter()
+                        .filter(|element| {
+                            element.role() == Some(gpui_kit::Role::Row)
+                                && element.description() == Some("working")
+                        })
+                        .count()
+                }),
                 3,
-                "three cached working rows while online"
+                "three cached working rows carry 'working' as their description while online"
             );
             cx.update(|_, app| {
                 root.update(app, |view, cx| {
@@ -3427,12 +3646,30 @@ mod tests {
             cx.update(|window, cx| window.render_frame(cx));
 
             assert_eq!(
-                cx.update(|window, _| window.find_all_by_label("offline").len()),
+                cx.update(|window, _| {
+                    window
+                        .elements()
+                        .iter()
+                        .filter(|element| {
+                            element.role() == Some(gpui_kit::Role::Row)
+                                && element.description() == Some("offline")
+                        })
+                        .count()
+                }),
                 4,
-                "every row reads offline when the runtime is unreachable"
+                "every pane row reads offline in its description when the runtime is unreachable"
             );
             assert_eq!(
-                cx.update(|window, _| window.find_all_by_label("working").len()),
+                cx.update(|window, _| {
+                    window
+                        .elements()
+                        .iter()
+                        .filter(|element| {
+                            element.role() == Some(gpui_kit::Role::Row)
+                                && element.description() == Some("working")
+                        })
+                        .count()
+                }),
                 0,
                 "no cached working text survives the offline override"
             );
@@ -3440,6 +3677,11 @@ mod tests {
                 cx.update(|window, _| window.find_all("sidebar-offline-warning").len()),
                 1,
                 "exactly one offline warning id"
+            );
+            assert_eq!(
+                cx.update(|window, _| window.find_all_by_role(gpui_kit::Role::Status).len()),
+                1,
+                "exactly one status live region announces the offline warning"
             );
             assert!(
                 cx.update(|window, _| window.try_find_by_label("Runtime offline").is_some()),
@@ -3665,8 +3907,8 @@ mod tests {
                 "the footer settings control asks the app to open settings"
             );
             assert!(
-                cx.update(|window, _| window.try_find("sidebar-help").is_some()),
-                "the footer help control is present"
+                cx.update(|window, _| window.try_find("sidebar-help").is_none()),
+                "the footer help control is gone"
             );
             drop(subscription);
         }
@@ -3713,6 +3955,449 @@ mod tests {
                     .try_find("sidebar-workspace-ws-1-focus-ring")
                     .is_none()),
                 "only the cursor row carries a ring"
+            );
+        }
+    );
+
+    fn tree_ring_present(cx: &mut gpui_kit::VisualTestContext, id: &'static str) -> bool {
+        cx.update(|window, _| window.try_find(id).is_some())
+    }
+
+    fn sidebar_cursor(
+        root: &Entity<WorkspaceSidebar>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<TreeCursor> {
+        cx.update(|_, app| root.read(app).cursor.clone())
+    }
+
+    crate::orion_test!(
+        fn home_end_and_page_keys_move_the_tree_cursor(cx: &mut gpui_kit::TestAppContext) {
+            let (root, cx, _fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+            focus_tree(&root, cx);
+
+            // Rows: ws-1 header, p1, p2, ws-2 header, p3.
+            cx.update(|window, cx| window.press("pagedown", cx));
+            assert!(
+                tree_ring_present(cx, "sidebar-pane-p3-focus-ring"),
+                "PageDown with no cursor starts on the last row"
+            );
+            assert!(
+                !tree_ring_present(cx, "sidebar-pane-p1-focus-ring"),
+                "the initially selected pane loses the ring once the cursor moves"
+            );
+
+            cx.update(|window, cx| window.press("pageup", cx));
+            assert!(
+                tree_ring_present(cx, "sidebar-workspace-ws-1-focus-ring"),
+                "PageUp from the last row clamps to the first row"
+            );
+
+            cx.update(|window, cx| window.press("end", cx));
+            assert!(
+                tree_ring_present(cx, "sidebar-pane-p3-focus-ring"),
+                "End moves the cursor to the last row"
+            );
+
+            cx.update(|window, cx| window.press("home", cx));
+            assert!(
+                tree_ring_present(cx, "sidebar-workspace-ws-1-focus-ring"),
+                "Home moves the cursor to the first row"
+            );
+
+            cx.update(|window, cx| window.press("pagedown", cx));
+            assert!(
+                tree_ring_present(cx, "sidebar-pane-p3-focus-ring"),
+                "PageDown past the end clamps to the last row"
+            );
+            assert!(
+                !tree_ring_present(cx, "sidebar-workspace-ws-2-focus-ring"),
+                "only the clamped cursor row carries a ring"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn page_keys_move_by_ten_rows_and_clamp(cx: &mut gpui_kit::TestAppContext) {
+            let pane_ids: Vec<String> = (0..15).map(|i| format!("bp{i}")).collect();
+            let panes: Vec<Value> = pane_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    json!({
+                        "pane_id": id, "workspace_id": "ws-b", "tab_id": "tab-b",
+                        "label": format!("Pane {i}"), "display_agent": "claude",
+                        "cwd": "/work/orion", "agent_status": "idle", "focused": i == 0,
+                    })
+                })
+                .collect();
+            let snapshot = json!({
+                "workspaces": [{
+                    "workspace_id": "ws-b", "label": "Big", "active_tab_id": "tab-b",
+                    "focused": true, "agent_status": "idle",
+                }],
+                "tabs": [{
+                    "tab_id": "tab-b", "workspace_id": "ws-b", "label": "main",
+                    "pane_ids": pane_ids, "active_pane_id": "bp0", "focused": true,
+                }],
+                "panes": panes,
+                "focused_pane_id": "bp0",
+            });
+            let runtime: Arc<dyn Runtime> = Arc::new(TreeFixture::new(snapshot));
+            let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
+            cx.update(|window, cx| window.render_frame(cx));
+            focus_tree(&root, cx);
+
+            // Rows: ws-b header (0), bp0..bp14 (1..=15).
+            let press = |cx: &mut gpui_kit::VisualTestContext, key: &str| {
+                let key = key.to_string();
+                cx.update(|window, cx| window.press(key.as_str(), cx));
+            };
+            press(cx, "pagedown");
+            assert_eq!(
+                sidebar_cursor(&root, cx),
+                Some(TreeCursor::Pane("bp14".to_string())),
+                "PageDown with no cursor lands on the last row"
+            );
+            press(cx, "pageup");
+            assert_eq!(
+                sidebar_cursor(&root, cx),
+                Some(TreeCursor::Pane("bp4".to_string())),
+                "PageUp moves back exactly 10 rows"
+            );
+            press(cx, "pagedown");
+            assert_eq!(
+                sidebar_cursor(&root, cx),
+                Some(TreeCursor::Pane("bp14".to_string())),
+                "PageDown moves forward exactly 10 rows"
+            );
+            press(cx, "pageup");
+            press(cx, "pageup");
+            assert_eq!(
+                sidebar_cursor(&root, cx),
+                Some(TreeCursor::Header("ws-b".to_string())),
+                "PageUp twice from the last row clamps to the first row"
+            );
+            press(cx, "pagedown");
+            assert_eq!(
+                sidebar_cursor(&root, cx),
+                Some(TreeCursor::Pane("bp9".to_string())),
+                "PageDown from the first row advances exactly 10 rows"
+            );
+            press(cx, "home");
+            assert_eq!(
+                sidebar_cursor(&root, cx),
+                Some(TreeCursor::Header("ws-b".to_string())),
+                "Home lands on the first row"
+            );
+            press(cx, "end");
+            assert_eq!(
+                sidebar_cursor(&root, cx),
+                Some(TreeCursor::Pane("bp14".to_string())),
+                "End lands on the last row"
+            );
+        }
+    );
+
+    /// The framework row menu is a popup overlay: it is open exactly while
+    /// its `popup-menu` surface is in the last frame.
+    fn row_menu_open(window: &Window) -> bool {
+        window.try_find("popup-menu").is_some()
+    }
+
+    /// Menu items carry the menu's own integer element ids, not per-row ids,
+    /// so reach one through its accessible label and click its id.
+    fn click_menu_item(window: &mut Window, label: &str, cx: &mut gpui_kit::App) {
+        let id = window
+            .within("popup-menu")
+            .find_by_label(label)
+            .path()
+            .last()
+            .cloned()
+            .expect("a menu item carries an element id");
+        window.within("popup-menu").click(id, cx);
+    }
+
+    crate::orion_test!(
+        fn escape_closes_the_open_menu_without_clearing_search(cx: &mut gpui_kit::TestAppContext) {
+            let (root, cx, _fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+            type_query(cx, "build");
+
+            cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
+            assert!(
+                cx.update(|window, _| row_menu_open(window)),
+                "the row menu is open"
+            );
+
+            // The framework popup owns focus while open, so Escape is its
+            // innermost dismissal target.
+            cx.update(|window, cx| window.press("escape", cx));
+
+            assert!(
+                cx.update(|window, _| !row_menu_open(window)),
+                "Escape closes the open menu"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).open_menu.clone()),
+                None,
+                "the open-menu mirror is cleared"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-pane-p1").is_some())
+                    && cx.update(|window, _| window.try_find("sidebar-pane-p2").is_none()),
+                "the search query survives: the filtered view is unchanged"
+            );
+            assert_eq!(
+                cx.update(|window, _| window.find("workspace-sidebar").focused()),
+                Some(true),
+                "Escape keeps focus in the tree"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn escape_with_focus_on_a_menu_item_closes_only_the_menu(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (_root, cx, _fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+            type_query(cx, "build");
+
+            cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
+            assert!(
+                cx.update(|window, _| window
+                    .within("popup-menu")
+                    .try_find_by_label("Rename")
+                    .is_some()),
+                "the menu item is rendered"
+            );
+
+            // The framework menu owns focus when it opens, and its items are
+            // reached with the arrow keys rather than Tab focus.
+            assert_eq!(
+                cx.update(|window, _| window.find("popup-menu").focused()),
+                Some(true),
+                "keyboard focus is inside the menu"
+            );
+            cx.update(|window, cx| window.press("down", cx));
+            assert_eq!(
+                cx.update(|window, _| window
+                    .within("popup-menu")
+                    .find_by_label("Rename")
+                    .selected()),
+                Some(true),
+                "the first menu item is keyboard-reachable"
+            );
+            assert!(
+                cx.update(|window, _| row_menu_open(window)),
+                "moving the selection does not close the menu"
+            );
+
+            cx.update(|window, cx| window.press("escape", cx));
+            assert!(
+                cx.update(|window, _| !row_menu_open(window)),
+                "Escape from the menu closes the menu"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-pane-p1").is_some())
+                    && cx.update(|window, _| window.try_find("sidebar-pane-p2").is_none()),
+                "the search query survives an Escape routed through the menu"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn outside_click_closes_the_menu_and_menu_items_still_work(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx, fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+            let (events, subscription) = collect_events(&root, cx);
+
+            cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
+            assert!(
+                cx.update(|window, _| row_menu_open(window)),
+                "the row menu is open"
+            );
+
+            // A click on another row is outside the menu: the menu closes
+            // and the row still focuses its pane.
+            cx.update(|window, cx| window.click("sidebar-pane-p2", cx));
+            settle_focus(&root, cx);
+            assert!(
+                cx.update(|window, _| !row_menu_open(window)),
+                "clicking another row closes the open menu"
+            );
+            assert!(
+                events
+                    .borrow()
+                    .contains(&SidebarEvent::PaneFocused("p2".to_string())),
+                "the other row's click still focuses its pane: {:?}",
+                events.borrow()
+            );
+
+            // A click on the sidebar chrome (outside any row) also closes it.
+            cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
+            assert!(
+                cx.update(|window, _| row_menu_open(window)),
+                "the row menu reopened"
+            );
+            cx.update(|window, cx| window.click("workspace-sidebar", cx));
+            assert!(
+                cx.update(|window, _| !row_menu_open(window)),
+                "clicking the sidebar root closes the open menu"
+            );
+
+            // Menu items still render and fire: Rename opens the inline
+            // editor instead of being dismissed by the outside click.
+            cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
+            cx.update(|window, cx| click_menu_item(window, "Rename", cx));
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-pane-p1-rename-input").is_some()),
+                "the Rename menu item opens the inline editor"
+            );
+            cx.update(|window, cx| {
+                window.click("sidebar-pane-p1-rename-input", cx);
+                window.press("escape", cx);
+            });
+            assert!(
+                route_calls(&fixture, "/api/pane/rename").is_empty(),
+                "cancelling the rename sends no rename request"
+            );
+
+            // And the menu Close item still closes its (settled) pane.
+            cx.update(|window, cx| window.hover("sidebar-pane-p3", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p3-menu", cx));
+            cx.update(|window, cx| click_menu_item(window, "Close", cx));
+            assert_eq!(
+                route_calls(&fixture, "/api/pane/close"),
+                vec![(
+                    "POST".to_string(),
+                    "/api/pane/close".to_string(),
+                    json!({ "pane_id": "p3" })
+                )],
+                "the menu Close item still fires its close action"
+            );
+            drop(subscription);
+        }
+    );
+
+    crate::orion_test!(
+        fn open_menu_does_not_resurrect_after_its_group_collapses(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx, _fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+
+            cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
+            assert!(
+                cx.update(|window, _| row_menu_open(window)),
+                "the row menu is open"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).open_menu.clone()),
+                Some(RowTarget::Pane("p1".to_string())),
+                "the open-menu mirror tracks the open row"
+            );
+
+            // Collapse the group programmatically: no outside click
+            // dismisses the popover, so p1 leaves the tree and its
+            // popover unmounts silently (no `on_open_change`). The
+            // mirror must be pruned, not left to resurrect.
+            cx.update(|_, app| {
+                root.update(app, |view, cx| view.toggle_workspace("ws-1", cx));
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(
+                cx.update(|_, app| root.read(app).open_menu.clone()),
+                None,
+                "the mirror clears when its row leaves the tree"
+            );
+
+            cx.update(|_, app| {
+                root.update(app, |view, cx| view.toggle_workspace("ws-1", cx));
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(
+                cx.update(|_, app| root.read(app).open_menu.clone()),
+                None,
+                "re-expanding does not resurrect the open menu"
+            );
+            assert!(
+                cx.update(|window, _| !row_menu_open(window)),
+                "no row menu is showing"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn open_menu_does_not_resurrect_after_scrolling_offscreen(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let runtime: Arc<dyn Runtime> = Arc::new(TreeFixture::new(many_panes_snapshot()));
+            let (root, cx) = cx.add_window_view(WorkspaceSidebar::new);
+            cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
+            cx.update(|window, cx| window.render_frame(cx));
+
+            cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
+            cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
+            assert!(
+                cx.update(|window, _| row_menu_open(window)),
+                "the row menu is open on the first pane"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).open_menu.clone()),
+                Some(RowTarget::Pane("p1".to_string())),
+                "the open-menu mirror tracks the open row"
+            );
+
+            // Scroll to the end: p1 leaves the virtualized range and
+            // its popover unmounts silently (no `on_open_change`).
+            // Both mirrors must clear.
+            cx.update(|_, app| {
+                root.update(app, |view, _cx| {
+                    view.scroll.scroll_to_item(29, ScrollStrategy::Top);
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-pane-p1").is_none()),
+                "the open row scrolled out of the rendered range"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).open_menu.clone()),
+                None,
+                "the open-menu mirror clears when its row scrolls away"
+            );
+            assert_eq!(
+                cx.update(|_, app| root.read(app).hovered_row.clone()),
+                None,
+                "the hover mirror clears when its row scrolls away"
+            );
+
+            // Scrolling back must not resurrect the menu.
+            cx.update(|_, app| {
+                root.update(app, |view, _cx| {
+                    view.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert_eq!(
+                cx.update(|_, app| root.read(app).open_menu.clone()),
+                None,
+                "scrolling back does not resurrect the open menu"
+            );
+            assert!(
+                cx.update(|window, _| !row_menu_open(window)),
+                "no row menu is showing"
             );
         }
     );
@@ -4042,43 +4727,100 @@ mod tests {
             let (_root, cx, _fixture) = open_tree_fixture(cx);
             cx.update(|window, cx| window.render_frame(cx));
 
-            for (row, menu) in [
-                ("sidebar-pane-p1", "sidebar-pane-p1-menu"),
-                ("sidebar-workspace-ws-1", "sidebar-workspace-ws-1-menu"),
+            for (row, menu, offers_terminal) in [
+                ("sidebar-pane-p1", "sidebar-pane-p1-menu", false),
+                (
+                    "sidebar-workspace-ws-1",
+                    "sidebar-workspace-ws-1-menu",
+                    true,
+                ),
             ] {
                 assert!(cx.update(|window, _| window.try_find(row).is_some()));
                 cx.update(|window, cx| window.hover(row, cx));
                 cx.update(|window, cx| window.click(menu, cx));
                 assert!(
-                    cx.update(|window, _| {
-                        window.try_find(format!("{row}-menu-rename")).is_some()
-                    }),
+                    cx.update(|window, _| window
+                        .within("popup-menu")
+                        .try_find_by_label("Rename")
+                        .is_some()),
                     "the {row} menu offers Rename"
                 );
                 assert!(
-                    cx.update(|window, _| {
-                        window.try_find(format!("{row}-menu-close")).is_some()
-                    }),
+                    cx.update(|window, _| window
+                        .within("popup-menu")
+                        .try_find_by_label("Close")
+                        .is_some()),
                     "the {row} menu offers Close"
                 );
+                assert_eq!(
+                    cx.update(|window, _| window
+                        .within("popup-menu")
+                        .try_find_by_label("New terminal here")
+                        .is_some()),
+                    offers_terminal,
+                    "only a workspace row offers New terminal here ({row})"
+                );
                 assert!(
-                    cx.update(|window, _| {
-                        window.try_find(format!("{row}-menu-duplicate")).is_none()
-                    }),
+                    cx.update(|window, _| window
+                        .within("popup-menu")
+                        .try_find_by_label("Duplicate")
+                        .is_none()),
                     "the {row} menu has no Duplicate item"
                 );
                 assert!(
-                    cx.update(|window, _| {
-                        window.try_find(format!("{row}-menu-copy-path")).is_none()
-                    }),
+                    cx.update(|window, _| window
+                        .within("popup-menu")
+                        .try_find_by_label("Copy path")
+                        .is_none()),
                     "the {row} menu has no Copy path item"
                 );
                 assert!(
                     cx.update(|window, _| window.try_find(format!("{row}-drag-handle")).is_none()),
                     "the {row} row has no drag handle"
                 );
+                // Moving the pointer into the overlay menu leaves the row,
+                // yet the open menu keeps its controls revealed.
+                cx.update(|window, cx| window.hover("popup-menu", cx));
+                assert!(
+                    cx.update(|window, _| window.find(menu).visible()),
+                    "the {row} controls stay revealed while its menu is open"
+                );
                 cx.update(|window, cx| window.click(menu, cx));
+                assert!(
+                    cx.update(|window, _| !row_menu_open(window)),
+                    "the {row} menu closes from its trigger"
+                );
             }
+        }
+    );
+
+    crate::orion_test!(
+        fn workspace_menu_new_terminal_creates_a_pane_in_its_workspace(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx, fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+            let (events, subscription) = collect_events(&root, cx);
+
+            cx.update(|window, cx| window.hover("sidebar-workspace-ws-1", cx));
+            cx.update(|window, cx| window.click("sidebar-workspace-ws-1-menu", cx));
+            cx.update(|window, cx| click_menu_item(window, "New terminal here", cx));
+
+            let calls = route_calls(&fixture, "/api/tab/create");
+            assert_eq!(calls.len(), 1, "one tab-create request: {calls:?}");
+            assert_eq!(
+                calls[0].2.get("workspace_id").and_then(Value::as_str),
+                Some("ws-1"),
+                "the new terminal lands in the row's workspace"
+            );
+            assert!(
+                events
+                    .borrow()
+                    .contains(&SidebarEvent::PaneCreated("ws-1".to_string())),
+                "the created pane is reported to the app: {:?}",
+                events.borrow()
+            );
+            drop(subscription);
         }
     );
 
@@ -4090,7 +4832,7 @@ mod tests {
 
             cx.update(|window, cx| window.hover("sidebar-pane-p1", cx));
             cx.update(|window, cx| window.click("sidebar-pane-p1-menu", cx));
-            cx.update(|window, cx| window.click("sidebar-pane-p1-menu-rename", cx));
+            cx.update(|window, cx| click_menu_item(window, "Rename", cx));
             cx.update(|window, cx| {
                 window.click("sidebar-pane-p1-rename-input", cx);
                 for _ in 0..5 {
@@ -4126,7 +4868,7 @@ mod tests {
 
             cx.update(|window, cx| window.hover("sidebar-workspace-ws-1", cx));
             cx.update(|window, cx| window.click("sidebar-workspace-ws-1-menu", cx));
-            cx.update(|window, cx| window.click("sidebar-workspace-ws-1-menu-rename", cx));
+            cx.update(|window, cx| click_menu_item(window, "Rename", cx));
             cx.update(|window, cx| {
                 window.click("sidebar-workspace-ws-1-rename-input", cx);
                 window.input("Discarded", cx);
@@ -4137,7 +4879,14 @@ mod tests {
                 route_calls(&fixture, "/api/workspace/rename").is_empty(),
                 "Escape sends no rename request"
             );
-            let _ = cx.update(|window, _| window.find_by_label("Orion"));
+            assert_eq!(
+                cx.update(|window, _| window
+                    .find("sidebar-workspace-ws-1")
+                    .label()
+                    .map(str::to_string)),
+                Some("Orion".to_string()),
+                "the workspace header row still names itself after the cancelled rename"
+            );
         }
     );
 
@@ -4149,6 +4898,55 @@ mod tests {
             assert!(
                 cx.update(|window, _| window.try_find("sidebar-pane-p1-subtitle").is_none()),
                 "the second status line is gone"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn runtime_status_region_is_persistent_and_swaps_content(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx, _fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert_eq!(
+                cx.update(|window, _| window.find_all_by_role(gpui_kit::Role::Status).len()),
+                1,
+                "the status live region stays mounted while the runtime is online"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-runtime-status").is_some()),
+                "the persistent region keeps its stable id"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find_by_label("Runtime offline").is_none()),
+                "an online region never claims the runtime is offline"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-offline-warning").is_none()),
+                "the offline warning content is not mounted while online"
+            );
+
+            cx.update(|_, app| {
+                root.update(app, |view, cx| {
+                    view.set_runtime_online(false, cx);
+                    view.refresh();
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+
+            assert_eq!(
+                cx.update(|window, _| window.find_all_by_role(gpui_kit::Role::Status).len()),
+                1,
+                "still exactly one status live region after going offline"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find_by_label("Runtime offline").is_some()),
+                "the region gains the offline label"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-offline-warning").is_some()),
+                "the region gains the offline warning content"
             );
         }
     );
@@ -4192,13 +4990,26 @@ mod tests {
             cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
             cx.update(|window, cx| window.render_frame(cx));
 
+            let described = |cx: &mut gpui_kit::VisualTestContext, text: &str| {
+                let text = text.to_string();
+                cx.update(|window, _| {
+                    window
+                        .elements()
+                        .iter()
+                        .filter(|element| {
+                            element.role() == Some(gpui_kit::Role::Row)
+                                && element.description() == Some(text.as_str())
+                        })
+                        .count()
+                })
+            };
             assert_eq!(
-                cx.update(|window, _| window.find_all_by_label("working").len()),
+                described(cx, "working"),
                 3,
                 "the cached snapshot has working rows before the failure"
             );
             assert!(
-                cx.update(|window, _| window.find_all_by_label("idle").len()) > 0,
+                described(cx, "idle") > 0,
                 "the cached snapshot has an idle row before the failure"
             );
 
@@ -4218,17 +5029,17 @@ mod tests {
                 "a failed /api/session request marks the runtime offline"
             );
             assert_eq!(
-                cx.update(|window, _| window.find_all_by_label("offline").len()),
+                described(cx, "offline"),
                 4,
                 "every row reads offline when the snapshot request fails"
             );
             assert_eq!(
-                cx.update(|window, _| window.find_all_by_label("working").len()),
+                described(cx, "working"),
                 0,
                 "no cached working state survives the failed request"
             );
             assert_eq!(
-                cx.update(|window, _| window.find_all_by_label("idle").len()),
+                described(cx, "idle"),
                 0,
                 "no idle word is shown while the runtime is unreachable"
             );
@@ -4273,7 +5084,82 @@ mod tests {
             cx.update(|_, app| root.update(app, |view, _cx| view.attach(runtime)));
             cx.update(|window, cx| window.render_frame(cx));
 
-            let _ = cx.update(|window, _| window.find_by_label("working · session 2m"));
+            let row = cx.update(|window, _| window.find("sidebar-pane-p1"));
+            assert_eq!(
+                row.label(),
+                Some("Build"),
+                "the pane row names itself by its title, not its status line"
+            );
+            assert_eq!(
+                row.description(),
+                Some("working · session 2m"),
+                "the elapsed status is the row's description"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn sidebar_rows_name_themselves_by_title_and_cursor_stays_on_the_container(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx, _fixture) = open_tree_fixture(cx);
+            cx.update(|window, cx| window.render_frame(cx));
+
+            let (pane_label, pane_description, header_label) = cx.update(|window, _| {
+                let pane = window.find("sidebar-pane-p1");
+                let header = window.find("sidebar-workspace-ws-1");
+                (
+                    pane.label().map(str::to_string),
+                    pane.description().map(str::to_string),
+                    header.label().map(str::to_string),
+                )
+            });
+            assert_eq!(
+                pane_label.as_deref(),
+                Some("Build"),
+                "the pane row's accessible name starts with its title"
+            );
+            assert!(
+                pane_description.as_deref().is_some_and(|d| !d.is_empty()),
+                "the pane row keeps its status line as its description: {pane_description:?}"
+            );
+            assert_eq!(
+                header_label.as_deref(),
+                Some("Orion"),
+                "the workspace header row itself carries the workspace label"
+            );
+
+            // Keyboard focus stays on the container while the cursor (and its
+            // aria-active-descendant claim) moves between rows.
+            focus_tree(&root, cx);
+            cx.update(|window, cx| {
+                window.press("down", cx);
+                window.press("down", cx);
+            });
+            assert_eq!(
+                cx.update(|window, _| window.find("workspace-sidebar").focused()),
+                Some(true),
+                "the container still holds keyboard focus"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-pane-p1-focus-ring").is_some()),
+                "the first cursor move lands on the selected pane row"
+            );
+
+            cx.update(|window, cx| window.press("down", cx));
+            assert_eq!(
+                cx.update(|window, _| window.find("workspace-sidebar").focused()),
+                Some(true),
+                "the container still holds keyboard focus after the cursor moves"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-pane-p2-focus-ring").is_some()),
+                "the cursor row's ring follows the cursor to the next pane"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find("sidebar-pane-p1-focus-ring").is_none()),
+                "the previous row no longer carries the cursor ring"
+            );
         }
     );
 
@@ -4285,7 +5171,7 @@ mod tests {
 
             cx.update(|window, cx| window.hover("sidebar-pane-p3", cx));
             cx.update(|window, cx| window.click("sidebar-pane-p3-menu", cx));
-            cx.update(|window, cx| window.click("sidebar-pane-p3-menu-close", cx));
+            cx.update(|window, cx| click_menu_item(window, "Close", cx));
 
             assert_eq!(
                 route_calls(&fixture, "/api/pane/close"),
@@ -4310,32 +5196,28 @@ mod tests {
         fn closing_a_running_pane_asks_for_confirmation_first(cx: &mut gpui_kit::TestAppContext) {
             let fixture = Arc::new(TreeFixture::new(tree_snapshot()));
             let runtime: Arc<dyn Runtime> = fixture.clone();
-            let task = cx.update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(264.0), px(800.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    |window, cx| cx.new(|cx| WorkspaceSidebar::new(window, cx)),
-                )
+            // The confirmation is a Root-owned overlay, so the sidebar is
+            // opened under a kit Root, as production's `gpui_kit::open_window`
+            // puts it, instead of as a bare test-window root.
+            let window = cx.open_window(size(px(264.0), px(800.0)), |window, cx| {
+                let sidebar = cx.new(|cx| WorkspaceSidebar::new(window, cx));
+                sidebar.update(cx, |sidebar, _cx| sidebar.attach(runtime.clone()));
+                gpui_kit::base::Root::new(sidebar, window, cx)
             });
-            let (handle, root) = cx
-                .foreground_executor()
-                .block_test(task)
-                .expect("the sidebar window");
-            cx.update(|app| root.update(app, |view, _cx| view.attach(runtime)));
+            let handle: AnyWindowHandle = window.into();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
             let _ = cx.update_window(handle, |_, window, cx| {
                 window.hover("sidebar-pane-p1", cx);
                 window.click("sidebar-pane-p1-menu", cx)
             });
-            let _ = cx.update_window(handle, |_, window, cx| {
-                window.click("sidebar-pane-p1-menu-close", cx)
-            });
+            let _ = cx.update_window(handle, |_, window, cx| click_menu_item(window, "Close", cx));
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Close running agent?")
+                    .is_some())
+                    .expect("the sidebar window"),
+                "a running pane asks for confirmation"
+            );
             assert!(
                 route_calls(&fixture, "/api/pane/close").is_empty(),
                 "a running pane waits for the confirmation instead of closing"
@@ -4351,32 +5233,25 @@ mod tests {
             snapshot["workspaces"][0]["agent_status"] = json!("working");
             let fixture = Arc::new(TreeFixture::new(snapshot));
             let runtime: Arc<dyn Runtime> = fixture.clone();
-            let task = cx.update(|cx| {
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                            Default::default(),
-                            size(px(264.0), px(800.0)),
-                        ))),
-                        ..Default::default()
-                    },
-                    cx,
-                    |window, cx| cx.new(|cx| WorkspaceSidebar::new(window, cx)),
-                )
+            let window = cx.open_window(size(px(264.0), px(800.0)), |window, cx| {
+                let sidebar = cx.new(|cx| WorkspaceSidebar::new(window, cx));
+                sidebar.update(cx, |sidebar, _cx| sidebar.attach(runtime.clone()));
+                gpui_kit::base::Root::new(sidebar, window, cx)
             });
-            let (handle, root) = cx
-                .foreground_executor()
-                .block_test(task)
-                .expect("the sidebar window");
-            cx.update(|app| root.update(app, |view, _cx| view.attach(runtime)));
+            let handle: AnyWindowHandle = window.into();
             let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
             let _ = cx.update_window(handle, |_, window, cx| {
                 window.hover("sidebar-workspace-ws-1", cx);
                 window.click("sidebar-workspace-ws-1-menu", cx)
             });
-            let _ = cx.update_window(handle, |_, window, cx| {
-                window.click("sidebar-workspace-ws-1-menu-close", cx)
-            });
+            let _ = cx.update_window(handle, |_, window, cx| click_menu_item(window, "Close", cx));
+            assert!(
+                cx.update_window(handle, |_, window, _| window
+                    .try_find_by_label("Close running session?")
+                    .is_some())
+                    .expect("the sidebar window"),
+                "a running workspace asks for confirmation"
+            );
             assert!(
                 route_calls(&fixture, "/api/workspace/close").is_empty(),
                 "a running workspace waits for the confirmation instead of closing"
@@ -4385,27 +5260,27 @@ mod tests {
     );
 
     crate::orion_test!(
-        fn projects_plus_uses_the_existing_tab_creation_route(cx: &mut gpui_kit::TestAppContext) {
+        fn projects_plus_emits_new_workspace_without_creating_a_tab(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
             let (root, cx, fixture) = open_tree_fixture(cx);
             cx.update(|window, cx| window.render_frame(cx));
             let (events, subscription) = collect_events(&root, cx);
 
             cx.update(|window, cx| window.click("sidebar-new-workspace", cx));
 
-            let created = route_calls(&fixture, "/api/tab/create");
-            assert_eq!(created.len(), 1, "the single plus control creates a pane");
-            for (_, _, body) in &created {
-                assert_eq!(body["workspace_id"], json!("ws-1"));
-                assert_eq!(body["agent"]["kind"], json!("claude"));
-            }
             assert_eq!(
                 events
                     .borrow()
                     .iter()
-                    .filter(|event| matches!(event, SidebarEvent::PaneCreated(_)))
+                    .filter(|event| matches!(event, SidebarEvent::NewWorkspace))
                     .count(),
                 1,
-                "the creation is reported to the app"
+                "the plus control asks the app for a new workspace"
+            );
+            assert!(
+                route_calls(&fixture, "/api/tab/create").is_empty(),
+                "the plus control creates no tab"
             );
             drop(subscription);
         }

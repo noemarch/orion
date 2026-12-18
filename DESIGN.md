@@ -1,8 +1,12 @@
 # Orion Design System
 
-Extracted from the shipped client (`crates/orion-ui/src/theme.rs`, `src/components/*`), not invented. The machine
-copy of every token is the `:root` block in `crates/orion-ui/src/theme.rs`; every table below mirrors it value for
-value. When a component needs a value that is not here, add it to both first.
+> **Status: mixed - web-era archive with one enforced section.** This document was written for
+> the retired React web client. The only current, machine-checked part is the generated theme
+> table in §2, between the `BEGIN GENERATED THEMES` and `END GENERATED THEMES` markers:
+> `crates/orion-ui/src/theme.rs` parses it and fails the build when a token drifts. Everything
+> else - `.tsx`/`.css` components, xterm.js, HeroUI, browser behavior - is a visual-language
+> archive that the GPUI shell cites for intent only. For the app as it is, read
+> `docs/architecture.md`; for the live tokens, read `crates/orion-ui/src/theme.rs`.
 
 ## 1. Atmosphere & Identity
 

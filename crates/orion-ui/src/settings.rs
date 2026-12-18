@@ -751,6 +751,20 @@ impl SettingsStore {
 
 impl Global for SettingsStore {}
 
+/// The reader's voice preferences, pulled fresh by the composer: whether
+/// dictation is enabled and the Whisper model path. A missing settings global
+/// (no window has installed it yet) means voice is off.
+pub(crate) fn voice_prefs(cx: &App) -> (bool, String) {
+    cx.try_global::<SettingsStore>()
+        .map(|store| {
+            (
+                store.prefs.voice_enabled,
+                store.prefs.voice_model_path.clone(),
+            )
+        })
+        .unwrap_or((false, String::new()))
+}
+
 fn apply_theme(cx: &App) {
     let prefs = &cx.global::<SettingsStore>().prefs;
     Theme::set_current(Theme::for_preferences(
@@ -1137,6 +1151,7 @@ impl Render for SettingsModal {
                         "Choose file",
                         SettingField::<SharedString>::render(|_, _, _cx| div()),
                     ),
+                    #[cfg(windows)]
                     SettingItem::new(
                         "Download tiny",
                         SettingField::<SharedString>::render(|_, _, _cx| {
@@ -1156,6 +1171,7 @@ impl Render for SettingsModal {
                             button.into_any_element()
                         }),
                     ),
+                    #[cfg(windows)]
                     SettingItem::new(
                         "Download base",
                         SettingField::<SharedString>::render(|_, _, _cx| {
@@ -1740,71 +1756,51 @@ impl Render for SettingsModal {
             )
     }
 }
+#[cfg(windows)]
 #[allow(dead_code)]
 async fn download_whisper_model_tiny() -> Result<(), String> {
-    let models_dir = orion_core::engine::store::default_data_dir().join("models");
-    std::fs::create_dir_all(&models_dir)
-        .map_err(|e| format!("Failed to create models dir: {e}"))?;
-    let part_path = models_dir.join("ggml-tiny.bin.part");
-    let final_path = models_dir.join("ggml-tiny.bin");
-    // Remove any existing partial file from a previous failed attempt.
-    let _ = std::fs::remove_file(&part_path);
-    // Remove any existing final file.
-    let _ = std::fs::remove_file(&final_path);
-    let client = reqwest::Client::new();
-    let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin";
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to start download: {e}"))?;
-    let total_size = response
-        .content_length()
-        .filter(|&c| c > 0)
-        .ok_or_else(|| "Unknown content length".to_string())?;
-    // Minimum sane size check (1 MiB).
-    if total_size < 1024 * 1024 {
-        let _ = std::fs::remove_file(&part_path);
-        return Err("Downloaded file is too small (possible HTML error page)".to_string());
-    }
-    // Save to .part file by reading bytes and writing.
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to download: {e}"))?;
-    let mut file =
-        std::fs::File::create(&part_path).map_err(|e| format!("Failed to create file: {e}"))?;
-    std::io::Write::write_all(&mut file, &bytes)
-        .map_err(|e| format!("Failed to write file: {e}"))?;
-    // Validate magic bytes.
-    let mut file = std::fs::File::open(&part_path).map_err(|_| "Failed to read downloaded file")?;
-    use std::io::Read;
-    let mut head = [0u8; 16];
-    let read = file
-        .read(&mut head)
-        .map_err(|_| "Failed to read file header")?;
-    if !matches!(&head[..read], b"ggml" | b"GGUF") {
-        let _ = std::fs::remove_file(&part_path);
-        return Err("Downloaded file is not a valid Whisper model (bad magic bytes)".to_string());
-    }
-    // Rename .part to final.
-    std::fs::rename(&part_path, &final_path).map_err(|e| format!("Failed to rename file: {e}"))?;
-    Ok(())
+    download_whisper_model(
+        crate::voice::TINY_MODEL_NAME,
+        crate::voice::TINY_MODEL_URL,
+        crate::voice::TINY_MODEL_BYTES,
+        crate::voice::TINY_MODEL_SHA256,
+    )
+    .await
 }
 
+#[cfg(windows)]
 #[allow(dead_code)]
 async fn download_whisper_model_base() -> Result<(), String> {
-    let models_dir = orion_core::engine::store::default_data_dir().join("models");
+    download_whisper_model(
+        crate::voice::BASE_MODEL_NAME,
+        crate::voice::BASE_MODEL_URL,
+        crate::voice::BASE_MODEL_BYTES,
+        crate::voice::BASE_MODEL_SHA256,
+    )
+    .await
+}
+
+/// Streams one Whisper model into the models dir, checks the 16-byte header
+/// with the voice module's shared magic validator, verifies the file's
+/// SHA-256 against the declared constant, and only then promotes the `.part`
+/// file to its final name. Failures remove the partial file.
+#[cfg(windows)]
+async fn download_whisper_model(
+    name: &str,
+    url: &str,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    let models_dir = crate::voice::default_models_dir();
     std::fs::create_dir_all(&models_dir)
         .map_err(|e| format!("Failed to create models dir: {e}"))?;
-    let part_path = models_dir.join("ggml-base.bin.part");
-    let final_path = models_dir.join("ggml-base.bin");
+    let part_path = models_dir.join(format!("{name}.part"));
+    let final_path = models_dir.join(name);
     // Remove any existing partial file from a previous failed attempt.
     let _ = std::fs::remove_file(&part_path);
     // Remove any existing final file.
     let _ = std::fs::remove_file(&final_path);
     let client = reqwest::Client::new();
-    let url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
     let response = client
         .get(url)
         .send()
@@ -1814,8 +1810,9 @@ async fn download_whisper_model_base() -> Result<(), String> {
         .content_length()
         .filter(|&c| c > 0)
         .ok_or_else(|| "Unknown content length".to_string())?;
-    // Minimum sane size check (1 MiB).
-    if total_size < 1024 * 1024 {
+    // Minimum sane size check: the declared model size, so a short or HTML
+    // error page is rejected before anything is written.
+    if total_size < expected_bytes {
         let _ = std::fs::remove_file(&part_path);
         return Err("Downloaded file is too small (possible HTML error page)".to_string());
     }
@@ -1828,25 +1825,27 @@ async fn download_whisper_model_base() -> Result<(), String> {
         std::fs::File::create(&part_path).map_err(|e| format!("Failed to create file: {e}"))?;
     std::io::Write::write_all(&mut file, &bytes)
         .map_err(|e| format!("Failed to write file: {e}"))?;
-    // Validate magic bytes.
+    // Validate magic bytes on the 16-byte header.
     let mut file = std::fs::File::open(&part_path).map_err(|_| "Failed to read downloaded file")?;
     use std::io::Read;
     let mut head = [0u8; 16];
     let read = file
         .read(&mut head)
         .map_err(|_| "Failed to read file header")?;
-    if !matches!(&head[..read], b"ggml" | b"GGUF") {
+    if let Err(error) = crate::voice::validate_model_magic(&head[..read]) {
         let _ = std::fs::remove_file(&part_path);
-        return Err("Downloaded file is not a valid Whisper model (bad magic bytes)".to_string());
+        return Err(error);
+    }
+    // Verify the checksum before promoting the partial file.
+    let digest = crate::voice::sha256_file_hex(&part_path)
+        .map_err(|_| "Failed to read downloaded file".to_string())?;
+    if !digest.eq_ignore_ascii_case(expected_sha256) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Downloaded file failed its integrity check; please try again.".to_string());
     }
     // Rename .part to final.
     std::fs::rename(&part_path, &final_path).map_err(|e| format!("Failed to rename file: {e}"))?;
     Ok(())
-}
-
-#[allow(dead_code)]
-fn default_models_dir() -> std::path::PathBuf {
-    orion_core::engine::store::default_data_dir().join("models")
 }
 
 #[cfg(test)]

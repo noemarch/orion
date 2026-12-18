@@ -1,7 +1,7 @@
 //! Chat lens view: the runtime's Transcript as a conversation.
 //!
 //! `ChatView` polls `Runtime::http("GET", "/api/pane/conversation?pane_id=…")`
-//! on a 2s timer (the wire seam — `engine.rs` untouched) and rerenders when the
+//! on a 5s timer (the wire seam — `engine.rs` untouched) and rerenders when the
 //! body changes. What the transcript means for the surface — which phase the
 //! column is in, which thinking rows are open, whether new turns still follow
 //! the bottom — lives in [`crate::chat_model`], so the rules are testable
@@ -220,6 +220,12 @@ pub struct ChatView {
     queue: Option<QueueResponse>,
     /// The queue body that was last applied.
     last_queue: Option<String>,
+    /// The encoded picker bodies last applied, so an unchanged poll cycle
+    /// does not re-set (and re-notify) the composer's pickers.
+    last_commands: Option<String>,
+    last_mentions: Option<String>,
+    last_model_body: Option<String>,
+    last_access_body: Option<String>,
     /// What takes the focus on the next draw.
     focus_wanted: FocusWanted,
     /// Whether this lens is the one on screen. A hidden transcript is not
@@ -477,9 +483,9 @@ fn parse_commands(body: &Value) -> Vec<CommandOption> {
 }
 
 impl ChatView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let scroll_handle = ScrollHandle::new();
-        let composer = cx.new(Composer::new);
+        let composer = cx.new(|cx| Composer::new(window, cx));
         let _model_subscription = cx.subscribe(&composer, |this, _, event, cx| match event {
             ComposerEvent::ModelSelected(model) => this.select_model(model.clone(), cx),
             ComposerEvent::AccessSelected(mode) => this.select_access_mode(mode.clone(), cx),
@@ -502,6 +508,10 @@ impl ChatView {
             last_terminals: None,
             queue: None,
             last_queue: None,
+            last_commands: None,
+            last_mentions: None,
+            last_model_body: None,
+            last_access_body: None,
             focus_wanted: FocusWanted::None,
             visible: true,
             read_only: false,
@@ -775,12 +785,30 @@ impl ChatView {
             };
             cx.notify();
         }
-        let commands = parse_commands(&fetched.commands_body);
-        let mentions = parse_mentions(&fetched.mentions_body);
-        self.composer.update(cx, |composer, _cx| {
-            composer.set_command_options(commands);
-            composer.set_mention_options(mentions);
-        });
+        // Endpoints stay in every fetch cycle (picker freshness mid-session),
+        // but unchanged bodies are not re-applied to the composer.
+        let commands_encoded = fetched.commands_body.to_string();
+        let commands_changed = self.last_commands.as_deref() != Some(commands_encoded.as_str());
+        if commands_changed {
+            self.last_commands = Some(commands_encoded);
+        }
+        let mentions_encoded = fetched.mentions_body.to_string();
+        let mentions_changed = self.last_mentions.as_deref() != Some(mentions_encoded.as_str());
+        if mentions_changed {
+            self.last_mentions = Some(mentions_encoded);
+        }
+        if commands_changed || mentions_changed {
+            let commands = parse_commands(&fetched.commands_body);
+            let mentions = parse_mentions(&fetched.mentions_body);
+            self.composer.update(cx, |composer, _cx| {
+                if commands_changed {
+                    composer.set_command_options(commands);
+                }
+                if mentions_changed {
+                    composer.set_mention_options(mentions);
+                }
+            });
+        }
         if fetched.status != 200 {
             // Forget the last good answer: the next good answer must show again
             // even when it is the same body as before.
@@ -819,6 +847,11 @@ impl ChatView {
         if status != 200 {
             return;
         }
+        let encoded = body.to_string();
+        if self.last_model_body.as_deref() == Some(encoded.as_str()) {
+            return;
+        }
+        self.last_model_body = Some(encoded);
         let (options, current, switch) = parse_model_answer(&body);
         self.composer.update(cx, |composer, cx| {
             composer.set_model_options(options);
@@ -875,6 +908,11 @@ impl ChatView {
         if status != 200 {
             return;
         }
+        let encoded = body.to_string();
+        if self.last_access_body.as_deref() == Some(encoded.as_str()) {
+            return;
+        }
+        self.last_access_body = Some(encoded);
         let (options, mode, label, applies) = parse_access_answer(&body);
         self.composer.update(cx, |composer, cx| {
             composer.set_access_options(options);
@@ -1113,11 +1151,11 @@ fn bounded_lines(lines: &[DiffLine]) -> (Vec<DiffLine>, bool) {
     (kept, false)
 }
 
-/// The Herd reference's chat reading size: 12.5px at comfortable density.
-/// `Theme::chat_prose_size()` keeps its design-table value (pinned by its own
-/// test); this local scale is what the chat lens actually draws prose at.
+/// The chat reading size from the design table: `Theme::chat_prose_size()`
+/// (15px comfortable / 14px compact, DESIGN.md §Scale). Prose inherits the
+/// UI sans; mono is pinned by inline-code/code/tool/diff elements themselves.
 fn chat_prose_px(theme: Theme) -> f32 {
-    12.5 * theme.density_scale()
+    theme.chat_prose_size()
 }
 
 /// The text style of one span: the Quiet Slate type scale, plus the span's own
@@ -1156,11 +1194,12 @@ fn render_markdown_line(
 ) -> impl IntoElement {
     let style = block_style(&line.style);
     let scale = theme.density_scale();
-    // The reading scale (DESIGN.md §Scale): prose in the UI sans on the Herd
-    // reference's 12.5px reading scale, a code block on `--fs-sm`, headings on
-    // `--fs-xl`/`--fs-lg` so they stay bold and larger than prose. No font
-    // family is pinned here, so prose inherits the UI sans; inline code, code
-    // blocks, tool rows and diffs pin the mono face themselves.
+    // The reading scale (DESIGN.md §Scale): prose in the UI sans at
+    // `Theme::chat_prose_size()` (15px comfortable / 14px compact), a code
+    // block on `--fs-sm`, headings on `--fs-xl`/`--fs-lg` so they stay bold
+    // and larger than prose. No font family is pinned here, so prose
+    // inherits the UI sans; inline code, code blocks, tool rows and diffs
+    // pin the mono face themselves.
     let size = match &line.style {
         BlockKind::Heading(level) => theme.chat_heading_size(*level),
         BlockKind::Code => theme.chat_code_size(),
@@ -1355,7 +1394,6 @@ impl Render for ChatView {
             .size_full()
             .bg(theme.panel_bg())
             .rounded(px(theme.radius_panel()))
-            .font_family("JetBrains Mono")
             .text_color(theme.text)
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 let delta = f32::from(ev.delta.pixel_delta(window.line_height()).y);
@@ -1410,7 +1448,41 @@ impl Render for ChatView {
             self.scroll_handle.scroll_to_bottom();
         }
 
-        root = root.child(list);
+        // `list` keeps its id/track_scroll/overflow; the relative wrapper is
+        // its flex slot and anchors the Jump-to-latest overlay.
+        let mut scroll_area = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(list);
+        if !self.model.follows_bottom() && !self.model.is_loading() && !self.model.is_empty() {
+            scroll_area = scroll_area.child(
+                div()
+                    .id("chat-jump-to-latest")
+                    .debug_selector(|| "chat-jump-to-latest".to_string())
+                    .test_support()
+                    .absolute()
+                    .bottom(px(SPACE_3))
+                    .right(px(SPACE_3))
+                    .child(
+                        Button::new("chat-jump-to-latest-button")
+                            .label("Jump to latest")
+                            .accessibility_label("Jump to latest")
+                            .tooltip("Jump to latest")
+                            .h(px(TOUCH_TARGET))
+                            .min_h(px(TOUCH_TARGET))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let max_offset = f32::from(this.scroll_handle.max_offset().y);
+                                this.model.sync_scroll(-max_offset, max_offset);
+                                this.scroll_handle.scroll_to_bottom();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        root = root.child(scroll_area);
 
         // The agent's menu blocks the conversation while it waits for an answer.
         let prompt_card = self.sync_prompt_card(cx);
@@ -1498,10 +1570,14 @@ impl ChatView {
         let status = self
             .seam
             .as_ref()
-            .map(|seam| seam.status().as_wire().to_string())
+            .map(|seam| {
+                session_status::badge_word(session_status::state_of(seam.status())).to_string()
+            })
             .unwrap_or_default();
+        let status_label = format!("{source} · {count} turns · {status}");
         div()
             .id("chat-status")
+            .aria_label(status_label)
             .flex()
             .flex_row()
             .items_center()
@@ -1513,6 +1589,7 @@ impl ChatView {
             .text_color(theme.token_text_dim())
             .child(source)
             .child(format!(" · {count} turns · {status}"))
+            .test_support()
     }
 
     /// The loading state: a skeleton of the turns that are on their way.
@@ -1605,6 +1682,19 @@ impl ChatView {
             .flex_col()
             .gap(px(SPACE_3))
             .p_3();
+        if total > MAX_RECENT_TURNS {
+            let theme = Theme::current();
+            column = column.child(
+                div()
+                    .id("chat-turn-cap-note")
+                    .debug_selector(|| "chat-turn-cap-note".to_string())
+                    .test_support()
+                    .text_size(px(theme.font_ui_secondary()))
+                    .text_color(theme.token_text_dim())
+                    .aria_label(format!("Showing last {MAX_RECENT_TURNS} of {total} turns"))
+                    .child(format!("Showing last {MAX_RECENT_TURNS} of {total} turns")),
+            );
+        }
         for (offset, turn) in turns.iter().enumerate() {
             let index = total - turns.len() + offset;
             let show_worked_for = Some(index) == latest_agent_index;
@@ -2510,6 +2600,13 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    fn chat_prose_size_comes_from_the_theme_design_table() {
+        let theme = Theme::dark();
+        assert_eq!(chat_prose_px(theme), theme.chat_prose_size());
+        assert_eq!(chat_prose_px(theme), 15.0, "comfortable prose is 15px");
+    }
+
+    #[::core::prelude::v1::test]
     fn conversation_fetch_failure_is_plain_language_with_retry() {
         let message = conversation_error_message(500);
         assert_eq!(message, "Couldn't load the conversation.");
@@ -2540,7 +2637,7 @@ mod tests {
             let engine: Arc<dyn Runtime> = Arc::new(Engine::with_store(Store::at(
                 std::env::temp_dir().join(format!("orion-chat-poll-{}", std::process::id())),
             )));
-            let view = cx.update(|app| app.new(ChatView::new));
+            let view = cx.add_window_view(ChatView::new).0;
             let seam: Arc<dyn PaneSeam> = Arc::new(RecordingPane::new());
 
             cx.update(|app| {
@@ -2581,7 +2678,7 @@ mod tests {
         fn the_chat_shows_its_surface_turn_rows_and_error_state(cx: &mut gpui_kit::TestAppContext) {
             use gpui_kit::{point, size};
             let cx = cx.add_empty_window();
-            let view = cx.update(|_window, app| app.new(ChatView::new));
+            let view = cx.update(|window, app| app.new(|cx| ChatView::new(window, cx)));
 
             // A real transcript: a user turn and an agent turn.
             cx.draw(point(px(0.), px(0.)), size(px(900.), px(700.)), |_, cx| {
@@ -2635,7 +2732,7 @@ mod tests {
         fn the_chat_draws_markdown_in_the_quiet_slate_scale(cx: &mut gpui_kit::TestAppContext) {
             use gpui_kit::{point, size};
             let cx = cx.add_empty_window();
-            let view = cx.update(|_window, app| app.new(ChatView::new));
+            let view = cx.update(|window, app| app.new(|cx| ChatView::new(window, cx)));
             cx.draw(point(px(0.), px(0.)), size(px(900.), px(700.)), |_, cx| {
                 view.update(cx, |view, _cx| {
                     view.apply_conversation(response(json!({
@@ -2678,8 +2775,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_thinking_row_opens_and_closes_on_a_click(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -2732,8 +2829,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_retry_recovers_the_conversation_without_a_restart(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -2788,8 +2885,8 @@ let x = 1;
 
     crate::orion_test!(
         fn scrolling_up_pins_the_view(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             // A long transcript, so the column really scrolls.
             let turns: Vec<Value> = (0..80)
@@ -2838,10 +2935,168 @@ let x = 1;
     );
 
     crate::orion_test!(
+        fn jump_to_latest_appears_when_pinned_and_refollows_on_click(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
+            });
+            let turns: Vec<Value> = (0..80)
+                .map(|index| {
+                    json!({
+                        "role": "user",
+                        "ts": "2026-01-01T00:00:00Z",
+                        "parts": [{ "kind": "text", "text": format!("turn {index}") }],
+                    })
+                })
+                .collect();
+            cx.update(|_window, app| {
+                let chat = root.read(app).view.clone();
+                chat.update(app, |view, _cx| {
+                    view.apply_conversation(response(json!({
+                        "source": "claude-transcript",
+                        "turns": turns,
+                    })));
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("chat-jump-to-latest").is_none(),
+                "no Jump to latest while following the bottom"
+            );
+
+            cx.simulate_event(gpui_kit::ScrollEvent {
+                position: gpui_kit::point(px(400.), px(300.)),
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(120.))),
+                modifiers: gpui_kit::Modifiers::none(),
+                touch_phase: gpui_kit::TouchPhase::default(),
+                source: gpui_kit::ScrollSource::Pointer,
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("chat-jump-to-latest").is_some(),
+                "scrolling up offers Jump to latest"
+            );
+            assert!(
+                cx.update(|window, _| window.try_find_by_label("Jump to latest").is_some()),
+                "the button is labelled Jump to latest"
+            );
+
+            cx.update(|window, cx| window.click("chat-jump-to-latest-button", cx));
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.update(|_window, app| {
+                let chat = root.read(app).view.clone();
+                assert!(
+                    chat.read(app).model().follows_bottom(),
+                    "Jump to latest re-follows the bottom"
+                );
+            });
+            assert!(
+                cx.debug_bounds("chat-jump-to-latest").is_none(),
+                "the button is gone once following again"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_turn_cap_note_names_how_many_turns_are_shown(cx: &mut gpui_kit::TestAppContext) {
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
+            });
+            let make_turns = |count: usize| -> Vec<Value> {
+                (0..count)
+                    .map(|index| {
+                        json!({
+                            "role": "user",
+                            "ts": "2026-01-01T00:00:00Z",
+                            "parts": [{ "kind": "text", "text": format!("turn {index}") }],
+                        })
+                    })
+                    .collect()
+            };
+            cx.update(|_window, app| {
+                let chat = root.read(app).view.clone();
+                chat.update(app, |view, _cx| {
+                    view.apply_conversation(response(json!({
+                        "source": "claude-transcript",
+                        "turns": make_turns(MAX_RECENT_TURNS + 1),
+                    })));
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("chat-turn-cap-note").is_some(),
+                "above the cap a note says only the last turns are shown"
+            );
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label(&format!(
+                        "Showing last {MAX_RECENT_TURNS} of {} turns",
+                        MAX_RECENT_TURNS + 1
+                    ))
+                    .is_some()),
+                "the note names the shown count and the total"
+            );
+
+            cx.update(|_window, app| {
+                let chat = root.read(app).view.clone();
+                chat.update(app, |view, _cx| {
+                    view.apply_conversation(response(json!({
+                        "source": "claude-transcript",
+                        "turns": make_turns(1),
+                    })));
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("chat-turn-cap-note").is_none(),
+                "at or below the cap there is no cap note"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_status_bar_shows_the_badge_word_not_the_wire_word(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
+            });
+            let seam: Arc<dyn PaneSeam> = Arc::new(RecordingPane::new());
+            cx.update(|_window, app| {
+                let chat = root.read(app).view.clone();
+                chat.update(app, |view, cx| {
+                    view.attach(None, seam, "p1".to_string(), cx);
+                    view.apply_conversation(response(json!({
+                        "source": "claude-transcript",
+                        "turns": [
+                            { "role": "user", "ts": "2026-01-01T00:00:00Z",
+                              "parts": [{ "kind": "text", "text": "hello" }] },
+                        ],
+                    })));
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label("Transcript · 1 turns · Idle")
+                    .is_some()),
+                "the status bar shows the badge word for the seam status"
+            );
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label("Transcript · 1 turns · idle")
+                    .is_none()),
+                "the raw lowercase wire word is not what the status bar shows"
+            );
+        }
+    );
+
+    crate::orion_test!(
         fn a_chat_that_has_not_read_yet_shows_a_skeleton(cx: &mut gpui_kit::TestAppContext) {
             use gpui_kit::{point, size};
             let cx = cx.add_empty_window();
-            let view = cx.update(|_window, app| app.new(ChatView::new));
+            let view = cx.update(|window, app| app.new(|cx| ChatView::new(window, cx)));
             cx.draw(point(px(0.), px(0.)), size(px(900.), px(700.)), |_, _cx| {
                 view.clone().into_any_element()
             });
@@ -2877,8 +3132,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_tool_call_is_a_row_with_its_work_inside(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -2908,8 +3163,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_tool_row_names_its_tool_and_its_state(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -2954,8 +3209,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_tool_row_folds_away_on_a_click(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -2991,8 +3246,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_failed_tool_call_says_so_and_stays(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3014,8 +3269,8 @@ let x = 1;
 
     crate::orion_test!(
         fn an_edit_shows_its_diff(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             let input = json!({
                 "file_path": "C:/work/src/main.rs",
@@ -3039,8 +3294,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_file_path_in_a_tool_card_is_a_control(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let collected = events.clone();
@@ -3109,8 +3364,8 @@ let x = 1;
         fn an_agent_turn_shows_the_time_it_worked_and_its_tool_rows(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3156,8 +3411,8 @@ let x = 1;
         fn an_agent_turn_without_a_start_time_says_the_time_is_unavailable(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3193,8 +3448,8 @@ let x = 1;
         ) {
             let oversized =
                 "fn main() {}".to_string() + &"x".repeat(crate::tool_card::MAX_TOOL_CHARS);
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3228,8 +3483,8 @@ let x = 1;
 
     crate::orion_test!(
         fn output_beyond_the_bound_points_at_the_terminal(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let collected = events.clone();
@@ -3275,7 +3530,7 @@ let x = 1;
         ) {
             use gpui_kit::{point, size};
             let cx = cx.add_empty_window();
-            let view = cx.update(|_window, app| app.new(ChatView::new));
+            let view = cx.update(|window, app| app.new(|cx| ChatView::new(window, cx)));
             cx.draw(point(px(0.), px(0.)), size(px(900.), px(700.)), |_, cx| {
                 view.update(cx, |view, _cx| {
                     // The Engine answers "scrollback" with no turns when the agent
@@ -3302,7 +3557,7 @@ let x = 1;
     crate::orion_test!(
         fn a_failed_read_shows_the_failure_and_a_retry(cx: &mut gpui_kit::TestAppContext) {
             let cx = cx.add_empty_window();
-            let view = cx.update(|_window, app| app.new(ChatView::new));
+            let view = cx.update(|window, app| app.new(|cx| ChatView::new(window, cx)));
             cx.update(|_window, app| {
                 view.update(app, |view, _cx| {
                     view.fail_conversation(
@@ -3321,7 +3576,7 @@ let x = 1;
     crate::orion_test!(
         fn a_retry_clears_the_failure(cx: &mut gpui_kit::TestAppContext) {
             let cx = cx.add_empty_window();
-            let view = cx.update(|_window, app| app.new(ChatView::new));
+            let view = cx.update(|window, app| app.new(|cx| ChatView::new(window, cx)));
             cx.update(|_window, app| {
                 view.update(app, |view, cx| {
                     view.fail_conversation(
@@ -3353,8 +3608,8 @@ let x = 1;
     crate::orion_test!(
         fn the_composer_sends_the_message_to_the_agent(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3374,8 +3629,8 @@ let x = 1;
     crate::orion_test!(
         fn an_empty_draft_cannot_be_sent(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3393,8 +3648,8 @@ let x = 1;
     crate::orion_test!(
         fn a_send_on_its_way_is_visible(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3448,8 +3703,8 @@ let x = 1;
         fn a_failed_send_offers_a_retry(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
             seam.fail_with("pty closed");
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3499,8 +3754,8 @@ let x = 1;
     crate::orion_test!(
         fn a_click_in_the_box_gives_it_the_focus(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3520,8 +3775,8 @@ let x = 1;
         fn a_send_that_arrives_late_leaves_the_new_pane_alone(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
             seam.fail_with("pty closed");
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3561,8 +3816,8 @@ let x = 1;
     crate::orion_test!(
         fn the_reader_pastes_what_they_copied(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3586,8 +3841,8 @@ let x = 1;
         fn the_stop_control_interrupts_the_running_agent(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
             seam.set_working(true);
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3610,8 +3865,8 @@ let x = 1;
         ) {
             let seam = Arc::new(RecordingPane::new());
             seam.show_prompt(menu_prompt());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3690,8 +3945,8 @@ let x = 1;
         fn an_answered_card_does_not_come_back(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
             seam.show_prompt(menu_prompt());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3724,8 +3979,8 @@ let x = 1;
     crate::orion_test!(
         fn a_draft_does_not_cross_panes(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3764,8 +4019,8 @@ let x = 1;
         fn a_prompt_card_is_answered_with_the_pointer(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
             seam.show_prompt(menu_prompt());
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3785,8 +4040,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_read_only_chat_shows_tool_rows_but_no_composer(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3834,8 +4089,8 @@ let x = 1;
         fn a_writable_chat_keeps_its_composer_and_stop_control(cx: &mut gpui_kit::TestAppContext) {
             let seam = Arc::new(RecordingPane::new());
             seam.set_working(true);
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             attach_agent(cx, &root, seam.clone());
             cx.update(|window, cx| window.render_frame(cx));
@@ -3865,8 +4120,8 @@ let x = 1;
                 conversation_status: 500,
                 model: Value::Null,
             });
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             cx.update(|_window, app| {
                 let chat = root.read(app).view.clone();
@@ -3964,8 +4219,8 @@ let x = 1;
         fn a_terminal_the_agent_started_is_a_card_the_reader_can_click(
             cx: &mut gpui_kit::TestAppContext,
         ) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             let runtime: Arc<dyn Runtime> = Arc::new(FakeRuntime {
                 terminals: json!({
@@ -4029,8 +4284,8 @@ let x = 1;
 
     crate::orion_test!(
         fn a_terminal_that_has_not_reported_shows_no_badge(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             let runtime: Arc<dyn Runtime> = Arc::new(FakeRuntime {
                 terminals: json!({
@@ -4065,8 +4320,8 @@ let x = 1;
 
     crate::orion_test!(
         fn the_composer_picker_learns_the_pane_models(cx: &mut gpui_kit::TestAppContext) {
-            let (root, cx) = cx.add_window_view(|_, cx| ChatRoot {
-                view: cx.new(ChatView::new),
+            let (root, cx) = cx.add_window_view(|window, cx| ChatRoot {
+                view: cx.new(|cx| ChatView::new(window, cx)),
             });
             let runtime: Arc<dyn Runtime> = Arc::new(FakeRuntime {
                 terminals: json!({ "terminals": [] }),
@@ -4120,7 +4375,7 @@ let x = 1;
 
     crate::orion_test!(
         fn a_stale_model_answer_does_not_change_the_picker(cx: &mut gpui_kit::TestAppContext) {
-            let view = cx.update(|app| app.new(ChatView::new));
+            let view = cx.add_window_view(ChatView::new).0;
             cx.update(|app| {
                 view.update(app, |view, cx| {
                     // A newer model query has already gone out; the answer to

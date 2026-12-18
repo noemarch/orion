@@ -66,13 +66,17 @@
 orion/
 ├── crates/orion-core/src/     # Domain logic, PTY, runtime daemon, agent parsers, Axum gateway
 ├── crates/orion-ui/src/       # Native GPUI shell: workspace, chat, terminal, diff viewer
+├── crates/libghostty-vt/      # Vendored terminal emulator (Zig 0.17.x at build time)
+├── crates/*/tests/            # Integration tests (wire_shapes, terminal_startup, ...)
 ├── docs/                      # Technical specs, architecture decision records (ADRs)
-└── tests/                     # Integration tests and end-to-end fixtures
+└── scripts/                   # CI gates and release helpers
 ```
 
 ---
 
 ## 4. Verification & Testing Standards
+
+**Build & run:** from the workspace root, `cargo build --workspace` - always the workspace, because building `-p orion-ui` alone leaves no `orion` binary beside it, and Zig 0.17.x is required for the vendored `libghostty-vt`. `cargo run --bin orion-ui` starts the desktop shell (it auto-starts `orion daemon`, the runtime that owns every terminal and survives app exit); `cargo run --bin orion -- serve --port 7317` starts the headless gateway; `orion-rt <spawn-agent|list|attach|read|send|wait|kill|report>` is the agent-facing CLI. See [`docs/architecture.md`](docs/architecture.md) for the app as it is and [`docs/install.md`](docs/install.md) for prerequisites.
 
 Before submitting any code change, run the gates in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). That workflow is the source of truth for what CI runs; do not keep a copy of its command list here.
 
