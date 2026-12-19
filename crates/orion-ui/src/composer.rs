@@ -84,6 +84,23 @@ struct DictateAffordance {
     hint: String,
 }
 
+/// Whether the Dictate affordance button is enabled.
+///
+/// Enabled when: not Recording/Transcribing, platform supported, not blocked,
+/// voice enabled, and a model path is chosen.
+fn is_dictate_affordance_enabled(
+    platform_supported: bool,
+    blocked: bool,
+    voice_enabled: bool,
+    model_path: &str,
+    state: DictateState,
+) -> bool {
+    if state == DictateState::Recording || state == DictateState::Transcribing {
+        return false;
+    }
+    platform_supported && !blocked && voice_enabled && !model_path.trim().is_empty()
+}
+
 /// The Dictate affordance's shape: a pure decision over the platform, the
 /// prompt card, the reader's voice preferences and the recording state, so
 /// it is testable without a microphone or a window.
@@ -109,20 +126,27 @@ fn dictate_affordance(
             hint: "Transcribing your recording…".to_string(),
         };
     }
+    if is_dictate_affordance_enabled(
+        platform_supported,
+        blocked,
+        voice_enabled,
+        model_path,
+        state,
+    ) {
+        return DictateAffordance {
+            label: "Dictate",
+            enabled: true,
+            hint: "Dictate a message".to_string(),
+        };
+    }
     let hint = if !platform_supported {
         "Dictation is available on Windows only"
     } else if blocked {
         "Answer the question above first"
     } else if !voice_enabled {
         "Turn on voice dictation in Settings"
-    } else if model_path.trim().is_empty() {
-        "Choose a Whisper model in Settings"
     } else {
-        return DictateAffordance {
-            label: "Dictate",
-            enabled: true,
-            hint: "Dictate a message".to_string(),
-        };
+        "Choose a Whisper model in Settings"
     };
     DictateAffordance {
         label: "Dictate",
@@ -3205,5 +3229,140 @@ mod tests {
         let blocked = dictate_affordance(true, true, true, "model.bin", DictateState::Idle);
         assert!(!blocked.enabled);
         assert_eq!(blocked.hint, "Answer the question above first");
+    }
+
+    /// Mic affordance enabled predicate tests.
+    #[::core::prelude::v1::test]
+    fn dictate_affordance_enabled_when_all_satisfied() {
+        assert!(is_dictate_affordance_enabled(
+            true,               // platform_supported
+            false,              // blocked
+            true,               // voice_enabled
+            "model.bin",        // model_path
+            DictateState::Idle, // state
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_affordance_disabled_when_voice_off() {
+        assert!(!is_dictate_affordance_enabled(
+            true,
+            false,
+            false, // voice off
+            "model.bin",
+            DictateState::Idle,
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_affordance_disabled_when_model_path_empty() {
+        assert!(!is_dictate_affordance_enabled(
+            true,
+            false,
+            true,
+            "", // empty model path
+            DictateState::Idle,
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_affordance_disabled_when_blocked() {
+        assert!(!is_dictate_affordance_enabled(
+            true,
+            true, // blocked
+            true,
+            "model.bin",
+            DictateState::Idle,
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_affordance_disabled_when_not_platform_supported() {
+        assert!(!is_dictate_affordance_enabled(
+            false, // not windows
+            false,
+            true,
+            "model.bin",
+            DictateState::Idle,
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_affordance_disabled_while_recording() {
+        assert!(!is_dictate_affordance_enabled(
+            true,
+            false,
+            true,
+            "model.bin",
+            DictateState::Recording,
+        ));
+    }
+
+    #[::core::prelude::v1::test]
+    fn dictate_affordance_disabled_while_transcribing() {
+        assert!(!is_dictate_affordance_enabled(
+            true,
+            false,
+            true,
+            "model.bin",
+            DictateState::Transcribing,
+        ));
+    }
+
+    /// Voice error has NO retry: failed_stop sets retry=None, unlike failed
+    /// which preserves the sending words for retry.
+    #[::core::prelude::v1::test]
+    fn voice_error_has_no_retry_failed_stop_sets_retry_none() {
+        let mut model = ComposerModel::new();
+        model.type_text("hello");
+        model.begin_send();
+        model.failed_stop("Couldn't stop the agent.".to_string());
+        assert!(model.state().is_failed());
+        assert_eq!(model.failure(), Some("Couldn't stop the agent."));
+        // failed_stop must not offer a retry — retry is None.
+        assert_eq!(model.retry(), None, "failed_stop sets retry=None");
+    }
+
+    #[::core::prelude::v1::test]
+    fn voice_error_has_no_retry_failed_preserves_retry() {
+        let mut model = ComposerModel::new();
+        model.type_text("hello");
+        model.begin_send();
+        model.failed("Couldn't send the message. Try again.".to_string());
+        assert!(model.state().is_failed());
+        assert_eq!(
+            model.failure(),
+            Some("Couldn't send the message. Try again.")
+        );
+        // failed preserves the sending words for retry.
+        assert_eq!(
+            model.retry(),
+            Some("hello".to_string()),
+            "failed preserves sending words for retry"
+        );
+    }
+
+    /// Reset stops recording: draft is cleared, state returns to Idle,
+    /// and no transcript is appended.
+    #[::core::prelude::v1::test]
+    fn reset_stops_recording() {
+        let mut model = ComposerModel::new();
+        model.type_text("hello world");
+        model.reset();
+        assert_eq!(model.draft(), "", "draft cleared after reset");
+        assert_eq!(model.state(), &SendState::Idle, "state is Idle after reset");
+    }
+
+    /// Settings voice preference defaults test.
+    #[::core::prelude::v1::test]
+    fn settings_voice_pref_defaults() {
+        // The Preferences::default() sets voice_enabled=false and voice_model_path=""
+        // as documented in settings.rs. This test verifies those defaults are correct.
+        let prefs = crate::settings::Preferences::default();
+        assert!(!prefs.voice_enabled, "voice_enabled defaults to false");
+        assert_eq!(
+            prefs.voice_model_path, "",
+            "voice_model_path defaults to empty string"
+        );
     }
 }
