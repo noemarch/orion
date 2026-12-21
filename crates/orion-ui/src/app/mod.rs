@@ -15,7 +15,7 @@ mod usage;
 mod view;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use self::pty::{pty_sink, spawn_pty_pump};
 pub use self::shortcuts::{
@@ -186,6 +186,22 @@ pub struct OrionApp {
     cached_usage: Option<String>,
     /// Exact figures for the usage slot's aria label.
     cached_usage_aria: Option<String>,
+}
+
+#[cfg(test)]
+impl OrionApp {
+    /// Build the shell around a test runtime without connecting to or starting
+    /// a daemon. `with_runtime` is `pub(super)` so `new` stays the only
+    /// production constructor; this re-exports it to test harnesses outside
+    /// `app` (the offscreen capture in `visual_capture.rs`).
+    pub(crate) fn with_test_runtime(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        engine: Arc<dyn Runtime>,
+        notice: Option<String>,
+    ) -> Self {
+        Self::with_runtime(window, cx, engine, notice)
+    }
 }
 
 pub fn run() {

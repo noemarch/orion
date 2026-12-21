@@ -17,17 +17,20 @@ mod terminal;
 mod usage_format;
 
 /// A runtime that answers the shell's local reads and the transcript poll.
-struct ShellFixture {
+pub(crate) struct ShellFixture {
     snapshot: Value,
     machines: Value,
     machines_status: u16,
     conversation: Value,
     git_status: Value,
     calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// The `settings` object `GET /api/preferences` answers with, so a shell
+    /// opened around the fixture reads chosen preferences rather than disk.
+    settings: Value,
 }
 
 impl ShellFixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             snapshot: shell_snapshot(),
             machines: one_host(),
@@ -35,7 +38,15 @@ impl ShellFixture {
             conversation: tool_conversation(),
             git_status: git_status_payload(json!([])),
             calls: Arc::new(Mutex::new(Vec::new())),
+            settings: json!({}),
         }
+    }
+
+    /// Answer `GET /api/preferences` with `settings` as the saved document's
+    /// `settings` object.
+    pub(crate) fn with_settings(mut self, settings: Value) -> Self {
+        self.settings = settings;
+        self
     }
 }
 
@@ -56,7 +67,7 @@ impl Runtime for ShellFixture {
             return (self.machines_status, self.machines.clone());
         }
         if method == "GET" && path == "/api/preferences" {
-            return (200, json!({}));
+            return (200, json!({ "settings": self.settings.clone() }));
         }
         if method == "GET" && path.starts_with("/api/pane/conversation") {
             return (200, self.conversation.clone());

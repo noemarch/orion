@@ -56,6 +56,10 @@
 //!   longer than its header and a description long enough to wrap.
 //! - [`ShellSample`]: a full-window shell composed from the real widgets
 //!   (see its docs for why it is composed rather than the real app).
+//! - `app-window`: the real [`crate::app::OrionApp`] at 1280x800 logical,
+//!   constructed around the shell tests' fake runtime with preferences pinned
+//!   to the capture theme, so no daemon is started and nothing is read from
+//!   disk.
 //!
 //! ```text
 //! cargo test -p orion-ui --lib visual_capture -- --nocapture
@@ -68,6 +72,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::app::tests::ShellFixture;
+use crate::app::OrionApp;
+use crate::settings::Preferences;
 use crate::shell_model::{panel_row_chrome, reference_layout_in};
 use crate::theme::{Density, Theme, ThemeMode, MARK_SIZE_PX, TOUCH_TARGET_PX};
 use crate::widgets::{EmptyState, ListRow, Panel, Segment, Segmented, StatusPill};
@@ -80,10 +87,11 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    div, px, AnyWindowHandle, AppContext as _, Context, HeadlessAppContext,
+    div, px, AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext,
     InteractiveElement as _, IntoElement, ParentElement, Render, Role,
     StatefulInteractiveElement as _, Styled, Task, Window, WindowBounds, WindowOptions,
 };
+use orion_core::runtime::Runtime;
 use orion_core::session_state::SessionState;
 
 /// Where captures are written. Outside the repository on purpose; see the
@@ -104,6 +112,10 @@ const NARROW: (f32, f32) = (320.0, 400.0);
 /// The logical size of the shell capture: the app's own test window size,
 /// 2560x1600 device px.
 const SHELL: (f32, f32) = (1280.0, 800.0);
+
+/// The logical size of the real-app capture: 1280x800 logical, 2560x1600
+/// device px.
+const APP: (f32, f32) = (1280.0, 800.0);
 
 /// The baseline view: a themed window ground, a panel with a title, and the
 /// empty state that fills it. Small, but every token a design change usually
@@ -183,12 +195,12 @@ impl Render for NarrowStressSample {
 ///
 /// This is composed from the real widgets and kit components rather than
 /// being the real [`crate::app::OrionApp`]: `OrionApp::new` connects to or
-/// *starts* a runtime daemon before it renders, and the constructor that takes
-/// a runtime is `pub(super)` to `app`, so this test cannot hand it a fixture
-/// without changing `app/mod.rs`. Every element here is the one the shell
-/// uses: [`Panel`], [`ListRow`], [`StatusPill`], [`Segmented`], the kit
-/// `TabBar`, `Empty`, `Button` and `StatusBar`, at the reference layout's own
-/// column widths.
+/// *starts* a runtime daemon before it renders. The real app is captured
+/// separately as the `app-window` scene, built around the shell tests' fake
+/// runtime through the test-only `OrionApp::with_test_runtime` seam. Every
+/// element here is the one the shell uses: [`Panel`], [`ListRow`],
+/// [`StatusPill`], [`Segmented`], the kit `TabBar`, `Empty`, `Button` and
+/// `StatusBar`, at the reference layout's own column widths.
 struct ShellSample;
 
 impl Render for ShellSample {
@@ -754,12 +766,12 @@ fn ready<T: 'static>(task: Task<T>) -> T {
     }
 }
 
-/// Renders one frame of `view` in `mode` at `logical` size and returns the
-/// window to capture from.
+/// Renders one frame of the view `build` constructs in `mode` at `logical`
+/// size and returns the window to capture from.
 fn render<V: Render + 'static>(
     mode: ThemeMode,
     logical: (f32, f32),
-    view: impl FnOnce() -> V + 'static,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> (AnyWindowHandle, HeadlessAppContext) {
     // The kit's asset source, so components that draw icons find them.
     let mut cx = HeadlessAppContext::with_platform(
@@ -801,7 +813,7 @@ fn render<V: Render + 'static>(
                 ..Default::default()
             },
             cx,
-            |_, cx| cx.new(|_| view()),
+            build,
         )
     });
     cx.run_until_parked();
@@ -829,7 +841,27 @@ fn render<V: Render + 'static>(
             px(Theme::current().text_size()),
             "kit sizes are rem-relative; the rem is the pinned body size"
         );
-        window.render_frame(cx)
+        window.render_frame(cx);
+        // The frame must have been painted with the pinned capture theme. The
+        // real app re-applies preferences during render (`OrionApp::render`);
+        // its fake runtime answers with the pinned preferences, so the palette
+        // stays put instead of falling back to the defaults or disk.
+        let theme = Theme::current();
+        assert_eq!(
+            theme.mode, mode,
+            "the frame was painted in {:?}, not the requested {mode:?} capture theme",
+            theme.mode
+        );
+        assert_eq!(
+            theme.ui_scale(),
+            1.0,
+            "the frame kept the interface scale pinned to 1.0"
+        );
+        assert_eq!(
+            theme.density_scale(),
+            1.0,
+            "the frame kept the density scale pinned to 1.0"
+        );
     })
     .expect("the window renders a frame");
     (handle, cx)
@@ -863,7 +895,20 @@ fn capture<V: Render + 'static>(
     logical: (f32, f32),
     view: impl FnOnce() -> V + 'static,
 ) -> Capture {
-    let (handle, mut cx) = render(mode, logical, view);
+    capture_with(mode, name, logical, move |_: &mut Window, cx: &mut App| {
+        cx.new(|_| view())
+    })
+}
+
+/// As [`capture`], for a view whose constructor needs the window and app (the
+/// real [`OrionApp`]).
+fn capture_with<V: Render + 'static>(
+    mode: ThemeMode,
+    name: &str,
+    logical: (f32, f32),
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> Capture {
+    let (handle, mut cx) = render(mode, logical, build);
     let image = cx
         .capture_screenshot(handle)
         .expect("the headless renderer reads the frame back");
@@ -933,6 +978,38 @@ fn assert_pair(dark: &Capture, light: &Capture) {
     }
 }
 
+/// The fake runtime the app capture runs on: the shell tests' own fixture for
+/// the session snapshot, machines, transcript and git status, with
+/// `GET /api/preferences` answering the pinned capture preferences.
+fn app_runtime(mode: ThemeMode) -> Arc<dyn Runtime> {
+    let prefs = Preferences {
+        theme: mode,
+        ..Preferences::default()
+    };
+    assert_eq!(
+        prefs.density,
+        Density::Comfortable,
+        "the app capture pins Comfortable density"
+    );
+    assert_eq!(
+        prefs.ui_font_size, None,
+        "the app capture pins no body-size override"
+    );
+    Arc::new(ShellFixture::new().with_settings(prefs.settings_value()))
+}
+
+/// Captures the real [`OrionApp`] opened around the fake runtime in `mode`
+/// at [`APP`]. `with_test_runtime` is the test-only seam onto
+/// `OrionApp::with_runtime`: it never connects to or starts the daemon, and
+/// the fake answers the preference read with the pinned theme, so the app
+/// renders from memory and not a saved document.
+fn capture_app(mode: ThemeMode, name: &str) -> Capture {
+    capture_with(mode, name, APP, move |window, cx| {
+        let runtime = app_runtime(mode);
+        cx.new(|cx| OrionApp::with_test_runtime(window, cx, runtime, None))
+    })
+}
+
 // One test, every scene: `Theme::current()` is process-wide, so two tests
 // running in parallel could each capture the other's palette.
 #[::core::prelude::v1::test]
@@ -951,5 +1028,9 @@ fn every_scene_renders_in_both_themes() {
 
     let dark = capture(ThemeMode::Dark, "shell-window", SHELL, || ShellSample);
     let light = capture(ThemeMode::Light, "shell-window", SHELL, || ShellSample);
+    assert_pair(&dark, &light);
+
+    let dark = capture_app(ThemeMode::Dark, "app-window");
+    let light = capture_app(ThemeMode::Light, "app-window");
     assert_pair(&dark, &light);
 }
