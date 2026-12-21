@@ -4,11 +4,12 @@ use super::{ChatView, FocusWanted};
 use crate::chat_model::at_bottom;
 use crate::session_status;
 use crate::theme::{Theme, TOUCH_TARGET_PX};
-use crate::widgets::Panel;
+use crate::widgets::{Panel, StatusPill};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
 use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit::{div, px, Context, IntoElement, Render, ScrollEvent, Window};
 
@@ -210,19 +211,19 @@ impl ChatView {
             source_label(self.model.source()).to_string()
         };
         let count = self.model.turns().len();
-        let status = self
+        let state = self
             .seam
             .as_ref()
-            .map(|seam| {
-                session_status::badge_word(session_status::state_of(seam.status())).to_string()
-            })
+            .map(|seam| session_status::state_of(seam.status()));
+        let status = state
+            .map(|state| session_status::badge_word(state).to_string())
             .unwrap_or_default();
         // Only the parts that are known: an unreported status is absent, not
         // an empty segment between separators.
         let status_label = status_line(&source, count, &status);
         div()
             .id("chat-status")
-            .aria_label(status_label.clone())
+            .aria_label(status_label)
             .flex()
             .flex_row()
             .items_center()
@@ -231,7 +232,16 @@ impl ChatView {
             .px_3()
             .text_size(px(theme.font_ui_secondary()))
             .text_color(theme.token_text_dim())
-            .child(status_label)
+            .child(format!("{source} · {count} turns"))
+            // The state word keeps the shell's one state indicator beside it:
+            // the RUN token is the same dot the sidebar and status bar paint,
+            // never a plain muted word.
+            .when_some(state, |el, state| {
+                el.child(
+                    StatusPill::from_state(state, &theme, 0)
+                        .word(session_status::badge_word(state)),
+                )
+            })
             .test_support()
     }
 

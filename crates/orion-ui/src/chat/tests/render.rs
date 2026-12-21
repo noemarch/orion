@@ -610,3 +610,45 @@ crate::orion_test!(
         });
     }
 );
+
+crate::orion_test!(
+    fn a_narrow_transcript_reflows_instead_of_clipping(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{point, size};
+        // The right column's share at the reference window is ~280 logical px.
+        // Prose there must wrap to the column, not lay out at its unwrapped
+        // width and run under the panel edge.
+        const COLUMN: f32 = 300.0;
+        let cx = cx.add_empty_window();
+        let view = cx.update(|window, app| app.new(|cx| ChatView::new(window, cx)));
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(px(COLUMN), px(600.)),
+            |_, cx| {
+                view.update(cx, |view, _cx| {
+                    view.apply_conversation(response(json!({
+                        "source": "claude-transcript",
+                        "turns": [
+                            { "role": "user", "ts": "2026-11-27T00:00:00Z",
+                              "parts": [{ "kind": "text",
+                                "text": "Add a regression test for the session restore path." }] },
+                        ],
+                    })));
+                });
+                view.clone().into_any_element()
+            },
+        );
+        let turn = cx.debug_bounds("chat-turn").expect("a turn is drawn");
+        let run = cx.debug_bounds("chat-text-run").expect("its text is drawn");
+        assert!(
+            f32::from(run.size.width) <= f32::from(turn.size.width),
+            "the prose run ({}) stays inside its turn ({}): a text run must wrap, not overflow",
+            f32::from(run.size.width),
+            f32::from(turn.size.width),
+        );
+        assert!(
+            f32::from(run.size.width) <= COLUMN,
+            "the prose run ({}) stays inside the {COLUMN}px column",
+            f32::from(run.size.width),
+        );
+    }
+);

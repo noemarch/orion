@@ -78,6 +78,8 @@ impl ChatView {
                         .flex()
                         .flex_row()
                         .items_center()
+                        .w_full()
+                        .min_w(px(0.0))
                         .gap(px(ROW_GAP))
                         .child(
                             Icon::new(if open {
@@ -89,6 +91,7 @@ impl ChatView {
                         )
                         .child(
                             div()
+                                .flex_none()
                                 .text_size(px(theme.font_ui_body()))
                                 .text_color(if failed {
                                     theme.indicator_blocked
@@ -101,7 +104,13 @@ impl ChatView {
                                 }),
                         )
                         .child(
+                            // The object takes the middle and ellipsizes: a
+                            // long path must not push the verb off the left
+                            // edge or the status off the right one.
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
                                 .text_size(px(theme.font_ui_caption()))
                                 .font_family(theme.font_mono_family())
                                 .text_color(if failed {
@@ -115,6 +124,7 @@ impl ChatView {
                             // Dot plus word, never colour alone: green for
                             // done, ruby for failed (the P1 DONE/ERROR pair).
                             div()
+                                .flex_none()
                                 .flex()
                                 .flex_row()
                                 .items_center()
@@ -249,7 +259,9 @@ impl ChatView {
                         );
                     }
                 }
-                // The path is a control: it opens the file.
+                // The path is an in-app control, not a link to an external
+                // resource: it keeps the code accent and the button's own
+                // hover, without the underline that promises a browser.
                 let target = path.clone();
                 row = row.child(
                     Button::new(format!("chat-file-path-{}", self.next_row_id()))
@@ -257,7 +269,6 @@ impl ChatView {
                         .label(path.clone())
                         .text()
                         .text_color(theme.code_accent())
-                        .underline()
                         .on_click(cx.listener(move |_this, _, _, cx| {
                             cx.emit(ChatEvent::OpenFile(target.clone()));
                             cx.notify();

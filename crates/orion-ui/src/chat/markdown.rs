@@ -213,7 +213,14 @@ pub(super) fn render_markdown_line(
         *row_seq += 1;
         let styled =
             StyledText::new(slice.to_string()).with_default_highlights(&span_style, Vec::new());
-        let mut element = div().id(*row_seq);
+        // A text run measures its whole unwrapped line as its minimum width,
+        // so a flex item left at `min-width: auto` never shrinks below it and
+        // the prose overflows a narrow column instead of wrapping. Zero lets
+        // the run take the row's real width and wrap there.
+        let mut element = div()
+            .id(*row_seq)
+            .min_w(px(0.0))
+            .debug_selector(|| "chat-text-run".to_string());
         // A web link opens in the browser; anything else stays in the app.
         if let Some(target) = span
             .target

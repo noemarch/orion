@@ -426,24 +426,30 @@ impl Render for OrionApp {
                                         // The transcript names its agent and model
                                         // from the same snapshot cache as the chat;
                                         // an unreported model says so, never a guess.
-                                        let text = format!(
-                                            "{} · {}",
-                                            self.cached_agent_label,
-                                            self.cached_agent_model
-                                                .as_deref()
-                                                .unwrap_or("model unavailable")
-                                        );
+                                        let agent = self.cached_agent_label.clone();
+                                        let model = self
+                                            .cached_agent_model
+                                            .as_deref()
+                                            .unwrap_or("model unavailable");
+                                        let accessible = format!("{agent} · {model}");
                                         el.child(
                                             div()
                                                 .id("right-column-transcript-header")
                                                 .test_support()
-                                                .aria_label(text.clone())
+                                                .aria_label(accessible)
                                                 .flex_1()
                                                 .min_w(px(0.0))
                                                 .truncate()
                                                 .text_size(px(theme.font_ui_secondary()))
                                                 .text_color(theme.token_text_muted())
-                                                .child(text),
+                                                // At the column's width the three
+                                                // mode segments leave room for
+                                                // one short label: the model
+                                                // would truncate to "mod…",
+                                                // so only the agent is drawn
+                                                // and the full pair stays in
+                                                // the accessible name.
+                                                .child(agent),
                                         )
                                     },
                                 ),
