@@ -39,6 +39,12 @@ pub mod terminal_tree;
 pub mod test_support;
 pub mod theme;
 pub mod tool_card;
+// Test-time pixel capture: renders a view offscreen and writes a PNG. Windows
+// only, because that is where the headless renderer and the `image` crate are
+// compiled in.
+#[cfg(all(test, windows))]
+mod visual_capture;
+pub mod widgets;
 // The voice seam (WASAPI capture + whisper-rs) is Windows-only: whisper-rs is a Windows-only dependency in Cargo.toml.
 #[cfg(windows)]
 pub mod voice;

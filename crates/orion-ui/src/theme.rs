@@ -412,7 +412,9 @@ impl Theme {
                 restyle_border_subtle: rgb(0x1e1e21),
                 restyle_text_primary: rgb(0xececec),
                 restyle_text_muted: rgb(0xa1a1aa),
-                restyle_text_dim: rgb(0x71717a),
+                // One step over `text_faint` (#71717a): a tertiary tier, not a
+                // second copy of the faintest one.
+                restyle_text_dim: rgb(0x8b8b93),
                 restyle_accent: rgb(0xe4e4e7),
                 restyle_code_accent: rgb(0xd4d4d8),
                 restyle_state_attention: rgb(0xe5b84b),
@@ -511,10 +513,14 @@ impl Theme {
                 restyle_selected_bg: rgb(0xe4e4e7),
                 restyle_block_prompt_bg: rgb(0xececee),
                 restyle_block_output_bg: rgb(0xf4f4f5),
-                restyle_border_subtle: rgb(0xececee),
+                // The light ground and panel are both near-white, so the
+                // column edge carries the hierarchy the dark mode gets from
+                // its ground/panel step.
+                restyle_border_subtle: rgb(0xe4e4e7),
                 restyle_text_primary: rgb(0x18181b),
                 restyle_text_muted: rgb(0x52525b),
-                restyle_text_dim: rgb(0x71717a),
+                // One step over `text_faint` (#71717a), mirroring dark.
+                restyle_text_dim: rgb(0x5f5f67),
                 restyle_accent: rgb(0x18181b),
                 restyle_code_accent: rgb(0x3f3f46),
                 restyle_state_attention: rgb(0x9a6a00),
@@ -767,6 +773,11 @@ impl Theme {
         8.0 * self.density_scale()
     }
 
+    /// `radius_sm` — chip and inner-control corner radius, scaled by density.
+    pub fn radius_sm(&self) -> f32 {
+        6.0 * self.density_scale()
+    }
+
     /// `space_1` — the tightest spacing step, scaled by density.
     pub fn space_1(&self) -> f32 {
         4.0 * self.density_scale()
@@ -812,6 +823,12 @@ impl Theme {
         12.0 * self.density_scale() * self.ui_scale()
     }
 
+    /// `font_ui_caption` — the smallest UI label (chips, badges, section
+    /// headers, timestamps), scaled by density.
+    pub fn font_ui_caption(&self) -> f32 {
+        11.0 * self.density_scale() * self.ui_scale()
+    }
+
     /// `font_title` — title font size, scaled by density.
     pub fn font_title(&self) -> f32 {
         14.0 * self.density_scale() * self.ui_scale()
@@ -825,6 +842,11 @@ impl Theme {
     /// `font_mono` — monospace font size, scaled by density.
     pub fn font_mono(&self) -> f32 {
         12.5 * self.density_scale() * self.ui_scale()
+    }
+
+    /// `font_mono_family` — the monospace face for code, tool rows and diffs.
+    pub fn font_mono_family(&self) -> &'static str {
+        "JetBrains Mono"
     }
 
     /// `mono_line_height` — monospace line-height ratio, scaled by density.
@@ -1247,7 +1269,9 @@ mod tests {
         assert_eq!(dark.border_subtle(), rgb(0x1e1e21));
         assert_eq!(dark.text_primary(), rgb(0xececec));
         assert_eq!(dark.token_text_muted(), rgb(0xa1a1aa));
-        assert_eq!(dark.token_text_dim(), rgb(0x71717a));
+        // Tertiary text is its own tier, one step over `text_faint`.
+        assert_eq!(dark.token_text_dim(), rgb(0x8b8b93));
+        assert_ne!(dark.token_text_dim(), dark.text_faint);
         assert_eq!(dark.token_accent(), rgb(0xe4e4e7));
         assert_eq!(dark.code_accent(), rgb(0xd4d4d8));
         assert_eq!(dark.state_attention(), rgb(0xe5b84b));
@@ -1260,6 +1284,7 @@ mod tests {
         assert_eq!(dark.radius_panel(), 12.0);
         assert_eq!(dark.radius_card(), 10.0);
         assert_eq!(dark.radius_control(), 8.0);
+        assert_eq!(dark.radius_sm(), 6.0);
         assert_eq!(dark.space_1(), 4.0);
         assert_eq!(dark.space_2(), 8.0);
         assert_eq!(dark.space_3(), 12.0);
@@ -1272,6 +1297,7 @@ mod tests {
         assert_eq!(dark.font_title(), 14.0);
         assert_eq!(dark.font_title_lg(), 15.0);
         assert_eq!(dark.font_mono(), 12.5);
+        assert_eq!(dark.font_mono_family(), "JetBrains Mono");
         assert_eq!(dark.mono_line_height(), 1.5);
 
         let compact = Theme::for_mode(ThemeMode::Dark, Density::Compact);
@@ -1460,6 +1486,19 @@ mod tests {
         let scale = 11.0 / 13.0;
         assert_eq!(smaller.ui_scale(), scale);
         assert_eq!(smaller.chat_prose_size(), 14.0 * scale);
+    }
+
+    #[::core::prelude::v1::test]
+    fn caption_is_the_smallest_ui_size_and_follows_both_scales() {
+        let base = Theme::dark();
+        assert_eq!(base.font_ui_caption(), 11.0);
+        assert!(base.font_ui_caption() < base.font_ui_secondary());
+
+        let compact = Theme::for_mode(ThemeMode::Dark, Density::Compact);
+        assert_eq!(compact.font_ui_caption(), 11.0 * compact.density_scale());
+
+        let larger = Theme::for_preferences(ThemeMode::Dark, Density::Comfortable, Some(18));
+        assert_eq!(larger.font_ui_caption(), 11.0 * larger.ui_scale());
     }
 
     #[::core::prelude::v1::test]
