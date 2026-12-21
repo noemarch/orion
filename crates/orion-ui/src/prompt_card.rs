@@ -222,7 +222,7 @@ impl Render for PromptCard {
             .flex_col()
             .gap(px(8.0))
             .p_3()
-            .rounded_md()
+            .rounded(px(theme.radius_sm()))
             .border_1()
             .border_color(if focused {
                 theme.accent
@@ -239,7 +239,7 @@ impl Render for PromptCard {
                     .flex_row()
                     .items_center()
                     .gap(px(theme.space_2()))
-                    .text_size(px(12.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_secondary()))
                     .font_weight(gpui_kit::FontWeight::BOLD)
                     .text_color(theme.text_muted)
                     .child(
@@ -253,7 +253,7 @@ impl Render for PromptCard {
                 div()
                     .id("prompt-question")
                     .debug_selector(|| "prompt-question".to_string())
-                    .text_size(px(13.0))
+                    .text_size(px(theme.font_ui_body()))
                     .child(prompt.question.clone()),
             );
 
@@ -262,7 +262,7 @@ impl Render for PromptCard {
                 card = card.child(
                     div()
                         .id("prompt-body")
-                        .text_size(px(12.0 * theme.density_scale()))
+                        .text_size(px(theme.font_ui_secondary()))
                         .text_color(theme.text_muted)
                         .child(body.to_string()),
                 );
@@ -373,7 +373,7 @@ impl Render for PromptCard {
                 div()
                     .id("prompt-error")
                     .debug_selector(|| "prompt-error".to_string())
-                    .text_size(px(12.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_secondary()))
                     .text_color(theme.danger_text)
                     .child(error.clone()),
             );

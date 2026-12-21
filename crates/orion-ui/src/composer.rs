@@ -10,6 +10,7 @@
 
 use crate::pane_seam::{PaneSeam, AGENT_GONE};
 use crate::theme::{Theme, TOUCH_TARGET_PX};
+use crate::widgets::TouchTarget;
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
@@ -235,6 +236,10 @@ pub struct ComposerModel {
     model_options: Vec<ModelOption>,
     /// How a choice reaches the pane: `in_place`, `relaunch` or `none`.
     model_switch: String,
+    /// The last refused picker choice, in one plain sentence: the pane did
+    /// not take the model or permission change, and the pickers still show
+    /// what actually runs. The next accepted choice clears it.
+    picker_error: Option<String>,
     /// The chips the reader attached: local paths and references, never file
     /// bytes. A pasted clipboard image is first saved as a local file under the
     /// app data attachments directory, then attached as a normal file chip. A
@@ -288,6 +293,7 @@ impl ComposerModel {
             model_label: String::new(),
             model_options: Vec::new(),
             model_switch: "none".to_string(),
+            picker_error: None,
             attachments: Vec::new(),
             delivery: Delivery::Queue,
             mention_options: Vec::new(),
@@ -616,6 +622,17 @@ impl ComposerModel {
     /// Set how a model choice reaches the pane. Local UI state only.
     pub fn set_model_switch(&mut self, switch: String) {
         self.model_switch = switch;
+    }
+
+    /// The picker's last refused choice, when a model or permission change
+    /// did not land.
+    pub fn picker_error(&self) -> Option<&str> {
+        self.picker_error.as_deref()
+    }
+
+    /// Set or clear the picker's refusal line. Local UI state only.
+    pub fn set_picker_error(&mut self, error: Option<String>) {
+        self.picker_error = error;
     }
 
     /// The text the model affordance shows: the selected model's name, the
@@ -1073,6 +1090,17 @@ impl Composer {
         self.model.set_model_switch(switch);
     }
 
+    /// The picker's last refused choice, when a model or permission change
+    /// did not land.
+    pub fn picker_error(&self) -> Option<&str> {
+        self.model.picker_error()
+    }
+
+    /// Set or clear the picker's refusal line. Local UI state only.
+    pub fn set_picker_error(&mut self, error: Option<String>) {
+        self.model.set_picker_error(error);
+    }
+
     /// Replace the `@` sources the picker lists.
     pub fn set_mention_options(&mut self, options: Vec<MentionOption>) {
         self.model.set_mention_options(options);
@@ -1440,8 +1468,6 @@ impl Composer {
             .label(shape.label)
             .ghost()
             .xsmall()
-            .h(px(TOUCH_TARGET_PX))
-            .min_h(px(TOUCH_TARGET_PX))
             .accessibility_label(format!("Dictate: {hint}"))
             .tooltip(hint)
             .disabled(!shape.enabled)
@@ -1466,8 +1492,6 @@ impl Composer {
             .label(short_model_label(&text))
             .ghost()
             .xsmall()
-            .h(px(TOUCH_TARGET_PX))
-            .min_h(px(TOUCH_TARGET_PX))
             .accessibility_label(format!("Model: {text}"))
             .tooltip("Choose the model")
             .disabled(options.is_empty());
@@ -1515,8 +1539,6 @@ impl Composer {
             .label(button_text.clone())
             .ghost()
             .xsmall()
-            .h(px(TOUCH_TARGET_PX))
-            .min_h(px(TOUCH_TARGET_PX))
             .accessibility_label(format!("Permissions: {button_text}"))
             .tooltip("Choose when the agent asks before it acts")
             .disabled(options.is_empty());
@@ -1569,9 +1591,7 @@ impl Composer {
         let button = Button::new("composer-affordance-mention-button")
             .label("@")
             .text()
-            .h(px(TOUCH_TARGET_PX))
-            .min_h(px(TOUCH_TARGET_PX))
-            .min_w(px(TOUCH_TARGET_PX))
+            .xsmall()
             .accessibility_label("Insert mention")
             .tooltip("Reference a file, folder, thread, project or model")
             .disabled(self.blocked);
@@ -1618,9 +1638,7 @@ impl Composer {
         let button = Button::new("composer-affordance-command-button")
             .label("/")
             .text()
-            .h(px(TOUCH_TARGET_PX))
-            .min_h(px(TOUCH_TARGET_PX))
-            .min_w(px(TOUCH_TARGET_PX))
+            .xsmall()
             .accessibility_label("Insert slash command")
             .tooltip("Insert slash command")
             .disabled(self.blocked);
@@ -1732,23 +1750,14 @@ impl Composer {
             .min_w(px(TOUCH_TARGET_PX))
             .child(self.command_menu(cx));
 
-        let attach = div()
-            .id("composer-affordance-attach")
+        let attach = TouchTarget::new("composer-affordance-attach")
             .debug_selector(|| "composer-affordance-attach".to_string())
-            .test_support()
             .aria_label("Attach files or folders")
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(TOUCH_TARGET_PX))
-            .min_w(px(TOUCH_TARGET_PX))
             .child(
                 Button::new("composer-affordance-attach-button")
                     .label("Attach")
                     .ghost()
                     .xsmall()
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
                     .accessibility_label("Attach files or folders")
                     .tooltip("Attach files or folders")
                     .disabled(self.blocked)
@@ -1769,21 +1778,13 @@ impl Composer {
             Delivery::Queue => "Enter queues behind the turn; Ctrl+Enter steers into it",
             Delivery::Steer => "Enter steers into the turn; Ctrl+Enter queues behind it",
         };
-        let delivery_button = div()
-            .id("composer-affordance-delivery")
+        let delivery_button = TouchTarget::new("composer-affordance-delivery")
             .debug_selector(|| "composer-affordance-delivery".to_string())
-            .test_support()
-            .flex()
-            .items_center()
-            .h(px(TOUCH_TARGET_PX))
-            .min_w(px(TOUCH_TARGET_PX))
             .child(
                 Button::new("composer-affordance-delivery-button")
                     .label(delivery_label)
                     .ghost()
                     .xsmall()
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
                     .accessibility_label(format!("Delivery: {delivery_hint}"))
                     .tooltip(delivery_hint)
                     .disabled(self.blocked)
@@ -1796,16 +1797,9 @@ impl Composer {
                     })),
             );
 
-        let dictate = div()
-            .id("composer-affordance-dictate")
+        let dictate = TouchTarget::new("composer-affordance-dictate")
             .debug_selector(|| "composer-affordance-dictate".to_string())
-            .test_support()
             .aria_label("Dictate a message")
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(TOUCH_TARGET_PX))
-            .min_w(px(TOUCH_TARGET_PX))
             .child(self.dictate_button(cx));
 
         // The permissive class (full access) tints the chip amber; every
@@ -1849,12 +1843,28 @@ impl Composer {
             .text_color(theme.token_text_muted())
             .child(self.model_picker(cx, model_text));
 
+        // A refused model or permission change says so under the pickers it
+        // belongs to, in one sentence, until the next accepted choice clears
+        // it. The pickers keep showing what actually runs.
+        let picker_error = self.model.picker_error().map(|message| {
+            div()
+                .id("composer-picker-error")
+                .debug_selector(|| "composer-picker-error".to_string())
+                .test_support()
+                .text_size(px(theme.font_ui_secondary()))
+                .text_color(theme.danger_text)
+                .aria_label(message.to_string())
+                .child(message.to_string())
+        });
+
         div()
             .id("composer-affordances")
             .debug_selector(|| "composer-affordances".to_string())
             .flex()
             .flex_row()
-            .items_center()
+            // Top, not center: a refusal line under the pickers must not
+            // shift the control row it describes.
+            .items_start()
             .justify_between()
             .gap(px(theme.space_2()))
             .child(
@@ -1870,13 +1880,24 @@ impl Composer {
                     .child(dictate),
             )
             .child(
+                // The two pickers and their shared refusal line are one
+                // trailing cluster: the line sits under the pickers, on their
+                // trailing spine.
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(theme.space_2()))
-                    .child(access_label)
-                    .child(model),
+                    .flex_col()
+                    .items_end()
+                    .gap(px(theme.space_1()))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(theme.space_2()))
+                            .child(access_label)
+                            .child(model),
+                    )
+                    .children(picker_error),
             )
             .into_any_element()
     }
@@ -1927,7 +1948,7 @@ impl Composer {
                     .bg(theme.panel_bg())
                     .border_1()
                     .border_color(theme.border_subtle())
-                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_caption()))
                     .text_color(theme.token_text_muted())
                     .child(
                         div()
@@ -1941,9 +1962,8 @@ impl Composer {
                             .label("×")
                             .text()
                             .xsmall()
-                            .h(px(TOUCH_TARGET_PX))
-                            .min_h(px(TOUCH_TARGET_PX))
-                            .min_w(px(TOUCH_TARGET_PX))
+                            .min_w(px(28.0))
+                            .min_h(px(28.0))
                             .accessibility_label("Remove attachment")
                             .tooltip("Remove attachment")
                             .disabled(self.blocked)
@@ -1971,7 +1991,7 @@ impl Composer {
                 .justify_between()
                 .gap(px(SPACE_3))
                 .px_3()
-                .text_size(px(12.0 * theme.density_scale()))
+                .text_size(px(theme.font_ui_secondary()))
                 .text_color(theme.danger_text)
                 .child(failure.to_string());
             // Only a send has words to send again: a failed stop offers no
@@ -2005,7 +2025,7 @@ impl Composer {
                     .test_support()
                     .aria_label("Answer the question above to continue.")
                     .px_3()
-                    .text_size(px(12.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_secondary()))
                     .text_color(theme.text_dim)
                     .child("Answer the question above to continue.")
                     .into_any_element(),
@@ -2017,7 +2037,7 @@ impl Composer {
                     .id("composer-note-pending")
                     .debug_selector(|| "composer-pending".to_string())
                     .px_3()
-                    .text_size(px(12.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_secondary()))
                     .text_color(theme.text_dim)
                     .child("Sending…")
                     .into_any_element(),
@@ -2108,9 +2128,6 @@ impl Render for Composer {
                     .icon(Icon::new(IconName::ArrowUp).size(theme.scaled_icon_size()))
                     .small()
                     .primary()
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
-                    .min_w(px(TOUCH_TARGET_PX))
                     .accessibility_label("Send")
                     .tooltip("Send")
                     .disabled(!can_send)
@@ -2134,9 +2151,6 @@ impl Render for Composer {
                     .icon(Icon::new(IconName::Square))
                     .small()
                     .secondary()
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
-                    .min_w(px(TOUCH_TARGET_PX))
                     .accessibility_label("Stop")
                     .tooltip("Stop")
                     .disabled(!can_stop)
@@ -2884,6 +2898,43 @@ mod tests {
                     .try_find_by_label("Permissions: Full access (on restart)")
                     .is_some()),
                 "a live pane says the choice lands on the next launch"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn a_refused_picker_choice_says_so_and_a_success_clears_it(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx) = cx.add_window_view(Composer::new);
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window.try_find("composer-picker-error").is_none()),
+                "no refusal line at rest"
+            );
+
+            cx.update(|_, app| {
+                root.update(app, |view, _| {
+                    view.set_picker_error(Some(
+                        "Couldn’t switch the model. Try again.".to_string(),
+                    ));
+                });
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window
+                    .try_find_by_label("Couldn’t switch the model. Try again.")
+                    .is_some()),
+                "a refused choice names the failure and the recovery"
+            );
+
+            cx.update(|_, app| {
+                root.update(app, |view, _| view.set_picker_error(None));
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.update(|window, _| window.try_find("composer-picker-error").is_none()),
+                "an accepted choice clears the line"
             );
         }
     );

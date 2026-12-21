@@ -27,6 +27,7 @@ use crate::file_reader::FileReader;
 use crate::files_entities::{join_path, url_encode, DirectoryListing};
 use crate::shell_model::{clamp_tree_width, SPLITTER_WIDTH_PX, TREE_WIDTH_DEFAULT};
 use crate::theme::{scaled_icon_size, Theme, TOUCH_TARGET_PX};
+use crate::widgets::{EmptyState, ListRow};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::ThemeStyled;
@@ -74,6 +75,19 @@ fn is_absolute_path(path: &str) -> bool {
 struct TreeRow {
     path: String,
     is_folder: bool,
+}
+
+/// The keyboard focus ring a tree row wears: an inset neutral ring over the
+/// row's own surface, the same treatment the sidebar rows use (DESIGN.md §9).
+/// Focus is drawn this way instead of as a background so it stays distinct
+/// from selection and hover.
+fn focus_ring(theme: &Theme, window: &Window, cx: &App) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset(px(2.0))
+        .rounded(px(theme.radius_sm()))
+        .flex_none()
+        .focus_ring_style(window, cx)
 }
 
 pub struct FileTree {
@@ -480,7 +494,7 @@ impl FileTree {
 
     /// The tree column's content: the root label, the failure (with a Retry),
     /// and the expandable rows in a scroll container.
-    fn render_tree(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_tree(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = Theme::current();
         let mut tree = div()
             .id("file-tree")
@@ -501,7 +515,7 @@ impl FileTree {
                 .gap(px(8.0))
                 .px_3()
                 .py_1()
-                .text_size(px(11.0 * theme.density_scale()))
+                .text_size(px(theme.font_ui_caption()))
                 .text_color(theme.text_dim)
                 .child(label),
         );
@@ -541,7 +555,7 @@ impl FileTree {
 
         let mut rows = div().id(self.next_row_id()).flex().flex_col().px_3().py_1();
         if let Some(root) = self.root_path.clone() {
-            rows = self.render_folder_rows(&root, 0, rows, cx);
+            rows = self.render_folder_rows(&root, 0, rows, window, cx);
         }
         tree = tree.child(
             div()
@@ -559,18 +573,20 @@ impl FileTree {
     /// toggles it, recursing into the open ones) and its files (name + size,
     /// the row opens it), indented by depth.
     ///
-    /// The rows stay hand-laid-out but each clickable one is a kit text
-    /// Button. The kit `Tree` owns its own `TreeState` for expansion and
-    /// selection, while this tree's expansion (`expanded`) and selection
-    /// (`selected_file`) live in the view and drive the listing fetches and
-    /// the reader; adopting `Tree` would fork that state and risk the
-    /// navigation and selection behaviour. The chevron, depth indent and
-    /// byte-size suffix are carried in the button label instead.
+    /// The rows stay hand-laid-out but each clickable one is a `ListRow`. The
+    /// kit `Tree` owns its own `TreeState` for expansion and selection, while
+    /// this tree's expansion (`expanded`) and selection (`selected_file`) live
+    /// in the view and drive the listing fetches and the reader; adopting
+    /// `Tree` would fork that state and risk the navigation and selection
+    /// behaviour. Selection is the row's own selected surface; keyboard focus
+    /// is an inset neutral ring, distinct from selection and from hover
+    /// (DESIGN.md §9).
     fn render_folder_rows(
         &mut self,
         path: &str,
         depth: usize,
         rows: Stateful<Div>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let Some(listing) = self.listings.get(path).cloned() else {
@@ -586,14 +602,13 @@ impl FileTree {
             let is_expanded = self.expanded.contains(&child);
             let is_focused = focused.as_deref() == Some(child.as_str());
             let child_clone = child.clone();
-            let mut row = Button::new(self.next_row_id())
+            let row = ListRow::new(self.next_row_id())
                 .debug_selector(|| "file-tree-folder".to_string())
-                .text()
+                .test_support()
                 .pl(indent)
-                .px_2()
-                .py_1()
-                .min_h(px(TOUCH_TARGET_PX))
-                .child(
+                .px(px(theme.space_2()))
+                .py(px(theme.space_1()))
+                .leading(
                     div()
                         .flex()
                         .flex_row()
@@ -612,19 +627,18 @@ impl FileTree {
                             Icon::new(IconName::Folder)
                                 .size(icon_size)
                                 .text_color(theme.status_working),
-                        )
-                        .child(name.clone()),
-                );
-            if is_focused {
-                row = row.bg(theme.surface_hover);
-            }
-            rows = rows.child(row.on_click(cx.listener(move |this, _, window, cx| {
-                this.focus_handle.focus(window, cx);
-                this.toggle_folder(child_clone.clone(), cx);
-                cx.notify();
-            })));
+                        ),
+                )
+                .title(name.clone())
+                .when(is_focused, |row| row.child(focus_ring(&theme, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.toggle_folder(child_clone.clone(), cx);
+                    cx.notify();
+                }));
+            rows = rows.child(row);
             if is_expanded {
-                rows = self.render_folder_rows(&child, depth + 1, rows, cx);
+                rows = self.render_folder_rows(&child, depth + 1, rows, window, cx);
             }
         }
         for file in listing.file_entries() {
@@ -632,40 +646,33 @@ impl FileTree {
             let selected = self.selected_file.as_deref() == Some(child.as_str());
             let is_focused = focused.as_deref() == Some(child.as_str());
             let child_clone = child.clone();
-            let mut row = Button::new(self.next_row_id())
+            let row = ListRow::new(self.next_row_id())
                 .debug_selector(|| "file-tree-row".to_string())
-                .text()
+                .test_support()
                 .pl(indent)
-                .px_2()
-                .py_1()
-                .min_h(px(TOUCH_TARGET_PX))
-                .child(
+                .px(px(theme.space_2()))
+                .py(px(theme.space_1()))
+                .leading(
+                    Icon::new(IconName::File)
+                        .size(icon_size)
+                        .text_color(theme.text_dim),
+                )
+                .title(file.name.clone())
+                .trailing(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            Icon::new(IconName::File)
-                                .size(icon_size)
-                                .text_color(theme.text_dim),
-                        )
-                        .child(format!("{}  ({} bytes)", file.name, file.size)),
-                );
-            // The selected file's row is lit so the reader and the tree agree
-            // on which file is open; the rest stay plain. A text button's
-            // selected style is transparent, so the highlight is an explicit
-            // surface rather than the kit's selected variant.
-            if selected {
-                row = row.bg(theme.surface_elevated);
-            }
-            if is_focused {
-                row = row.bg(theme.surface_hover);
-            }
-            rows = rows.child(row.on_click(cx.listener(move |this, _, window, cx| {
-                this.focus_handle.focus(window, cx);
-                this.open_file(child_clone.clone(), cx);
-            })));
+                        .text_size(px(theme.font_ui_secondary()))
+                        .text_color(theme.token_text_muted())
+                        .child(format!("{} bytes", file.size)),
+                )
+                // Selection is the row's own surface; ListRow then suppresses
+                // its hover paint while selected, so the two never fight.
+                .selected(selected)
+                .when(is_focused, |row| row.child(focus_ring(&theme, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.open_file(child_clone.clone(), cx);
+                }));
+            rows = rows.child(row);
         }
         if listing.truncated {
             rows = rows.child(
@@ -674,21 +681,25 @@ impl FileTree {
                     .pl(indent)
                     .px_2()
                     .py_1()
-                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_caption()))
                     .text_color(theme.text_dim)
                     .child("Showing the first entries; go deeper to narrow."),
             );
         }
         if listing.directories.is_empty() && listing.file_entries().is_empty() {
             rows = rows.child(
-                div()
+                EmptyState::new("Nothing here", "")
                     .id(self.next_row_id())
+                    .flex_none()
+                    .items_start()
+                    .justify_start()
+                    .text_left()
+                    .gap(px(theme.space_1()))
+                    .p(px(0.0))
+                    .px(px(theme.space_2()))
+                    .py(px(theme.space_1()))
                     .pl(indent)
-                    .px_2()
-                    .py_1()
-                    .text_size(px(12.0 * theme.density_scale()))
-                    .text_color(theme.text_dim)
-                    .child("Nothing here"),
+                    .text_color(theme.text_dim),
             );
         }
         rows
@@ -699,7 +710,7 @@ impl Render for FileTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.row_seq = 0;
         let theme = Theme::current();
-        let tree = self.render_tree(cx);
+        let tree = self.render_tree(window, cx);
         let tree_width = self.effective_tree_width();
 
         let mut surface = div()

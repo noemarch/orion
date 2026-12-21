@@ -11,9 +11,11 @@
 //! Scope semantics mirror `repoDiffQuery` in `src/lib/api.ts`: `workspace`
 //! (working tree vs index + untracked), `staged` (index vs HEAD), or
 //! `commit` (base..head — base/head only passed when scope is `commit`).
-//! The base/head inputs show only in commit scope; they are plain text
-//! fields edited by typing while focused (no search, no validation — the
-//! route answers with an empty list for unknown refs).
+//! The base/head inputs show only in commit scope; they are the kit `Input`
+//! over an `InputState`, so the component owns the editing keys (caret,
+//! selection, paste, IME) and the view only mirrors their values into the
+//! query (no search, no validation — the route answers with an empty list for
+//! unknown refs).
 //!
 //! Layout: the file list and the diff form a resizable split
 //! ([`clamp_tree_width`]) so the diff keeps its reader minimum at any window
@@ -29,16 +31,18 @@ use crate::files_entities::{
 };
 use crate::shell_model::{clamp_tree_width, SPLITTER_WIDTH_PX, TREE_WIDTH_DEFAULT};
 use crate::theme::{scaled_icon_size, Theme, TOUCH_TARGET_PX};
+use crate::widgets::{EmptyState, FormField, Segment, Segmented};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::ThemeStyled;
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use gpui_kit::{
-    div, px, Context, FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Render, ScrollHandle, StyledText, TextAlign, TextStyle, Window,
+    div, px, Context, FontFeatureTag, FontFeatures, FontWeight, HighlightStyle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Rgba, ScrollHandle,
+    StyledText, Subscription, TextStyle, Window,
 };
 use orion_core::runtime::{PaneHandle, Runtime};
 use serde_json::Value;
@@ -46,7 +50,6 @@ use std::sync::Arc;
 use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditTarget {
-    None,
     Base,
     Head,
 }
@@ -250,6 +253,39 @@ fn patch_highlight(kind: PatchKind) -> HighlightStyle {
     }
 }
 
+/// One right-aligned line-number gutter cell. Every diff surface draws its
+/// numbers through this one element: the mono face, tabular figures, a right
+/// inset, and a width from the theme's type and spacing scale (DESIGN.md §11:
+/// tabular numerals on line numbers, one treatment per data).
+pub(crate) fn diff_gutter(number: Option<impl ToString>, fill: Option<Rgba>, theme: &Theme) -> Div {
+    let mut cell = div()
+        .w(px(diff_gutter_width(theme)))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .pr(px(theme.space_2()))
+        .font_family(theme.font_mono_family())
+        .font_features(FontFeatures::new([(
+            FontFeatureTag::expect_valid(*b"tnum"),
+            1,
+        )]))
+        .text_size(px(theme.font_mono()))
+        .text_color(theme.token_text_dim());
+    if let Some(fill) = fill {
+        cell = cell.bg(fill);
+    }
+    cell.child(number.map(|number| number.to_string()).unwrap_or_default())
+}
+
+/// A gutter's width: four mono digits plus the right inset, so it follows the
+/// type and spacing scale instead of a fixed pixel count.
+pub(crate) fn diff_gutter_width(theme: &Theme) -> f32 {
+    // JetBrains Mono advances a digit at 0.6em.
+    theme.font_mono() * 2.4 + theme.space_2()
+}
+
 /// The tab/list label for a file whose line counts are null. Never a bare dash.
 pub fn no_counts_label(file: &RepoDiffFile) -> &'static str {
     if file.binary == Some(true) {
@@ -268,7 +304,12 @@ pub struct ChangesView {
     scope: RepoDiffScope,
     base: String,
     head: String,
-    editing: EditTarget,
+    /// The kit inputs over the commit-range refs, created on first render of
+    /// commit scope and kept alive with their change subscriptions.
+    base_input: Option<Entity<InputState>>,
+    head_input: Option<Entity<InputState>>,
+    base_input_subscription: Option<Subscription>,
+    head_input_subscription: Option<Subscription>,
     list: Option<RepoDiffFileList>,
     selected_path: Option<String>,
     selected_old_path: Option<String>,
@@ -307,7 +348,10 @@ impl ChangesView {
             scope: RepoDiffScope::Workspace,
             base: String::new(),
             head: String::new(),
-            editing: EditTarget::None,
+            base_input: None,
+            head_input: None,
+            base_input_subscription: None,
+            head_input_subscription: None,
             list: None,
             selected_path: None,
             selected_old_path: None,
@@ -823,41 +867,36 @@ impl ChangesView {
         .detach();
     }
 
-    fn render_scope_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        // The scope pills are the kit's segmented tab bar: the same three-way
-        // switch, drawn by the kit so it reads like the lens switch in `app.rs`.
-        let selected = match self.scope {
-            RepoDiffScope::Workspace => 0,
-            RepoDiffScope::Staged => 1,
-            RepoDiffScope::Commit => 2,
-        };
-        let bar = TabBar::new("changes-scope")
-            .segmented()
-            .selected_index(selected)
-            .child(
-                Tab::new()
-                    .label("Workspace")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_scope(RepoDiffScope::Workspace);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Tab::new()
-                    .label("Staged")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_scope(RepoDiffScope::Staged);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Tab::new()
-                    .label("Commit")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_scope(RepoDiffScope::Commit);
+    fn render_scope_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        // The scope pills are the shared segmented control: the same three-way
+        // switch as the lens and right-column switches, one size and one
+        // selected state on the focusable segment.
+        let mut bar = Segmented::new("changes-scope");
+        for (scope, id, label) in [
+            (
+                RepoDiffScope::Workspace,
+                "changes-scope-workspace",
+                "Workspace",
+            ),
+            (RepoDiffScope::Staged, "changes-scope-staged", "Staged"),
+            (RepoDiffScope::Commit, "changes-scope-commit", "Commit"),
+        ] {
+            bar = bar.segment(
+                Segment::new(id, label)
+                    .selected(self.scope == scope)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_scope(scope);
+                        // The commit fields unmount outside Commit scope, so
+                        // focus returns to the view root instead of a gone input.
+                        this.focus_handle.focus(window, cx);
                         cx.notify();
                     })),
             );
+        }
         let mut row = div()
             .id(self.next_row_id())
             .flex()
@@ -868,105 +907,111 @@ impl ChangesView {
             .py_1()
             .child(bar);
         if self.scope == RepoDiffScope::Commit {
+            let base = self.base.clone();
+            let head = self.head.clone();
+            let base_input =
+                self.commit_input(EditTarget::Base, "changes-base-input", &base, window, cx);
+            let head_input =
+                self.commit_input(EditTarget::Head, "changes-head-input", &head, window, cx);
             row = row
-                .child(self.render_field("base", EditTarget::Base, &self.base.clone(), cx))
-                .child(self.render_field("head", EditTarget::Head, &self.head.clone(), cx));
+                .child(
+                    FormField::new("Base", &base_input)
+                        .debug_selector(|| "changes-field".to_string())
+                        .flex_1(),
+                )
+                .child(
+                    FormField::new("Head", &head_input)
+                        .debug_selector(|| "changes-field".to_string())
+                        .flex_1(),
+                );
         }
         row
     }
 
-    fn render_field(
+    /// Create (or reuse) one commit-range field's `InputState`, keep its change
+    /// subscription, and mirror a programmatic value into it. The kit input
+    /// owns the editing keys; the view only reads its value into the query.
+    fn commit_input(
         &mut self,
-        label: &'static str,
         target: EditTarget,
+        key: &'static str,
         value: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let at_target = self.editing == target;
-        let shown = if value.is_empty() {
-            format!("{label}: (empty)")
-        } else {
-            format!("{label}: {value}")
+    ) -> Entity<InputState> {
+        let input = window.use_keyed_state(key, cx, |window, cx| {
+            InputState::new(window, cx)
+                .placeholder(match target {
+                    EditTarget::Base => "base ref",
+                    EditTarget::Head => "head ref",
+                })
+                .default_value(value)
+        });
+        let (entity_slot, subscription_slot) = match target {
+            EditTarget::Base => (&mut self.base_input, &mut self.base_input_subscription),
+            EditTarget::Head => (&mut self.head_input, &mut self.head_input_subscription),
         };
-        Button::new(self.next_row_id())
-            .debug_selector(|| "changes-field".to_string())
-            .text()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(if at_target {
-                Theme::current().surface_elevated
-            } else {
-                Theme::current().surface_input
-            })
-            .child(
-                div()
-                    .text_size(px(11.0 * Theme::current().density_scale()))
-                    .text_color(Theme::current().text)
-                    .child(shown),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                // A kit Button suppresses focus-on-mouse-down, so re-focus the
-                // view explicitly to keep typing in the field working.
-                this.focus_handle.focus(window, cx);
-                this.editing = if this.editing == target {
-                    EditTarget::None
-                } else {
-                    target
-                };
+        if entity_slot.as_ref() != Some(&input) {
+            *entity_slot = Some(input.clone());
+            let subscription = cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::Change) {
+                    return;
+                }
+                let value = input.read(cx).value().to_string();
+                match target {
+                    EditTarget::Base => this.base = value,
+                    EditTarget::Head => this.head = value,
+                }
+                this.last_list_body = None;
+                this.last_patch_body = None;
+                this.refresh();
+                this.refresh_patch();
                 cx.notify();
-            }))
+            });
+            *subscription_slot = Some(subscription);
+        }
+        // A programmatic value (`show_commit_range`) wins unless the reader is
+        // typing in the field, where their draft is the newer truth.
+        let current = input.read(cx).value();
+        if current.as_ref() != value && !input.read(cx).focus_handle(cx).is_focused(window) {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+        input
+    }
+
+    /// Whether a commit-range input holds focus: the root's arrow-key scope
+    /// switch stays out of the field's own caret movement while it does. The
+    /// keyed inputs are released when commit scope stops rendering, so the
+    /// stored handles are upgraded rather than read blindly.
+    fn commit_input_focused(&self, window: &Window, cx: &App) -> bool {
+        let focused = window.focused(cx);
+        [&self.base_input, &self.head_input]
+            .into_iter()
+            .flatten()
+            .filter_map(|input| input.downgrade().upgrade())
+            .any(|input| focused == Some(input.read(cx).focus_handle(cx)))
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if self.editing == EditTarget::None {
-            // The scope pills are kit Tabs with no focus of their own; the
-            // root's arrow keys give them a roving keyboard path.
-            let next = match event.keystroke.key.as_str() {
-                "left" => match self.scope {
-                    RepoDiffScope::Workspace => None,
-                    RepoDiffScope::Staged => Some(RepoDiffScope::Workspace),
-                    RepoDiffScope::Commit => Some(RepoDiffScope::Staged),
-                },
-                "right" => match self.scope {
-                    RepoDiffScope::Workspace => Some(RepoDiffScope::Staged),
-                    RepoDiffScope::Staged => Some(RepoDiffScope::Commit),
-                    RepoDiffScope::Commit => None,
-                },
-                _ => None,
-            };
-            if let Some(scope) = next {
-                self.set_scope(scope);
-                cx.notify();
-            }
-            return;
-        }
-        let target = self.editing;
-        let field = if target == EditTarget::Base {
-            &mut self.base
-        } else {
-            &mut self.head
+        // The scope pills are kit Tabs with no focus of their own; the root's
+        // arrow keys give them a roving keyboard path.
+        let next = match event.keystroke.key.as_str() {
+            "left" => match self.scope {
+                RepoDiffScope::Workspace => None,
+                RepoDiffScope::Staged => Some(RepoDiffScope::Workspace),
+                RepoDiffScope::Commit => Some(RepoDiffScope::Staged),
+            },
+            "right" => match self.scope {
+                RepoDiffScope::Workspace => Some(RepoDiffScope::Staged),
+                RepoDiffScope::Staged => Some(RepoDiffScope::Commit),
+                RepoDiffScope::Commit => None,
+            },
+            _ => None,
         };
-        let key = event.keystroke.key.as_str();
-        if key == "backspace" {
-            field.pop();
-            self.last_list_body = None;
-            self.last_patch_body = None;
-            self.refresh();
-            self.refresh_patch();
-        } else if key == "escape" {
-            self.editing = EditTarget::None;
-        } else if key.len() == 1 {
-            let ch = key.chars().next().unwrap();
-            if !ch.is_control() {
-                field.push(ch);
-                self.last_list_body = None;
-                self.last_patch_body = None;
-                self.refresh();
-                self.refresh_patch();
-            }
+        if let Some(scope) = next {
+            self.set_scope(scope);
+            cx.notify();
         }
-        cx.notify();
     }
 }
 
@@ -987,11 +1032,14 @@ impl Render for ChangesView {
             .size_full()
             .bg(theme.surface_base)
             .text_color(theme.text)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.scope == RepoDiffScope::Commit && this.commit_input_focused(window, cx) {
+                    return;
+                }
                 this.handle_key(event, cx);
             }));
 
-        root = root.child(self.render_scope_bar(cx));
+        root = root.child(self.render_scope_bar(window, cx));
 
         if let Some(repo) = self.list.clone().map(|list| list.repository) {
             let branch = repo
@@ -1003,7 +1051,7 @@ impl Render for ChangesView {
                     .id(self.next_row_id())
                     .px_3()
                     .py_1()
-                    .text_size(px(11.0 * Theme::current().density_scale()))
+                    .text_size(px(Theme::current().font_ui_caption()))
                     .text_color(Theme::current().text_dim)
                     .child(format!(
                         "{} · {} · head {}",
@@ -1094,7 +1142,7 @@ impl Render for ChangesView {
                 .id(self.next_row_id())
                 .px_3()
                 .py_1()
-                .text_size(px(11.0 * Theme::current().density_scale()))
+                .text_size(px(Theme::current().font_ui_caption()))
                 .text_color(Theme::current().text_dim)
                 .child(header),
         );
@@ -1139,7 +1187,7 @@ impl Render for ChangesView {
                         .px_2()
                         .py_1()
                         .min_h(px(TOUCH_TARGET_PX))
-                        .rounded_md()
+                        .rounded(px(theme.radius_sm()))
                         .bg(if selected {
                             theme.surface_elevated
                         } else {
@@ -1152,7 +1200,7 @@ impl Render for ChangesView {
                                 .items_center()
                                 .gap_2()
                                 .w_full()
-                                .text_size(px(12.0 * theme.density_scale()))
+                                .text_size(px(theme.font_ui_secondary()))
                                 .child(
                                     div()
                                         .id(self.next_row_id())
@@ -1180,14 +1228,18 @@ impl Render for ChangesView {
             }
             if list.files.is_empty() {
                 file_rows = file_rows.child(
-                    div()
+                    EmptyState::new("Nothing changed — the working tree is clean.", "")
                         .id("changes-empty")
                         .debug_selector(|| "changes-empty".to_string())
-                        .px_2()
-                        .py_1()
-                        .text_size(px(12.0 * Theme::current().density_scale()))
-                        .text_color(Theme::current().text_dim)
-                        .child("Nothing changed — the working tree is clean."),
+                        .flex_none()
+                        .items_start()
+                        .justify_start()
+                        .text_left()
+                        .gap(px(Theme::current().space_1()))
+                        .p(px(0.0))
+                        .px(px(Theme::current().space_2()))
+                        .py(px(Theme::current().space_1()))
+                        .text_color(Theme::current().text_dim),
                 );
             }
         }
@@ -1260,7 +1312,7 @@ impl Render for ChangesView {
                         .id(self.next_row_id())
                         .px_3()
                         .py_1()
-                        .text_size(px(12.0 * Theme::current().density_scale()))
+                        .text_size(px(Theme::current().font_ui_secondary()))
                         .text_color(Theme::current().text)
                         .child(title),
                 );
@@ -1270,8 +1322,6 @@ impl Render for ChangesView {
                     let diff = diff_line_numbers(text);
                     let mut patch_lines = div().id(self.next_row_id()).flex().flex_col().px_3();
                     for line in diff {
-                        let old_no = line.old_no.map(|n| n.to_string()).unwrap_or_default();
-                        let new_no = line.new_no.map(|n| n.to_string()).unwrap_or_default();
                         let shown = if line.text.is_empty() {
                             " ".to_string()
                         } else {
@@ -1282,28 +1332,12 @@ impl Render for ChangesView {
                                 .id(self.next_row_id())
                                 .flex()
                                 .flex_row()
-                                .child(
-                                    div()
-                                        .w(px(36.0))
-                                        .flex_shrink_0()
-                                        .text_align(TextAlign::Right)
-                                        .text_size(px(12.0))
-                                        .text_color(theme.text_dim)
-                                        .child(old_no),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(36.0))
-                                        .flex_shrink_0()
-                                        .text_align(TextAlign::Right)
-                                        .text_size(px(12.0))
-                                        .text_color(theme.text_dim)
-                                        .child(new_no),
-                                )
+                                .child(diff_gutter(line.old_no, None, &theme))
+                                .child(diff_gutter(line.new_no, None, &theme))
                                 .child(StyledText::new(shown).with_default_highlights(
                                     &TextStyle {
                                         color: patch_color(line.kind),
-                                        font_size: px(12.0).into(),
+                                        font_size: px(theme.font_ui_secondary()).into(),
                                         ..Default::default()
                                     },
                                     [(0..line.text.len(), patch_highlight(line.kind))],
@@ -1330,7 +1364,7 @@ impl Render for ChangesView {
                             .debug_selector(|| "changes-no-patch".to_string())
                             .px_3()
                             .py_2()
-                            .text_size(px(12.0 * Theme::current().density_scale()))
+                            .text_size(px(Theme::current().font_ui_secondary()))
                             .text_color(Theme::current().text_dim)
                             .child(format!("No patch ({reason}).")),
                     );
@@ -1338,13 +1372,17 @@ impl Render for ChangesView {
             }
             None => {
                 patch_column = patch_column.child(
-                    div()
+                    EmptyState::new("Select a file to see its patch.", "")
                         .id(self.next_row_id())
-                        .px_3()
-                        .py_2()
-                        .text_size(px(12.0 * Theme::current().density_scale()))
-                        .text_color(Theme::current().text_dim)
-                        .child("Select a file to see its patch."),
+                        .flex_none()
+                        .items_start()
+                        .justify_start()
+                        .text_left()
+                        .gap(px(Theme::current().space_1()))
+                        .p(px(0.0))
+                        .px(px(Theme::current().space_3()))
+                        .py(px(Theme::current().space_2()))
+                        .text_color(Theme::current().text_dim),
                 );
             }
         }
@@ -2199,6 +2237,59 @@ mod tests {
                 px(640.0 - (TREE_WIDTH_DEFAULT - 60.0) - SPLITTER_WIDTH_PX),
                 "the diff took the room"
             );
+        }
+    );
+
+    crate::orion_test!(
+        fn commit_scope_fields_are_kit_inputs_that_update_the_query(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx) = cx.add_window_view(|_, cx| ChangesRoot {
+                view: cx.new(ChangesView::new),
+            });
+            let view = cx.update(|_window, app| root.read(app).view.clone());
+            cx.update(|_window, app| {
+                view.update(app, |v, _cx| v.set_scope(RepoDiffScope::Commit));
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("changes-field").is_some(),
+                "the base and head fields render in commit scope"
+            );
+            // Editing goes through the kit input: focus it and type a ref.
+            cx.update(|window, app| {
+                let input = view.read(app).base_input.clone().expect("base input");
+                input.update(app, |state, cx| state.focus(window, cx));
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.simulate_input("main");
+            cx.update(|_window, app| {
+                assert_eq!(
+                    view.read(app).base,
+                    "main",
+                    "the input's change reaches the comparison query"
+                );
+            });
+            // Leaving commit scope stops rendering the fields; the stored
+            // handles must not be read blindly on the next key event, and
+            // arrows must still rove the scope pills.
+            cx.update(|_window, app| {
+                view.update(app, |v, _cx| v.set_scope(RepoDiffScope::Workspace));
+            });
+            cx.update(|window, app| {
+                view.update(app, |v, cx| v.focus_handle.focus(window, cx));
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            cx.update(|window, app| {
+                window.dispatch_keystroke(gpui_kit::Keystroke::parse("right").unwrap(), app);
+            });
+            cx.update(|_window, app| {
+                assert_eq!(
+                    view.read(app).scope,
+                    RepoDiffScope::Staged,
+                    "a hidden field does not swallow the scope arrows"
+                );
+            });
         }
     );
 

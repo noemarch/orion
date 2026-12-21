@@ -11,16 +11,22 @@
 //! and a deleted line on the old side. The renderer only styles what that
 //! function decides, so the row geometry is testable without a window.
 
-use crate::diff_view::{diff_line_numbers, no_counts_label, ChangesView, DiffLine, PatchKind};
+use crate::diff_view::{
+    diff_gutter, diff_line_numbers, no_counts_label, ChangesView, DiffLine, PatchKind,
+};
 use crate::files_entities::{
     RepoDiffFile, RepoDiffFileList, RepoDiffFilePatch, RepoDiffScope, RepoDiffStatus,
 };
-use crate::theme::Theme;
+use crate::theme::{Theme, TOUCH_TARGET_PX};
+use crate::widgets::{EmptyState, Panel};
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use gpui_kit::{
     div, px, Context, ElementId, Entity, Render, Rgba, ScrollHandle, Subscription, Window,
@@ -33,29 +39,30 @@ use std::sync::Arc;
 /// hash collision cannot make one patch render another patch's rows.
 type RowsCache = Option<(u64, String, Arc<Vec<ReviewRow>>)>;
 
-/// The monospace face the diff gutter, code and tab counts read in.
-const MONO: &str = "JetBrains Mono";
-/// Header strip height (px, before density scaling).
-const HEADER_HEIGHT: f32 = 55.0;
-/// Toolbar strip height (px, before density scaling).
-const TOOLBAR_HEIGHT: f32 = 55.0;
-/// File-tab strip height (px, before density scaling).
-const TABS_HEIGHT: f32 = 78.0;
-/// One file tab's width (px, before density scaling).
-const TAB_WIDTH: f32 = 216.0;
-/// Line-number gutter width (px, before density scaling).
-const GUTTER_WIDTH: f32 = 34.0;
-/// One code row's height (px, before density scaling).
-const CODE_ROW_HEIGHT: f32 = 19.0;
+/// A chrome band (header, toolbar): the 44px touch target plus one spacing
+/// step, so the band hugs its controls on the shared 4px scale.
+fn band_height(theme: &Theme) -> f32 {
+    TOUCH_TARGET_PX + theme.space_1()
+}
 
-// Spacing scale from DESIGN.md §4 (4px base). The Rust theme exposes density
-// scaling but no spacing tokens, so keep the scale named and local instead of
-// repeating bare literals across the view (matches sidebar.rs).
-const SPACE_1: f32 = 4.0; // --space-1: tight icon and control gaps
-const SPACE_2: f32 = 8.0; // --space-2: row and menu gaps
-const SPACE_4: f32 = 16.0; // --space-4: section padding
+/// The file-tab strip: a band plus the tab row's own content.
+fn tabs_height(theme: &Theme) -> f32 {
+    band_height(theme) + theme.space_5()
+}
+
+/// One file tab's width: nine widest spacing steps.
+fn tab_width(theme: &Theme) -> f32 {
+    theme.space_5() * 9.0
+}
+
+/// One code row: mono text at its line height, snapped to the spacing scale.
+fn code_row_height(theme: &Theme) -> f32 {
+    theme.space_4() + theme.space_1()
+}
+
 /// Upper bound for one review tab: the review column's 320px minimum, so a
 /// single tab never outgrows the column at 1280x800 with the sidebar shown.
+/// This is a physical layout bound, not a density-scaled metric.
 const TAB_MAX_WIDTH: f32 = 320.0;
 
 /// Plain-language explanation for a patch the server could not supply.
@@ -294,15 +301,14 @@ impl ReviewPane {
     }
 
     fn render_header(&self, label: String, theme: &Theme) -> impl IntoElement {
-        let scale = theme.density_scale();
         div()
             .id("review-header")
             .debug_selector(|| "review-header".to_string())
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(9.0 * scale))
-            .h(px(HEADER_HEIGHT * scale))
+            .gap(px(theme.space_2()))
+            .h(px(band_height(theme)))
             .flex_shrink_0()
             .px(px(theme.space_5()))
             .border_b_1()
@@ -324,23 +330,16 @@ impl ReviewPane {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let scale = theme.density_scale();
-        let mut row = div()
-            .id("review-toolbar")
-            .debug_selector(|| "review-toolbar".to_string())
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0 * scale))
-            .h(px(TOOLBAR_HEIGHT * scale))
-            .flex_shrink_0()
+        let mut row = Toolbar::new("review-toolbar")
+            .h(px(band_height(theme)))
+            .gap(px(theme.space_2()))
             .px(px(theme.space_5()))
             .text_size(px(theme.font_ui_secondary()))
             .text_color(theme.text_primary())
-            .child(
+            .content(
                 Button::new("review-scope")
                     .secondary()
-                    .compact()
+                    .small()
                     .label(scope_label(list))
                     .icon(IconName::ChevronDown)
                     .disabled(true)
@@ -364,27 +363,24 @@ impl ReviewPane {
                         .text_color(theme.diff_remove_text())
                         .child(format!("-{deleted}")),
                 );
-            row = row.child(totals);
+            row = row.content(totals);
         }
 
-        row.child(div().flex_1())
-            .child(
+        row.content(div().flex_1())
+            .content(
                 Button::new("review-reanalyze")
                     .secondary()
-                    .compact()
-                    .min_h(px(44.0))
+                    .small()
                     .label("Re-analyze")
                     .icon(IconName::RefreshCw)
                     .on_click(cx.listener(|this, _, _, cx| this.reanalyze(cx))),
             )
-            .child(
+            .content(
                 Button::new("review-settings")
                     .tooltip("Review settings are not available in this build")
                     .accessibility_label("Review settings, unavailable")
-                    .min_h(px(44.0))
-                    .min_w(px(44.0))
                     .secondary()
-                    .compact()
+                    .small()
                     .disabled(true)
                     .icon(IconName::Settings),
             )
@@ -397,121 +393,61 @@ impl ReviewPane {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let scale = theme.density_scale();
-        let mut strip = div()
+        // The strip owns the horizontal scrollbar; the kit TabBar lays the
+        // file tabs out inside it at their content width.
+        let strip = div()
             .id("review-tabs")
             .debug_selector(|| "review-tabs".to_string())
             .flex()
             .flex_row()
             .flex_nowrap()
             .items_stretch()
-            .h(px(TABS_HEIGHT * scale))
+            .h(px(tabs_height(theme)))
             .min_w_0()
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme.border_subtle())
-            .overflow_x_scrollbar()
-            .id("review-tabs-scroll");
+            .overflow_x_scrollbar();
 
-        for (index, file) in files.iter().enumerate() {
-            let is_active = active == Some(index);
-            let title_color = if is_active {
-                theme.text_primary()
-            } else {
-                theme.token_text_muted()
-            };
-
-            let mut content = div()
-                .relative()
-                .flex()
-                .flex_col()
-                .gap(px(SPACE_1 * scale))
-                .w_full()
-                .h_full()
-                .child(
-                    div()
+        strip.child(
+            TabBar::new("review-tab-bar")
+                .flex_shrink_0()
+                .max_width(px(TAB_MAX_WIDTH))
+                .bg(theme.panel_bg())
+                .when_some(active, |bar, active| bar.selected_index(active))
+                .children(files.iter().enumerate().map(|(index, file)| {
+                    let stats = div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(SPACE_2 * scale))
-                        .text_size(px(12.5 * scale))
-                        .child(
-                            Icon::new(IconName::FileText)
-                                .small()
-                                .text_color(theme.token_text_dim()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_color(title_color)
-                                .child(file_basename(&file.path).to_string()),
-                        ),
-                );
+                        .gap(px(theme.space_2()))
+                        .font_family(theme.font_mono_family())
+                        .text_size(px(theme.font_mono()))
+                        .text_color(theme.token_text_dim());
+                    let stats = match (file.additions, file.deletions) {
+                        (Some(added), Some(deleted)) => stats
+                            .child(
+                                div()
+                                    .text_color(theme.token_diff_add_text())
+                                    .child(format!("+{added}")),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.diff_remove_text())
+                                    .child(format!("-{deleted}")),
+                            ),
+                        _ => stats.child(no_counts_label(file)),
+                    };
 
-            let mut stats = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SPACE_2 * scale))
-                .font_family(MONO)
-                .text_size(px(theme.font_mono()))
-                .text_color(theme.token_text_dim());
-            match (file.additions, file.deletions) {
-                (Some(added), Some(deleted)) => {
-                    stats = stats
-                        .child(
-                            div()
-                                .text_color(theme.token_diff_add_text())
-                                .child(format!("+{added}")),
-                        )
-                        .child(
-                            div()
-                                .text_color(theme.diff_remove_text())
-                                .child(format!("-{deleted}")),
-                        );
-                }
-                _ => {
-                    stats = stats.child(no_counts_label(file));
-                }
-            }
-            content = content.child(stats);
-
-            if is_active {
-                content = content.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(2.0 * scale))
-                        .bg(theme.token_accent()),
-                );
-            }
-
-            let mut tab = Button::new(ElementId::Name(format!("review-tab:{}", file.path).into()))
-                .debug_selector(|| "review-tab".to_string())
-                .text()
-                .min_w(px(TAB_WIDTH * scale))
-                .w(px(TAB_WIDTH * scale))
-                .max_w(px(TAB_MAX_WIDTH * scale))
-                .flex_shrink_0()
-                .px(px(SPACE_4 * scale))
-                .pt(px(SPACE_2 * scale))
-                .pb(px(SPACE_2 * scale))
-                .rounded(px(theme.radius_card()))
-                .border_1()
-                .border_color(theme.border_subtle())
-                .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)));
-            if is_active {
-                tab = tab.bg(theme.selected_bg());
-            }
-            strip = strip.child(tab.child(content));
-        }
-
-        strip
+                    Tab::new()
+                        .debug_selector(|| "review-tab".to_string())
+                        .w(px(tab_width(theme)))
+                        .prefix(Icon::new(IconName::FileText).small())
+                        .label(file_basename(&file.path).to_string())
+                        .suffix(stats)
+                        .on_click(cx.listener(move |this, _, _, cx| this.select(index, cx)))
+                })),
+        )
     }
 
     fn render_row(
@@ -521,7 +457,6 @@ impl ReviewPane {
         row: &ReviewRow,
         theme: &Theme,
     ) -> impl IntoElement {
-        let scale = theme.density_scale();
         let line_key = row
             .new_no
             .or(row.old_no)
@@ -540,12 +475,12 @@ impl ReviewPane {
                 .id(id)
                 .w_full()
                 .px(px(theme.space_3()))
-                .py(px(5.0 * scale))
+                .py(px(theme.space_1()))
                 .bg(theme.token_diff_hunk_bg())
                 .border_t_1()
                 .border_b_1()
                 .border_color(theme.border_subtle())
-                .font_family(MONO)
+                .font_family(theme.font_mono_family())
                 .text_size(px(theme.font_mono()))
                 .text_color(theme.token_text_muted())
                 .overflow_hidden()
@@ -608,18 +543,10 @@ impl ReviewPane {
                     .flex()
                     .flex_row()
                     .w_full()
-                    .child(gutter_cell(
-                        row.old_no,
-                        old_gutter_fill,
-                        false,
-                        theme,
-                        scale,
-                    ))
-                    .child(code_cell(
-                        old_text, old_fill, old_color, false, theme, scale,
-                    ))
-                    .child(gutter_cell(row.new_no, new_gutter_fill, true, theme, scale))
-                    .child(code_cell(new_text, new_fill, new_color, true, theme, scale))
+                    .child(gutter_cell(row.old_no, old_gutter_fill, false, theme))
+                    .child(code_cell(old_text, old_fill, old_color, false, theme))
+                    .child(gutter_cell(row.new_no, new_gutter_fill, true, theme))
+                    .child(code_cell(new_text, new_fill, new_color, true, theme))
             }
         }
     }
@@ -634,13 +561,12 @@ impl ReviewPane {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let files: &[RepoDiffFile] = list.map(|list| list.files.as_slice()).unwrap_or(&[]);
-        let scale = theme.density_scale();
         let active = active_index(patch, files, self.selected);
         let mut content = div()
             .id("review-body-content")
             .flex()
             .flex_col()
-            .px(px(22.0 * scale))
+            .px(px(theme.space_5()))
             .pt(px(theme.space_5() + theme.space_1()))
             .pb(px(theme.space_5() + theme.space_5() + theme.space_3()));
 
@@ -668,23 +594,31 @@ impl ReviewPane {
                     RepoDiffScope::Workspace => "Nothing changed — the working tree is clean.",
                 };
                 content = content.child(
-                    div()
+                    EmptyState::new(copy, "")
                         .id("review-empty")
                         .debug_selector(|| "review-empty".to_string())
-                        .text_size(px(theme.font_ui_body()))
-                        .text_color(theme.token_text_muted())
-                        .child(copy),
+                        .flex_none()
+                        .items_start()
+                        .justify_start()
+                        .text_left()
+                        .gap(px(theme.space_1()))
+                        .p(px(0.0))
+                        .text_color(theme.token_text_muted()),
                 );
                 return content;
             }
             (None, None) => {
                 content = content.child(
-                    div()
+                    EmptyState::new("No changed files yet.", "")
                         .id("review-empty")
                         .debug_selector(|| "review-empty".to_string())
-                        .text_size(px(theme.font_ui_body()))
-                        .text_color(theme.token_text_muted())
-                        .child("No changed files yet."),
+                        .flex_none()
+                        .items_start()
+                        .justify_start()
+                        .text_left()
+                        .gap(px(theme.space_1()))
+                        .p(px(0.0))
+                        .text_color(theme.token_text_muted()),
                 );
                 return content;
             }
@@ -700,7 +634,7 @@ impl ReviewPane {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(SPACE_2 * scale))
+                        .gap(px(theme.space_2()))
                         .child(Spinner::new().small())
                         .child(
                             div()
@@ -720,7 +654,7 @@ impl ReviewPane {
                         .flex()
                         .flex_col()
                         .items_start()
-                        .gap(px(SPACE_2 * scale))
+                        .gap(px(theme.space_2()))
                         .child(
                             div()
                                 .text_size(px(theme.font_ui_secondary()))
@@ -739,13 +673,17 @@ impl ReviewPane {
                 return content;
             }
             content = content.child(
-                div()
+                EmptyState::new("Select a file to see its patch.", "")
                     .id("review-select-file")
                     .debug_selector(|| "review-select-file".to_string())
+                    .flex_none()
+                    .items_start()
+                    .justify_start()
+                    .text_left()
+                    .gap(px(theme.space_1()))
+                    .p(px(0.0))
                     .mt(px(theme.space_5()))
-                    .text_size(px(theme.font_ui_secondary()))
-                    .text_color(theme.token_text_muted())
-                    .child("Select a file to see its patch."),
+                    .text_color(theme.token_text_muted()),
             );
             return content;
         };
@@ -757,11 +695,11 @@ impl ReviewPane {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0 * scale))
-            .h(px(36.0 * scale))
+            .gap(px(theme.space_2()))
+            .h(px(theme.space_5() + theme.space_3()))
             .px(px(theme.space_3()))
             .bg(theme.selected_bg())
-            .font_family(MONO)
+            .font_family(theme.font_mono_family())
             .text_size(px(theme.font_ui_secondary()))
             .child(
                 div()
@@ -801,7 +739,7 @@ impl ReviewPane {
         head = head.child(stats).child(
             div()
                 .text_size(px(theme.font_ui_secondary()))
-                .px(px(5.0 * scale))
+                .px(px(theme.space_1()))
                 .rounded(px(theme.radius_control()))
                 .border_1()
                 .border_color(theme.border_subtle())
@@ -851,7 +789,7 @@ impl ReviewPane {
                     .id("review-unavailable")
                     .debug_selector(|| "review-unavailable".to_string())
                     .px(px(theme.space_3()))
-                    .py(px(10.0 * scale))
+                    .py(px(theme.space_3()))
                     .text_size(px(theme.font_ui_secondary()))
                     .text_color(theme.token_text_muted())
                     .child(message),
@@ -862,31 +800,14 @@ impl ReviewPane {
     }
 }
 
-/// One right-aligned line-number cell.
-fn gutter_cell(
-    number: Option<usize>,
-    fill: Rgba,
-    edge: bool,
-    theme: &Theme,
-    scale: f32,
-) -> impl IntoElement {
-    let mut cell = div()
-        .w(px(GUTTER_WIDTH * scale))
-        .h(px(CODE_ROW_HEIGHT * scale))
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_end()
-        .pr(px(9.0 * scale))
-        .bg(fill)
-        .font_family(MONO)
-        .text_size(px(theme.font_mono()))
-        .text_color(theme.token_text_dim());
+/// One right-aligned line-number cell: the shared diff gutter, at one code
+/// row's height, with the cell edge the two-column grid needs.
+fn gutter_cell(number: Option<usize>, fill: Rgba, edge: bool, theme: &Theme) -> impl IntoElement {
+    let mut cell = diff_gutter(number, Some(fill), theme).h(px(code_row_height(theme)));
     if edge {
         cell = cell.border_l_1().border_color(theme.border_subtle());
     }
-    cell.child(number.map(|number| number.to_string()).unwrap_or_default())
+    cell
 }
 
 /// One code cell: the left half is the old file, the right half the new one.
@@ -896,18 +817,17 @@ fn code_cell(
     color: Rgba,
     edge: bool,
     theme: &Theme,
-    scale: f32,
 ) -> impl IntoElement {
     let mut cell = div()
         .flex_1()
         .min_w(px(0.0))
-        .h(px(CODE_ROW_HEIGHT * scale))
+        .h(px(code_row_height(theme)))
         .flex()
         .flex_row()
         .items_center()
         .px(px(theme.space_2()))
         .overflow_hidden()
-        .font_family(MONO)
+        .font_family(theme.font_mono_family())
         .text_size(px(theme.font_mono()))
         .text_color(color)
         .whitespace_nowrap();
@@ -937,16 +857,11 @@ impl Render for ReviewPane {
         let active = active_index(patch, files, self.selected);
         let label = header_label(list, base, head);
 
-        div()
-            .id("review-pane")
+        Panel::new("review-pane")
             .debug_selector(|| "review-pane".to_string())
-            .flex()
-            .flex_col()
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(theme.panel_bg())
-            .rounded(px(theme.radius_panel()))
             .text_color(theme.text)
             .child(self.render_header(label, &theme))
             .child(self.render_toolbar(list, files, &theme, cx))

@@ -1,7 +1,7 @@
 //! Pure shell layout model for the Orbit port.
 
 use crate::app::Lens;
-use crate::theme::TOUCH_TARGET_PX;
+use crate::theme::{Theme, TOUCH_TARGET_PX};
 
 pub struct ShellLayout {
     pub sidebar_width_px: f32,
@@ -287,28 +287,45 @@ pub struct ReferenceLayout {
     pub collapse_review: bool,
 }
 
+/// The horizontal room the panel row spends around its columns: padding on
+/// both sides plus one gap between each pair of panels.
+pub fn panel_row_chrome(theme: &Theme) -> f32 {
+    2.0 * theme.space_2() + 2.0 * theme.panel_gap()
+}
+
 /// Split one window width into the reference layout's three columns.
 pub fn reference_layout(width: f32) -> ReferenceLayout {
+    reference_layout_in(width, 0.0)
+}
+
+/// Split one window width into the three reference columns after `chrome`
+/// px of row padding and gaps. The collapse breakpoint stays a decision
+/// about the window width; only the room the columns divide is reduced by
+/// the chrome, so the review column keeps its readable minimum inside the
+/// padded row instead of losing that room to it.
+///
+/// The collapsed branch ignores `chrome`: its middle column is `flex_1` in
+/// the shell, so the model's conversation width there is informational.
+pub fn reference_layout_in(width: f32, chrome: f32) -> ReferenceLayout {
     if width < REVIEW_COLLAPSE_BREAKPOINT_PX {
-        ReferenceLayout {
+        return ReferenceLayout {
             sidebar_w: SIDEBAR_WIDTH_REFERENCE_PX,
             conversation_w: (width - SIDEBAR_WIDTH_REFERENCE_PX).max(0.0),
             review_w: 0.0,
             collapse_review: true,
-        }
-    } else {
-        // The three columns must fit the window. The review keeps its readable
-        // minimum, and the conversation gives up room only in the band where
-        // 300 + 670 + 320 would overflow (1200..1290px).
-        let conversation_w =
-            CONVERSATION_WIDTH_PX.min(width - SIDEBAR_WIDTH_REFERENCE_PX - REVIEW_MIN_WIDTH_PX);
-        ReferenceLayout {
-            sidebar_w: SIDEBAR_WIDTH_REFERENCE_PX,
-            conversation_w,
-            review_w: (width - SIDEBAR_WIDTH_REFERENCE_PX - conversation_w)
-                .max(REVIEW_MIN_WIDTH_PX),
-            collapse_review: false,
-        }
+        };
+    }
+    // The three columns must fit the window's padded row. The review keeps
+    // its readable minimum, and the conversation gives up room only in the
+    // band where 300 + 670 + 320 + chrome would overflow.
+    let room = (width - chrome).max(0.0);
+    let conversation_w = CONVERSATION_WIDTH_PX
+        .min((room - SIDEBAR_WIDTH_REFERENCE_PX - REVIEW_MIN_WIDTH_PX).max(0.0));
+    ReferenceLayout {
+        sidebar_w: SIDEBAR_WIDTH_REFERENCE_PX,
+        conversation_w,
+        review_w: (room - SIDEBAR_WIDTH_REFERENCE_PX - conversation_w).max(REVIEW_MIN_WIDTH_PX),
+        collapse_review: false,
     }
 }
 
@@ -595,6 +612,27 @@ mod tests {
         assert_eq!(layout.review_w, REVIEW_MIN_WIDTH_PX);
         assert!(!layout.collapse_review);
         assert!(layout.sidebar_w + layout.conversation_w + layout.review_w <= 1280.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn reference_layout_reserves_the_row_chrome_for_the_review() {
+        // The padded panel row spends 32px at comfortable density; without
+        // taking it off the columns the review rendered 288px, under its own
+        // 320px readable minimum.
+        let theme = Theme::dark();
+        assert_eq!(panel_row_chrome(&theme), 32.0);
+        let layout = reference_layout_in(1280.0, panel_row_chrome(&theme));
+        assert_eq!(layout.sidebar_w, 300.0);
+        assert_eq!(layout.conversation_w, 628.0);
+        assert_eq!(layout.review_w, REVIEW_MIN_WIDTH_PX);
+        assert!(!layout.collapse_review);
+        assert_eq!(
+            layout.sidebar_w + layout.conversation_w + layout.review_w + panel_row_chrome(&theme),
+            1280.0
+        );
+        // The collapse breakpoint still reads the window width, not the
+        // padded room.
+        assert!(reference_layout_in(1199.0, 32.0).collapse_review);
     }
 
     #[::core::prelude::v1::test]

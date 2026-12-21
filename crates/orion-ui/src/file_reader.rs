@@ -22,6 +22,7 @@
 use crate::files_entities::{url_encode, FileInfo, FileKind};
 use crate::terminal_font::terminal_font_families;
 use crate::theme::Theme;
+use crate::widgets::EmptyState;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::*;
@@ -62,6 +63,8 @@ pub struct FileReader {
 /// proportional, so a face is only used when `i` and `W` advance the same.
 fn resolve_mono_family(text_system: &TextSystem) -> Option<gpui_kit::SharedString> {
     let installed = text_system.all_font_names();
+    // A measurement probe for monospace detection, not rendered text: the
+    // advance comparison only needs one representative size.
     let font_size = px(12.0);
     for family in terminal_font_families("") {
         if !installed
@@ -321,13 +324,17 @@ impl Render for FileReader {
 
         let Some(path) = self.path.clone() else {
             return root.child(
-                div()
+                EmptyState::new("No file open — pick a file to read it.", "")
                     .id(self.next_row_id())
-                    .px_3()
-                    .py_2()
-                    .text_size(px(12.0 * Theme::current().density_scale()))
-                    .text_color(Theme::current().text_dim)
-                    .child("No file open — pick a file to read it."),
+                    .flex_none()
+                    .items_start()
+                    .justify_start()
+                    .text_left()
+                    .gap(px(Theme::current().space_1()))
+                    .p(px(0.0))
+                    .px(px(Theme::current().space_3()))
+                    .py(px(Theme::current().space_2()))
+                    .text_color(Theme::current().text_dim),
             );
         };
 
@@ -340,7 +347,7 @@ impl Render for FileReader {
                 .gap(px(8.0))
                 .px_3()
                 .py_1()
-                .text_size(px(11.0 * Theme::current().density_scale()))
+                .text_size(px(Theme::current().font_ui_caption()))
                 .text_color(Theme::current().text_dim)
                 .child(path.clone()),
         );
@@ -351,7 +358,7 @@ impl Render for FileReader {
                     .id(self.next_row_id())
                     .px_3()
                     .py_1()
-                    .text_size(px(11.0 * Theme::current().density_scale()))
+                    .text_size(px(Theme::current().font_ui_caption()))
                     .text_color(Theme::current().text_dim)
                     .child(format!(
                         "{} · {} bytes · modified {} · {} · {}",
@@ -403,7 +410,7 @@ impl Render for FileReader {
                         .id(self.next_row_id())
                         .px_3()
                         .py_2()
-                        .text_size(px(12.0 * Theme::current().density_scale()))
+                        .text_size(px(Theme::current().font_ui_secondary()))
                         .text_color(Theme::current().text_dim)
                         .child("Binary file — no text preview."),
                 );
@@ -414,7 +421,7 @@ impl Render for FileReader {
                         .id(self.next_row_id())
                         .px_3()
                         .py_2()
-                        .text_size(px(12.0 * Theme::current().density_scale()))
+                        .text_size(px(Theme::current().font_ui_secondary()))
                         .text_color(Theme::current().text_dim)
                         .child("Image — preview not decoded (P3)."),
                 );
@@ -425,7 +432,7 @@ impl Render for FileReader {
                         .id(self.next_row_id())
                         .px_3()
                         .py_2()
-                        .text_size(px(12.0 * Theme::current().density_scale()))
+                        .text_size(px(Theme::current().font_ui_secondary()))
                         .text_color(Theme::current().text_dim)
                         .child("Media file — no text preview."),
                 );
@@ -461,13 +468,13 @@ impl Render for FileReader {
                                         .w(px(44.0))
                                         .flex_shrink_0()
                                         .text_align(TextAlign::Right)
-                                        .text_size(px(11.0 * theme.density_scale()))
+                                        .text_size(px(theme.font_ui_caption()))
                                         .text_color(theme.text_dim)
                                         .child(number),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.0 * theme.density_scale()))
+                                        .text_size(px(theme.font_ui_secondary()))
                                         .text_color(theme.text)
                                         .child(if line.is_empty() {
                                             " ".to_string()
@@ -481,7 +488,7 @@ impl Render for FileReader {
                     body = body.child(
                         div()
                             .id(self.next_row_id())
-                            .text_size(px(12.0 * Theme::current().density_scale()))
+                            .text_size(px(Theme::current().font_ui_secondary()))
                             .text_color(Theme::current().text_dim)
                             .child("Loading…"),
                     );
@@ -501,7 +508,7 @@ impl Render for FileReader {
                         .id(self.next_row_id())
                         .px_3()
                         .py_2()
-                        .text_size(px(12.0 * Theme::current().density_scale()))
+                        .text_size(px(Theme::current().font_ui_secondary()))
                         .text_color(Theme::current().text_dim)
                         .child("Loading…"),
                 );

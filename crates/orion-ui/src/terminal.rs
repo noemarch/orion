@@ -20,7 +20,7 @@ use crate::terminal_grid::{
     build_row, terminal_debug, CellScratch, CellSize, GridRow, GridSnapshot, RowCacheKey,
     RowOverlays, TerminalGrid,
 };
-use crate::theme::Theme;
+use crate::theme::{Theme, TOUCH_TARGET_PX};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::status_bar::StatusBar;
@@ -45,8 +45,6 @@ use std::time::{Duration, Instant};
 
 /// The default terminal font size, from Orbit's `DEFAULT_SETTINGS`.
 const DEFAULT_FONT_PX: f32 = 13.0;
-/// Touch target height for key-bar and find-bar controls (DESIGN.md minimum).
-const TARGET_PX: f32 = 44.0;
 /// Resize requests are debounced this long before reaching the PTY.
 pub const RESIZE_DEBOUNCE_MS: u64 = 50;
 
@@ -1736,7 +1734,7 @@ impl Render for TerminalPane {
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(TARGET_PX))
+                .h(px(TOUCH_TARGET_PX))
                 .gap_2()
                 .px_2()
                 .bg(theme.surface_panel)
@@ -1751,8 +1749,8 @@ impl Render for TerminalPane {
                         .label("↑")
                         .tooltip("Previous match")
                         .ghost()
-                        .h(px(TARGET_PX))
-                        .w(px(TARGET_PX))
+                        .h(px(TOUCH_TARGET_PX))
+                        .w(px(TOUCH_TARGET_PX))
                         .tab_stop(false)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.find_prev();
@@ -1764,8 +1762,8 @@ impl Render for TerminalPane {
                         .label("↓")
                         .tooltip("Next match")
                         .ghost()
-                        .h(px(TARGET_PX))
-                        .w(px(TARGET_PX))
+                        .h(px(TOUCH_TARGET_PX))
+                        .w(px(TOUCH_TARGET_PX))
                         .tab_stop(false)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.find_next();
@@ -1777,8 +1775,8 @@ impl Render for TerminalPane {
                         .label("✕")
                         .tooltip("Close find")
                         .ghost()
-                        .h(px(TARGET_PX))
-                        .w(px(TARGET_PX))
+                        .h(px(TOUCH_TARGET_PX))
+                        .w(px(TOUCH_TARGET_PX))
                         .tab_stop(false)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.find_open = false;
@@ -1833,8 +1831,8 @@ impl Render for TerminalPane {
                 bar = bar.child(
                     Button::new(label)
                         .ghost()
-                        .h(px(TARGET_PX))
-                        .min_w(px(TARGET_PX))
+                        .h(px(TOUCH_TARGET_PX))
+                        .min_w(px(TOUCH_TARGET_PX))
                         .tab_stop(false)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let prefix = this.sticky_prefix();
@@ -1865,8 +1863,8 @@ impl Render for TerminalPane {
                     Button::new(label)
                         .ghost()
                         .selected(pressed)
-                        .h(px(TARGET_PX))
-                        .min_w(px(TARGET_PX))
+                        .h(px(TOUCH_TARGET_PX))
+                        .min_w(px(TOUCH_TARGET_PX))
                         .tab_stop(false)
                         .on_click(cx.listener(move |this, _, _, _cx| match label {
                             "Ctrl" => this.sticky_ctrl = !this.sticky_ctrl,
@@ -1890,7 +1888,9 @@ impl Render for TerminalPane {
         // line is fine, a frozen UI is not.
         let status_line =
             status_line_text(&self.status_line, self.process_exit, offset, max_offset);
-        let mut status_bar = StatusBar::new().left(status_line).h(px(TARGET_PX * 0.75));
+        let mut status_bar = StatusBar::new()
+            .left(status_line)
+            .h(px(TOUCH_TARGET_PX * 0.75));
         if let Some(error) = self.restart_error.clone() {
             status_bar = status_bar.left(div().text_color(theme.danger_text).child(error));
         }
@@ -1902,8 +1902,8 @@ impl Render for TerminalPane {
                     .label("Restart")
                     .tooltip("Restart agent")
                     .ghost()
-                    .h(px(TARGET_PX))
-                    .min_w(px(TARGET_PX))
+                    .h(px(TOUCH_TARGET_PX))
+                    .min_w(px(TOUCH_TARGET_PX))
                     .tab_stop(false)
                     .loading(pending)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1957,7 +1957,7 @@ impl Render for TerminalPane {
                     .items_center()
                     .justify_center()
                     .text_color(theme.text_dim)
-                    .text_size(px(13.0))
+                    .text_size(px(self.font_size))
                     .child(format!("Starting {}… ({elapsed:.1}s)", self.agent_label)),
             )
         } else {

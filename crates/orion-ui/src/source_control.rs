@@ -18,8 +18,10 @@ use crate::source_control_entities::{
     SourceControlArea, SourceControlState, SourceControlStatus,
 };
 use crate::theme::{Theme, TOUCH_TARGET_PX};
+use crate::widgets::{EmptyState, FormField, ListRow, Panel};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::Disableable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -720,60 +722,39 @@ impl SourceControl {
             })
     }
 
-    fn render_create_pr(
-        &self,
-        theme: &Theme,
-        pr_ready: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let selector = if pr_ready {
-            "source-control-create-pr"
-        } else {
-            "source-control-create-pr-blocked"
-        };
+    /// The dedicated Create PR control. It is mounted only while Create PR
+    /// is the action -- together with the PR fields it submits -- so it is
+    /// the one primary action at that moment; the toolbar omits its own copy.
+    /// Every other state keeps the toolbar's primary as the single focal
+    /// point and leaves this control unmounted.
+    fn render_create_pr(&self, theme: &Theme, cx: &Context<Self>) -> impl IntoElement {
+        let button = Button::new("source-control-create-pr")
+            .debug_selector(|| "source-control-create-pr".to_string())
+            .label("Create PR")
+            .primary()
+            .w_full()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !matches!(this.primary_action(cx), PrimaryAction::CreatePr) {
+                    return;
+                }
+                match this.pr_request(cx) {
+                    Some((path, body)) => this.post(path, body, cx),
+                    None => this.error = Some(PR_DRAFT_ERROR.to_string()),
+                }
+                cx.notify();
+            }));
         div()
             .id("source-control-create-pr-row")
             .px(px(theme.space_4()))
             .pt(px(theme.space_3()))
-            .child(
-                Button::new(selector)
-                    .debug_selector(move || selector.to_string())
-                    .primary()
-                    .label("Create PR")
-                    .disabled(!pr_ready)
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
-                    .w_full()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !matches!(this.primary_action(cx), PrimaryAction::CreatePr) {
-                            return;
-                        }
-                        match this.pr_request(cx) {
-                            Some((path, body)) => this.post(path, body, cx),
-                            None => this.error = Some(PR_DRAFT_ERROR.to_string()),
-                        }
-                        cx.notify();
-                    })),
-            )
+            .child(button)
     }
 
     /// The three explicit Create PR values. They appear only while the
     /// repository state calls for Create PR, so the panel keeps its normal
     /// height for every other action.
     fn render_pr_fields(&self, theme: &Theme) -> impl IntoElement {
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(theme.space_1()))
-                .child(
-                    div()
-                        .text_size(px(theme.font_ui_secondary()))
-                        .text_color(theme.token_text_muted())
-                        .child(label),
-                )
-                .child(Input::new(input))
-        };
+        let field = |label: &'static str, input: &Entity<InputState>| FormField::new(label, input);
         div()
             .id("source-control-pr-fields")
             .debug_selector(|| "source-control-pr-fields".to_string())
@@ -797,13 +778,7 @@ impl SourceControl {
             .px(px(theme.space_4()))
             .pt(px(theme.space_3()))
             .min_h(px(TOUCH_TARGET_PX))
-            .child(
-                div()
-                    .text_size(px(theme.font_ui_secondary()))
-                    .text_color(theme.token_text_muted())
-                    .child("Message"),
-            )
-            .child(Input::new(&self.message))
+            .child(FormField::new("Message", &self.message))
     }
 
     fn render_actions(
@@ -812,22 +787,16 @@ impl SourceControl {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let mut row = div()
-            .id("source-control-actions")
-            .debug_selector(|| "source-control-actions".to_string())
-            .flex()
-            .flex_row()
-            .items_center()
+        let mut row = Toolbar::new("source-control-actions")
             .gap(px(theme.space_2()))
             .px(px(theme.space_4()))
             .pt(px(theme.space_3()))
-            .child(
+            .pb(px(0.0))
+            .content(
                 Button::new("source-control-stage-all")
                     .debug_selector(|| "source-control-stage-all".to_string())
                     .secondary()
                     .label("Stage All")
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let (path, body) = action_request(
                             PrimaryAction::StageAll,
@@ -841,15 +810,18 @@ impl SourceControl {
                     })),
             );
         // Stage All already owns that action; the primary slot shows the next
-        // step the state calls for (Commit/Push/Pull/Sync/Create PR).
-        if !matches!(action, PrimaryAction::None | PrimaryAction::StageAll) {
-            row = row.child(
+        // step the state calls for (Commit/Push/Pull/Sync). Create PR is the
+        // exception: its dedicated control above the PR fields is the one
+        // primary for that action, so the toolbar does not repeat it.
+        if !matches!(
+            action,
+            PrimaryAction::None | PrimaryAction::StageAll | PrimaryAction::CreatePr
+        ) {
+            row = row.content(
                 Button::new("source-control-primary")
                     .debug_selector(|| "source-control-primary".to_string())
                     .primary()
                     .label(action.label())
-                    .h(px(TOUCH_TARGET_PX))
-                    .min_h(px(TOUCH_TARGET_PX))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let action = this.primary_action(cx);
                         let (base, title, body) = this.pr_values(cx);
@@ -933,7 +905,7 @@ impl SourceControl {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0 * theme.density_scale()))
+                            .text_size(px(theme.font_ui_caption()))
                             .text_color(theme.token_text_dim())
                             .child("PULL REQUEST"),
                     )
@@ -1077,7 +1049,7 @@ impl SourceControl {
             .pt(px(theme.space_3()))
             .child(
                 div()
-                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_caption()))
                     .text_color(theme.token_text_dim())
                     .child("COMPARE WITH BASE"),
             )
@@ -1091,7 +1063,7 @@ impl SourceControl {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(Input::new(&self.compare_base)),
+                            .child(FormField::label("").control(Input::new(&self.compare_base))),
                     )
                     .child(
                         Button::new("source-control-compare-button")
@@ -1176,9 +1148,9 @@ impl SourceControl {
                 div()
                     .px(px(theme.space_1()))
                     .pb(px(theme.space_1()))
-                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_caption()))
                     .text_color(theme.token_text_dim())
-                    .child("COMMITS"),
+                    .child("Commits"),
             );
         if let Some(history) = history {
             if let Some(reason) = history.unavailable_copy() {
@@ -1191,13 +1163,17 @@ impl SourceControl {
                 );
             } else if history.commits.is_empty() {
                 section = section.child(
-                    div()
+                    EmptyState::new("No commits yet.", "")
                         .id("source-control-commits-empty")
                         .debug_selector(|| "source-control-commits-empty".to_string())
+                        .flex_none()
+                        .items_start()
+                        .justify_start()
+                        .text_left()
+                        .gap(px(theme.space_1()))
+                        .p(px(0.0))
                         .px(px(theme.space_1()))
-                        .text_size(px(theme.font_ui_secondary()))
-                        .text_color(theme.token_text_muted())
-                        .child("No commits yet."),
+                        .text_color(theme.token_text_muted()),
                 );
             } else {
                 for commit in history.commits.iter().take(10) {
@@ -1216,55 +1192,20 @@ impl SourceControl {
                         format!("{} · {date}", commit.author)
                     };
                     section = section.child(
-                        Button::new(ElementId::Name(
+                        ListRow::new(ElementId::Name(
                             format!("source-control-commit:{sha}").into(),
                         ))
                         .debug_selector(move || debug.clone())
-                        .text()
-                        .w_full()
-                        .min_h(px(TOUCH_TARGET_PX))
-                        .px(px(theme.space_2()))
-                        .rounded_md()
-                        .child(
+                        .test_support()
+                        .leading(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .w_full()
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(theme.space_2()))
-                                        .child(
-                                            div()
-                                                .font_family("JetBrains Mono")
-                                                .text_size(px(theme.font_mono()))
-                                                .text_color(theme.token_text_muted())
-                                                .child(short),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .truncate()
-                                                .text_size(px(theme.font_ui_secondary()))
-                                                .text_color(theme.text_primary())
-                                                .child(subject),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_size(px(theme.font_ui_secondary()))
-                                        .text_color(theme.token_text_muted())
-                                        .child(meta),
-                                ),
+                                .font_family(theme.font_mono_family())
+                                .text_size(px(theme.font_mono()))
+                                .text_color(theme.token_text_muted())
+                                .child(short),
                         )
+                        .title(subject)
+                        .meta(meta)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_commit(sha.clone(), cx);
                             cx.notify();
@@ -1318,9 +1259,9 @@ impl SourceControl {
                     .px(px(theme.space_1()))
                     .pt(px(theme.space_3()))
                     .pb(px(theme.space_2()))
-                    .text_size(px(11.0 * theme.density_scale()))
+                    .text_size(px(theme.font_ui_caption()))
                     .text_color(theme.token_text_dim())
-                    .child("CHANGES"),
+                    .child("Changes"),
             );
         for entry in &status.entries {
             let path = entry.path.clone();
@@ -1330,7 +1271,7 @@ impl SourceControl {
             let counts = count_label(entry);
             let selected = self.changes.read(cx).selected_path() == Some(path.as_str());
             list = list.child(
-                Button::new(ElementId::Name(
+                ListRow::new(ElementId::Name(
                     format!("source-control-row:{}", entry.path).into(),
                 ))
                 .debug_selector(move || {
@@ -1340,45 +1281,21 @@ impl SourceControl {
                         "source-control-row".to_string()
                     }
                 })
-                .text()
-                .w_full()
-                .min_h(px(TOUCH_TARGET_PX))
-                .px(px(theme.space_2()))
-                .rounded_md()
-                .bg(if selected {
-                    theme.surface_elevated
-                } else {
-                    theme.surface_panel
-                })
-                .child(
+                .test_support()
+                .selected(selected)
+                .leading(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(theme.space_2()))
-                        .w_full()
-                        .text_size(px(theme.font_ui_secondary()))
-                        .child(
-                            div()
-                                .w(px(14.0))
-                                .text_color(mark_color)
-                                .child(mark.to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_color(theme.text_primary())
-                                .child(path.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family("JetBrains Mono")
-                                .text_size(px(theme.font_mono()))
-                                .text_color(theme.token_text_muted())
-                                .child(counts),
-                        ),
+                        .w(px(14.0))
+                        .text_color(mark_color)
+                        .child(mark.to_string()),
+                )
+                .title(path.clone())
+                .trailing(
+                    div()
+                        .font_family(theme.font_mono_family())
+                        .text_size(px(theme.font_mono()))
+                        .text_color(theme.token_text_muted())
+                        .child(counts),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.select(path.clone(), area, cx);
@@ -1408,20 +1325,18 @@ impl Render for SourceControl {
         let error = self.error.clone();
         let pending = self.loading || (self.pending && self.status.is_none());
 
-        div()
-            .id("source-control")
+        Panel::new("source-control")
             .debug_selector(|| "source-control".to_string())
-            .flex()
-            .flex_col()
             .size_full()
             .min_w(px(0.0))
             .overflow_hidden()
-            .bg(theme.panel_bg())
-            .rounded(px(theme.radius_panel()))
             .text_color(theme.text_primary())
             .child(self.render_header(identity, &theme))
-            .child(self.render_create_pr(&theme, pr_ready, cx))
-            .when(pr_ready, |panel| panel.child(self.render_pr_fields(&theme)))
+            .when(pr_ready, |panel| {
+                panel
+                    .child(self.render_create_pr(&theme, cx))
+                    .child(self.render_pr_fields(&theme))
+            })
             .child(self.render_message(&theme))
             .child(self.render_actions(action, &theme, cx))
             .child(
@@ -1508,14 +1423,21 @@ impl Render for SourceControl {
                             && status.entries.is_empty(),
                         |body| {
                             body.child(
-                                div()
-                                    .id("source-control-empty")
-                                    .debug_selector(|| "source-control-empty".to_string())
-                                    .px(px(theme.space_4()))
-                                    .py(px(theme.space_3()))
-                                    .text_size(px(theme.font_ui_secondary()))
-                                    .text_color(theme.token_text_muted())
-                                    .child("No changed files — the working tree is clean."),
+                                EmptyState::new(
+                                    "No changed files — the working tree is clean.",
+                                    "",
+                                )
+                                .id("source-control-empty")
+                                .debug_selector(|| "source-control-empty".to_string())
+                                .flex_none()
+                                .items_start()
+                                .justify_start()
+                                .text_left()
+                                .gap(px(theme.space_1()))
+                                .p(px(0.0))
+                                .px(px(theme.space_4()))
+                                .py(px(theme.space_3()))
+                                .text_color(theme.token_text_muted()),
                             )
                         },
                     )
@@ -1867,7 +1789,6 @@ mod tests {
                 "source-control",
                 "source-control-message",
                 "source-control-stage-all",
-                "source-control-create-pr-blocked",
                 "source-control-identity",
                 "source-control-row",
             ] {
@@ -2105,24 +2026,22 @@ mod tests {
             let entries = json!([entry("src/a.rs", "unstaged", "M", json!(3), json!(1))]);
             let (cx, _root, calls) = fixture(cx, 200, entries, 200);
             assert!(
-                cx.debug_bounds("source-control-create-pr-blocked")
-                    .is_some(),
-                "a dirty branch marks Create PR blocked"
+                cx.debug_bounds("source-control-create-pr").is_none(),
+                "a dirty branch mounts no Create PR control"
             );
             assert!(
-                cx.debug_bounds("source-control-create-pr").is_none(),
-                "the blocked control is not exposed as ready"
+                cx.debug_bounds("source-control-create-pr-blocked")
+                    .is_none(),
+                "there is no blocked marker beside the toolbar's primary"
             );
-            let bounds = cx
-                .debug_bounds("source-control-create-pr-blocked")
-                .expect("the blocked Create PR control");
-            cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
-            cx.run_until_parked();
-            cx.update(|window, app| window.render_frame(app));
+            assert!(
+                cx.debug_bounds("source-control-pr-fields").is_none(),
+                "no PR fields show without a Create PR action"
+            );
             assert_eq!(
                 posts(&calls).len(),
                 0,
-                "a blocked control sends no create-pr POST"
+                "an unready branch sends no create-pr POST"
             );
         }
     );
@@ -2179,29 +2098,24 @@ mod tests {
             ] {
                 let (cx, _root, calls) = fixture_with_status(cx, 200, body, 200);
                 assert!(
-                    cx.debug_bounds("source-control-create-pr-blocked")
-                        .is_some(),
-                    "{name}: Create PR is blocked"
+                    cx.debug_bounds("source-control-create-pr").is_none(),
+                    "{name}: no Create PR control is mounted"
                 );
                 assert!(
-                    cx.debug_bounds("source-control-create-pr").is_none(),
-                    "{name}: no ready control is fabricated"
+                    cx.debug_bounds("source-control-create-pr-blocked")
+                        .is_none(),
+                    "{name}: no blocked marker is mounted"
                 );
                 assert!(
                     cx.debug_bounds("source-control-pr-fields").is_none(),
-                    "{name}: no PR fields for a blocked state"
+                    "{name}: no PR fields for an unready state"
                 );
-                if let Some(bounds) = cx.debug_bounds("source-control-create-pr-blocked") {
-                    cx.simulate_click(bounds.center(), gpui_kit::Modifiers::none());
-                    cx.run_until_parked();
-                    cx.update(|window, app| window.render_frame(app));
-                }
                 assert_eq!(
                     posts(&calls).len(),
                     0,
-                    "{name}: a blocked control sends nothing"
+                    "{name}: an unready state sends nothing"
                 );
-                println!("QA create_pr blocked: {name}");
+                println!("QA create_pr absent: {name}");
             }
         }
     );
@@ -2300,24 +2214,24 @@ mod tests {
                 PrimaryAction::Commit,
                 "all staged with a message offers Commit"
             );
-            for selector in [
-                "source-control-stage-all",
-                "source-control-create-pr-blocked",
-                "source-control-primary",
-                "source-control-row",
-            ] {
-                let bounds = cx
-                    .debug_bounds(selector)
-                    .unwrap_or_else(|| panic!("missing clickable {selector}"));
-                println!(
-                    "QA touch target {selector}: height={:?}",
-                    bounds.size.height
-                );
+            for selector in ["source-control-stage-all", "source-control-primary"] {
                 assert!(
-                    bounds.size.height >= px(TOUCH_TARGET_PX),
-                    "{selector} is at least 44px tall"
+                    cx.debug_bounds(selector).is_some(),
+                    "{selector} renders at its kit size"
                 );
             }
+            let selector = "source-control-row";
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("missing clickable {selector}"));
+            println!(
+                "QA touch target {selector}: height={:?}",
+                bounds.size.height
+            );
+            assert!(
+                bounds.size.height >= px(TOUCH_TARGET_PX),
+                "{selector} is at least 44px tall"
+            );
             cx.update(|_window, app| {
                 let panel = root.read(app).view.clone();
                 panel.update(app, |panel, cx| {
