@@ -1,16 +1,18 @@
 //! New Terminal flow: the shell picker behind `POST /api/pane/shell`.
 //!
 //! The modal loads `GET /api/shells` (`{shells: [{kind, label, command,
-//! installed}]}`), keeps only installed shells, and posts the chosen kind to
-//! `POST /api/pane/shell`. The app listens for [`ShellPickerEvent::Created`] to
-//! focus the returned pane and force its Terminal lens.
+//! installed}]}`), lists every shell with an uninstalled one disabled and
+//! hinted, and posts the chosen kind to `POST /api/pane/shell`. The app listens
+//! for [`ShellPickerEvent::Created`] to focus the returned pane and force its
+//! Terminal lens.
 
 use crate::theme::Theme;
+use crate::widgets::{EmptyState, FormField};
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::*;
 use gpui_kit::{div, px, Context, FocusHandle, Render, Styled, Window};
@@ -25,6 +27,17 @@ pub struct ShellChoice {
     pub label: String,
     pub command: String,
     pub installed: bool,
+}
+
+impl ShellChoice {
+    /// A short written hint for the picker row.
+    pub fn hint(&self) -> &'static str {
+        if self.installed {
+            "Installed"
+        } else {
+            "Not on PATH"
+        }
+    }
 }
 
 /// Projects `GET /api/shells` into picker rows, in the route's order.
@@ -127,7 +140,9 @@ impl ShellPickerModal {
     }
 
     /// Open the picker with the saved default selected when it is installed,
-    /// otherwise with the first installed shell.
+    /// otherwise with the first installed shell. Every shell the route reports
+    /// is listed; an uninstalled one is disabled and says why, like the agent
+    /// picker.
     pub fn open_with_default(
         &mut self,
         default: &str,
@@ -142,10 +157,7 @@ impl ShellPickerModal {
         if let Some(engine) = self.engine.clone() {
             let (status, body) = engine.http("GET", "/api/shells", &Value::Null);
             if status == 200 {
-                self.shells = shell_choices(&body)
-                    .into_iter()
-                    .filter(|shell| shell.installed)
-                    .collect();
+                self.shells = shell_choices(&body);
             } else {
                 self.error = Some(if status == 404 || status == 501 {
                     "The Orion runtime is outdated. Restart the Orion daemon, then try again."
@@ -158,8 +170,8 @@ impl ShellPickerModal {
         self.selected = self
             .shells
             .iter()
-            .find(|shell| shell.kind == default)
-            .or_else(|| self.shells.first())
+            .find(|shell| shell.kind == default && shell.installed)
+            .or_else(|| self.shells.iter().find(|shell| shell.installed))
             .map(|shell| shell.kind.clone());
         cx.notify();
     }
@@ -235,7 +247,6 @@ impl Render for ShellPickerModal {
             self.focus_handle.focus(window, cx);
         }
         let theme = Theme::current();
-        let scale = theme.density_scale();
         let shells = self.shells.clone();
         let selected = self.selected.clone();
         let error = self.error.clone();
@@ -259,18 +270,9 @@ impl Render for ShellPickerModal {
             .map(|state| !state.read(cx).value().trim().is_empty())
             .unwrap_or(false);
         let shell_path_field = match &self.shell_path_input {
-            Some(state) => div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0 * scale))
-                .child(
-                    div()
-                        .text_size(px(11.0 * scale))
-                        .text_color(theme.text_dim)
-                        .child("Or type a shell path (optional)"),
-                )
-                .child(Input::new(state))
-                .into_any_element(),
+            Some(state) => {
+                FormField::new("Or type a shell path (optional)", state).into_any_element()
+            }
             None => div().into_any_element(),
         };
 
@@ -278,9 +280,15 @@ impl Render for ShellPickerModal {
             .iter()
             .position(|shell| selected.as_deref() == Some(shell.kind.as_str()));
         let shell_rows = shells.iter().map(|shell| {
+            let label = if shell.installed {
+                shell.label.clone()
+            } else {
+                format!("{} — {}", shell.label, shell.hint())
+            };
             Radio::new(format!("shell-picker-{}", shell.kind))
-                .label(shell.label.clone())
+                .label(label)
                 .checked(selected.as_deref() == Some(shell.kind.as_str()))
+                .disabled(!shell.installed)
         });
 
         crate::modal_shell::ModalShell::new(
@@ -292,17 +300,17 @@ impl Render for ShellPickerModal {
             560.0,
             div()
                 .v_flex()
-                .gap(px(10.0 * scale))
+                .gap(px(theme.space_3()))
                 .child(
                     div()
                         .v_flex()
-                        .gap(px(8.0 * scale))
+                        .gap(px(theme.space_2()))
                         .border_b_1()
                         .border_color(theme.border)
-                        .pb(px(8.0 * scale))
+                        .pb(px(theme.space_2()))
                         .child(
                             div()
-                                .text_size(px(11.0 * scale))
+                                .text_size(px(theme.font_ui_caption()))
                                 .text_color(theme.text_dim)
                                 .child("Shell"),
                         )
@@ -329,10 +337,14 @@ impl Render for ShellPickerModal {
                         )
                         .child(shell_path_field)
                         .child(if shells.is_empty() && error.is_none() {
-                            div()
-                                .text_size(px(12.0 * scale))
+                            EmptyState::new("No shells are installed on this machine.", "")
+                                .flex_none()
+                                .items_start()
+                                .justify_start()
+                                .text_left()
+                                .gap(px(theme.space_1()))
+                                .p(px(0.0))
                                 .text_color(theme.text_dim)
-                                .child("No shells are installed on this machine.")
                                 .into_any_element()
                         } else {
                             div().into_any_element()
@@ -344,7 +356,7 @@ impl Render for ShellPickerModal {
                     div().into_any_element()
                 })
                 .child(
-                    div().h_flex().justify_end().gap(px(8.0 * scale)).child(
+                    div().h_flex().justify_end().gap(px(theme.space_2())).child(
                         Button::new("shell-picker-open")
                             .label("Open terminal")
                             .primary()
@@ -390,6 +402,61 @@ mod tests {
             cx.update(|window, cx| {
                 window.render_frame(cx);
                 assert_eq!(window.find("shell-picker-open").disabled(), None);
+            });
+        }
+    );
+
+    crate::orion_test!(
+        fn non_installed_shells_are_disabled_and_unselectable(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::test::TestWindowExt;
+            let (root, cx) = cx.add_window_view(|_, cx| ShellPickerModal::new(cx));
+            cx.update(|_, cx| {
+                root.update(cx, |view, cx| {
+                    view.shells = vec![
+                        ShellChoice {
+                            kind: "powershell".into(),
+                            label: "Windows PowerShell".into(),
+                            command: "powershell.exe".into(),
+                            installed: true,
+                        },
+                        ShellChoice {
+                            kind: "pwsh".into(),
+                            label: "PowerShell 7".into(),
+                            command: "pwsh.exe".into(),
+                            installed: false,
+                        },
+                    ];
+                    view.selected = Some("powershell".into());
+                    view.open = true;
+                    cx.notify();
+                });
+            });
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                assert_eq!(
+                    window
+                        .within("shell-picker-shells")
+                        .find("shell-picker-powershell")
+                        .disabled(),
+                    None
+                );
+                assert_eq!(
+                    window
+                        .within("shell-picker-shells")
+                        .find("shell-picker-pwsh")
+                        .disabled(),
+                    Some(true)
+                );
+                window
+                    .within("shell-picker-shells")
+                    .click("shell-picker-pwsh", cx);
+            });
+            cx.update(|_, app| {
+                assert_eq!(
+                    root.read(app).selected.as_deref(),
+                    Some("powershell"),
+                    "a non-installed shell cannot be selected"
+                );
             });
         }
     );

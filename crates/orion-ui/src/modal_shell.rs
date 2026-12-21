@@ -24,6 +24,7 @@ pub struct ModalShell {
     max_height: f32,
     content: AnyElement,
     on_close: CloseCallback,
+    close_label: Option<SharedString>,
 }
 
 impl ModalShell {
@@ -47,7 +48,15 @@ impl ModalShell {
             max_height,
             content: content.into_any_element(),
             on_close: Rc::new(on_close),
+            close_label: None,
         }
+    }
+
+    /// The accessible name and tooltip of the header close control, for a
+    /// caller whose surface is more specific than "Close" (the default).
+    pub fn close_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.close_label = Some(label.into());
+        self
     }
 }
 
@@ -65,6 +74,7 @@ impl RenderOnce for ModalShell {
         let overlay_id = format!("{}-overlay", self.id);
         let panel_id = format!("{}-panel", self.id);
         let close_id = format!("{}-close", self.id);
+        let close_label = self.close_label.clone().unwrap_or_else(|| "Close".into());
         let overlay_selector = overlay_id.clone();
         let panel_selector = panel_id.clone();
 
@@ -97,11 +107,11 @@ impl RenderOnce for ModalShell {
                     .debug_selector(move || panel_selector.clone())
                     .flex()
                     .flex_col()
-                    .gap(px(10.0 * scale))
+                    .gap(px(theme.space_3()))
                     .w(px(width))
                     .max_h(px(self.max_height * scale))
                     .p_4()
-                    .rounded_lg()
+                    .rounded(px(theme.radius_control()))
                     .bg(theme.surface_panel)
                     .border_1()
                     .border_color(theme.border)
@@ -113,10 +123,10 @@ impl RenderOnce for ModalShell {
                             .justify_between()
                             .border_b_1()
                             .border_color(theme.border)
-                            .pb(px(8.0 * scale))
+                            .pb(px(theme.space_2()))
                             .child(
                                 div()
-                                    .text_size(px(14.0 * scale))
+                                    .text_size(px(theme.font_title()))
                                     .text_color(theme.text_strong)
                                     .child(self.title.clone()),
                             )
@@ -124,8 +134,8 @@ impl RenderOnce for ModalShell {
                                 Button::new(close_id.clone())
                                     .debug_selector(move || close_id.clone())
                                     .icon(IconName::X)
-                                    .tooltip("Close")
-                                    .accessibility_label("Close")
+                                    .tooltip(close_label.clone())
+                                    .accessibility_label(close_label)
                                     .w(px(TOUCH_TARGET_PX))
                                     .h(px(TOUCH_TARGET_PX))
                                     .min_h(px(TOUCH_TARGET_PX))

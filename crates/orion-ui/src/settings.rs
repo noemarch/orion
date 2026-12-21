@@ -10,12 +10,15 @@
 //! scope. The covered groups match the web defaults (dark, comfortable,
 //! `["alt"]`, alerts on, input alerts on, done alerts long).
 
+use crate::modal_shell::ModalShell;
 use crate::shell_model::{
     WindowGeometry, SIDEBAR_WIDTH_MAX_PX, SIDEBAR_WIDTH_MIN_PX, SIDEBAR_WIDTH_WIDE_PX,
 };
 use crate::theme::{Density, Theme, ThemeMode, TOUCH_TARGET_PX};
+use crate::widgets::{EmptyState, ListRow};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{FocusTrapElement, StyledExt};
+use gpui_kit::base::component_traits::Disableable;
+use gpui_kit::base::StyledExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::group_box::GroupBoxVariant;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -24,7 +27,7 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::Sizable;
 use gpui_kit::*;
-use gpui_kit::{div, px, Context, FocusHandle, KeyDownEvent, Render, Styled, Window};
+use gpui_kit::{div, px, Context, FocusHandle, Render, Styled, Window};
 use orion_core::runtime::Runtime;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -668,6 +671,87 @@ impl KeyBarExtras {
     }
 }
 
+/// One Whisper model the Voice page can download.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WhisperModel {
+    Tiny,
+    Base,
+}
+
+#[cfg(windows)]
+impl WhisperModel {
+    /// The model's name in copy; the row title names the model, the button
+    /// only says what pressing it does.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Tiny => "Tiny",
+            Self::Base => "Base",
+        }
+    }
+
+    async fn download(self) -> Result<(), String> {
+        match self {
+            Self::Tiny => download_whisper_model_tiny().await,
+            Self::Base => download_whisper_model_base().await,
+        }
+    }
+}
+
+/// A model download's state: idle, running, or the result that replaces the
+/// progress. A setting field cannot own state, so the bridge holds it.
+#[cfg(windows)]
+#[derive(Default, Clone, PartialEq, Eq)]
+enum ModelDownload {
+    #[default]
+    Idle,
+    Running,
+    Done,
+    Failed(String),
+}
+
+#[cfg(windows)]
+impl ModelDownload {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    /// The state or result line under the model's row title.
+    fn line(&self) -> String {
+        match self {
+            Self::Idle => "Not downloaded".to_string(),
+            Self::Running => "Downloading…".to_string(),
+            Self::Done => "Downloaded".to_string(),
+            Self::Failed(error) => format!("Download failed. {error}"),
+        }
+    }
+}
+
+/// The two downloads the Voice page offers, keyed by model.
+#[cfg(windows)]
+#[derive(Default)]
+struct ModelDownloads {
+    tiny: ModelDownload,
+    base: ModelDownload,
+}
+
+#[cfg(windows)]
+impl ModelDownloads {
+    fn get(&self, model: WhisperModel) -> &ModelDownload {
+        match model {
+            WhisperModel::Tiny => &self.tiny,
+            WhisperModel::Base => &self.base,
+        }
+    }
+
+    fn get_mut(&mut self, model: WhisperModel) -> &mut ModelDownload {
+        match model {
+            WhisperModel::Tiny => &mut self.tiny,
+            WhisperModel::Base => &mut self.base,
+        }
+    }
+}
+
 // SettingField callbacks only receive `&App`/`&mut App`, so the preferences
 // they read and write live in a global bridge rather than in the view entity.
 #[derive(Default)]
@@ -695,6 +779,9 @@ struct SettingsStore {
     pairing_code: Option<String>,
     /// The Devices page's status line (pairing code/expiry, revoke outcome).
     device_status: Option<String>,
+    /// The Voice page's model downloads, kept across frames.
+    #[cfg(windows)]
+    downloads: ModelDownloads,
 }
 
 /// The tier the Settings controls edit: the environment's settings, or the
@@ -763,6 +850,36 @@ pub(crate) fn voice_prefs(cx: &App) -> (bool, String) {
             )
         })
         .unwrap_or((false, String::new()))
+}
+
+/// The Voice page's model-path input. One keyed state is shared by the path
+/// row and its Choose file button, so the button can write the picked path
+/// back into the field the reader sees.
+fn voice_model_path_input(window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let state = window.use_keyed_state(
+        SharedString::from("settings-voice-model-path-input"),
+        cx,
+        |window, cx| {
+            let current = cx.global::<SettingsStore>().prefs.voice_model_path.clone();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(&current)
+                    .placeholder("Path to model file (ggml or GGUF)")
+            });
+            let subscription = cx.subscribe(
+                &input,
+                |_, input: Entity<InputState>, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.global_mut::<SettingsStore>().prefs.voice_model_path =
+                            input.read(cx).value().to_string();
+                        save_prefs(cx);
+                    }
+                },
+            );
+            (input, subscription)
+        },
+    );
+    state.read(cx).0.clone()
 }
 
 fn apply_theme(cx: &App) {
@@ -1014,6 +1131,10 @@ impl Render for SettingsModal {
         let panel_w = (760.0 * scale)
             .min(available - 32.0 * scale)
             .max(320.0 * scale);
+        // One keyed state, created here so the path row and the Choose file
+        // button share the same input: use_keyed_state keys on the call site,
+        // so two call sites would make two inputs.
+        let voice_model_input = voice_model_path_input(window, cx);
 
         let appearance_page = SettingPage::new("Appearance")
             .icon(IconName::Palette)
@@ -1115,80 +1236,68 @@ impl Render for SettingsModal {
                     ),
                     SettingItem::new(
                         "Model path",
-                        SettingField::<SharedString>::render(|_, window, cx| {
-                            let current =
-                                cx.global::<SettingsStore>().prefs.voice_model_path.clone();
-                            let state = window.use_keyed_state(
-                                SharedString::from("settings-voice-model-path-input"),
-                                cx,
-                                |window, cx| {
-                                    let input = cx.new(|cx| {
-                                        InputState::new(window, cx)
-                                            .default_value(&current)
-                                            .placeholder("Path to model file (ggml or GGUF)")
-                                    });
-                                    let subscription = cx.subscribe(
-                                        &input,
-                                        |_, input: Entity<InputState>, event: &InputEvent, cx| {
-                                            if matches!(event, InputEvent::Change) {
-                                                cx.global_mut::<SettingsStore>()
-                                                    .prefs
-                                                    .voice_model_path =
-                                                    input.read(cx).value().to_string();
-                                                save_prefs(cx);
-                                            }
-                                        },
-                                    );
-                                    (input, subscription)
-                                },
-                            );
-                            let (input, _) = state.read(cx);
-                            Input::new(input)
+                        SettingField::<SharedString>::render({
+                            let input = voice_model_input.clone();
+                            move |_, _window, _cx| Input::new(&input)
                         }),
                     ),
                     #[cfg(windows)]
                     SettingItem::new(
-                        "Choose file",
-                        SettingField::<SharedString>::render(|_, _, _cx| div()),
-                    ),
-                    #[cfg(windows)]
-                    SettingItem::new(
-                        "Download tiny",
-                        SettingField::<SharedString>::render(|_, _, _cx| {
-                            let button = Button::new("download-tiny")
-                                .label("Download tiny")
-                                .primary()
-                                .min_h(px(TOUCH_TARGET_PX))
-                                .min_w(px(TOUCH_TARGET_PX))
-                                .on_click(move |_, _, _cx| {
-                                    // Fire-and-forget download on button click
-                                    // Use std::thread to avoid lifetime issues
-                                    let _ = std::thread::spawn(move || {
-                                        let rt = tokio::runtime::Runtime::new().unwrap();
-                                        let _ = rt.block_on(download_whisper_model_tiny());
-                                    });
-                                });
-                            button.into_any_element()
+                        "Model file",
+                        SettingField::<SharedString>::render({
+                            let input = voice_model_input.clone();
+                            move |_, _window, _cx| {
+                                Button::new("settings-voice-model-file")
+                                    .secondary()
+                                    .label("Choose file…")
+                                    .min_h(px(TOUCH_TARGET_PX))
+                                    .min_w(px(TOUCH_TARGET_PX))
+                                    .on_click({
+                                        let input = input.clone();
+                                        move |_, window, cx| {
+                                            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                                                files: true,
+                                                directories: false,
+                                                multiple: false,
+                                                prompt: Some("Choose a Whisper model file".into()),
+                                            });
+                                            let input = input.clone();
+                                            window
+                                                .spawn(cx, async move |cx| {
+                                                    let Ok(Ok(Some(paths))) = receiver.await else {
+                                                        return;
+                                                    };
+                                                    let Some(path) = paths.first() else {
+                                                        return;
+                                                    };
+                                                    let path = path.display().to_string();
+                                                    let _ = cx.update(|window, cx| {
+                                                        {
+                                                            let store =
+                                                                cx.global_mut::<SettingsStore>();
+                                                            store.prefs.voice_model_path =
+                                                                path.clone();
+                                                        }
+                                                        save_prefs(cx);
+                                                        input.update(cx, |state, cx| {
+                                                            state.set_value(
+                                                                path.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    });
+                                                })
+                                                .detach();
+                                        }
+                                    })
+                            }
                         }),
                     ),
                     #[cfg(windows)]
-                    SettingItem::new(
-                        "Download base",
-                        SettingField::<SharedString>::render(|_, _, _cx| {
-                            let button = Button::new("download-base")
-                                .label("Download base")
-                                .primary()
-                                .min_h(px(TOUCH_TARGET_PX))
-                                .min_w(px(TOUCH_TARGET_PX))
-                                .on_click(move |_, _, _cx| {
-                                    let _ = std::thread::spawn(move || {
-                                        let rt = tokio::runtime::Runtime::new().unwrap();
-                                        let _ = rt.block_on(download_whisper_model_base());
-                                    });
-                                });
-                            button.into_any_element()
-                        }),
-                    ),
+                    download_setting(WhisperModel::Tiny, cx),
+                    #[cfg(windows)]
+                    download_setting(WhisperModel::Base, cx),
                 ]),
             ]);
 
@@ -1402,7 +1511,7 @@ impl Render for SettingsModal {
                 SettingItem::render(|_, _, _cx| {
                     let theme = Theme::current();
                     div()
-                        .text_size(px(12.0 * theme.density_scale()))
+                        .text_size(px(theme.font_ui_secondary()))
                         .text_color(theme.text_dim)
                         .child(about_text())
                 }),
@@ -1435,7 +1544,7 @@ impl Render for SettingsModal {
                     div()
                         .id("settings-update-status")
                         .debug_selector(|| "settings-update-status".to_string())
-                        .text_size(px(12.0 * theme.density_scale()))
+                        .text_size(px(theme.font_ui_secondary()))
                         .text_color(theme.text_dim)
                         .child(status)
                 }),
@@ -1490,7 +1599,7 @@ impl Render for SettingsModal {
             div()
                 .id("settings-device-pairing-code")
                 .debug_selector(|| "settings-device-pairing-code".to_string())
-                .text_size(px(12.0 * theme.density_scale()))
+                .text_size(px(theme.font_ui_secondary()))
                 .text_color(theme.text_dim)
                 .child(device_status.clone().unwrap_or_else(|| {
                     "Pairing codes last ten minutes and are exchanged once, on the device."
@@ -1500,15 +1609,17 @@ impl Render for SettingsModal {
         if device_rows.is_empty() {
             device_items.push(SettingItem::render(|_, _, _cx| {
                 let theme = Theme::current();
-                div()
+                EmptyState::new("No paired devices yet.", "")
                     .id("settings-devices-empty")
                     .debug_selector(|| "settings-devices-empty".to_string())
                     .min_h(px(TOUCH_TARGET_PX))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.0 * theme.density_scale()))
+                    .justify_center()
+                    .flex_none()
+                    .items_start()
+                    .text_left()
+                    .gap(px(theme.space_1()))
+                    .p(px(0.0))
                     .text_color(theme.text_dim)
-                    .child("No paired devices yet.")
             }));
         }
         // The kit's virtualized list measures items wider than the content
@@ -1591,14 +1702,12 @@ impl Render for SettingsModal {
                                 }),
                         );
                     }
-                    div()
-                        .id(SharedString::from(format!("settings-device-{id}")))
+                    ListRow::new(SharedString::from(format!("settings-device-{id}")))
                         .debug_selector(move || format!("settings-device-{id}"))
-                        .min_h(px(TOUCH_TARGET_PX))
-                        .w_full()
+                        // The setting item already owns the row inset; the
+                        // row only adds its height and trailing lane.
+                        .px(px(0.0))
                         .max_w(px(device_row_max_w))
-                        .h_flex()
-                        .items_center()
                         .justify_between()
                         .gap(px(12.0 * scale))
                         .child(
@@ -1609,7 +1718,7 @@ impl Render for SettingsModal {
                                 .gap(px(2.0 * scale))
                                 .child(
                                     div()
-                                        .text_size(px(12.0 * scale))
+                                        .text_size(px(theme.font_ui_secondary()))
                                         .text_color(theme.text_strong)
                                         .child(SharedString::from(format!(
                                             "{} · {}",
@@ -1618,7 +1727,7 @@ impl Render for SettingsModal {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0 * scale))
+                                        .text_size(px(theme.font_ui_caption()))
                                         .text_color(theme.text_dim)
                                         .child(device_detail_text(&device)),
                                 ),
@@ -1635,45 +1744,15 @@ impl Render for SettingsModal {
                 .title("Paired devices")
                 .items(device_items)]);
 
+        // The modal chrome (scrim, panel, header, close) is ModalShell's; this
+        // body is what it frames: the scope row and the settings pages.
         let body = div()
-            .id("settings-panel")
-            .debug_selector(|| "settings-panel".to_string())
             .v_flex()
             .gap(px(12.0 * scale))
-            .w(px(panel_w))
+            .w_full()
+            // The pages keep the height they had inside the old fixed panel;
+            // ModalShell caps the frame and scrolls whatever overflows.
             .h(px(600.0 * scale))
-            .p_4()
-            .rounded_lg()
-            .bg(theme.surface_panel)
-            .border_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(14.0 * scale))
-                            .text_color(theme.text_strong)
-                            .child("Settings"),
-                    )
-                    .child(
-                        Button::new("settings-close")
-                            .icon(IconName::X)
-                            .tooltip("Close")
-                            .accessibility_label("Close settings")
-                            .debug_selector(|| "settings-close".to_string())
-                            .w(px(TOUCH_TARGET_PX))
-                            .h(px(TOUCH_TARGET_PX))
-                            .min_h(px(TOUCH_TARGET_PX))
-                            .min_w(px(TOUCH_TARGET_PX))
-                            .text()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close(window, cx);
-                            })),
-                    ),
-            )
             .child(
                 div()
                     .id("settings-scope-row")
@@ -1682,7 +1761,7 @@ impl Render for SettingsModal {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.0 * scale))
+                            .text_size(px(theme.font_ui_caption()))
                             .text_color(theme.text_dim)
                             .child("Applying settings for"),
                     )
@@ -1725,39 +1804,104 @@ impl Render for SettingsModal {
             self.focus_handle.focus(window, cx);
         }
 
-        div()
-            .id("settings-overlay")
-            .track_focus(&self.focus_handle)
-            .focus_trap("settings-modal", &self.focus_handle)
-            .absolute()
-            .inset_0()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" {
-                    this.close(window, cx);
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .id("settings-scrim")
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.scrim),
-            )
-            .child(
-                div()
-                    .id("settings-centered")
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(body),
-            )
+        let view = cx.entity();
+        let close = move |window: &mut Window, cx: &mut App| {
+            view.update(cx, |this, cx| {
+                this.close(window, cx);
+                cx.notify();
+            });
+        };
+
+        ModalShell::new(
+            "settings",
+            "Settings",
+            &self.focus_handle,
+            self.opener_focus.clone(),
+            760.0,
+            600.0,
+            body,
+            close,
+        )
+        .close_label("Close settings")
     }
 }
+
+/// One model's download row: a secondary button that reports its own
+/// progress, and a description line carrying the state or the result.
 #[cfg(windows)]
-#[allow(dead_code)]
+fn download_setting(model: WhisperModel, cx: &App) -> SettingItem {
+    let status = cx.global::<SettingsStore>().downloads.get(model).clone();
+    let running = status.is_running();
+    let button_id = match model {
+        WhisperModel::Tiny => "download-tiny",
+        WhisperModel::Base => "download-base",
+    };
+    SettingItem::new(
+        format!("{} model", model.label()),
+        SettingField::<SharedString>::render(move |_, _window, _cx| {
+            Button::new(button_id)
+                .label("Download")
+                .secondary()
+                .loading(running)
+                .disabled(running)
+                .min_h(px(TOUCH_TARGET_PX))
+                .min_w(px(TOUCH_TARGET_PX))
+                .on_click(move |_, window, cx| start_model_download(model, window, cx))
+        }),
+    )
+    .description(status.line())
+}
+
+/// Start one model download off the frame thread. The thread owns the tokio
+/// runtime the HTTP client needs; the foreground task waits on its channel so
+/// the row can show progress and then the result.
+#[cfg(windows)]
+fn start_model_download(model: WhisperModel, window: &mut Window, cx: &mut App) {
+    if cx
+        .global::<SettingsStore>()
+        .downloads
+        .get(model)
+        .is_running()
+    {
+        return;
+    }
+    *cx.global_mut::<SettingsStore>().downloads.get_mut(model) = ModelDownload::Running;
+    notify_settings(cx);
+    let (sender, receiver) = flume::unbounded();
+    std::thread::spawn(move || {
+        let result = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime.block_on(model.download()),
+            Err(error) => Err(format!("The download could not start: {error}")),
+        };
+        let _ = sender.send(result);
+    });
+    window
+        .spawn(cx, async move |cx| {
+            let result = receiver
+                .recv_async()
+                .await
+                .unwrap_or_else(|_| Err("The download stopped before it finished.".to_string()));
+            let _ = cx.update(|_window, cx| {
+                *cx.global_mut::<SettingsStore>().downloads.get_mut(model) = match result {
+                    Ok(()) => ModelDownload::Done,
+                    Err(error) => ModelDownload::Failed(error),
+                };
+                notify_settings(cx);
+            });
+        })
+        .detach();
+}
+
+/// Repaint the settings modal after a bridge field changed.
+#[cfg(windows)]
+fn notify_settings(cx: &mut App) {
+    let view_id = cx.global::<SettingsStore>().view_id;
+    if let Some(view_id) = view_id {
+        cx.notify(view_id);
+    }
+}
+
+#[cfg(windows)]
 async fn download_whisper_model_tiny() -> Result<(), String> {
     download_whisper_model(
         crate::voice::TINY_MODEL_NAME,
@@ -1769,7 +1913,6 @@ async fn download_whisper_model_tiny() -> Result<(), String> {
 }
 
 #[cfg(windows)]
-#[allow(dead_code)]
 async fn download_whisper_model_base() -> Result<(), String> {
     download_whisper_model(
         crate::voice::BASE_MODEL_NAME,
@@ -2588,6 +2731,18 @@ mod tests {
         store.forget_device("d1");
         assert!(store.devices.is_empty());
         assert_eq!(store.revoke_armed, None);
+    }
+
+    #[cfg(windows)]
+    #[::core::prelude::v1::test]
+    fn model_download_lines_name_the_state_and_result() {
+        assert_eq!(ModelDownload::default().line(), "Not downloaded");
+        assert_eq!(ModelDownload::Running.line(), "Downloading…");
+        assert_eq!(ModelDownload::Done.line(), "Downloaded");
+        assert_eq!(
+            ModelDownload::Failed("No connection.".into()).line(),
+            "Download failed. No connection."
+        );
     }
 
     #[::core::prelude::v1::test]

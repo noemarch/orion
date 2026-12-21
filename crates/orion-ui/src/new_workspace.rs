@@ -9,6 +9,7 @@
 use serde_json::Value;
 
 use crate::theme::Theme;
+use crate::widgets::FormField;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::base::StyledExt;
@@ -612,7 +613,7 @@ impl Render for NewWorkspaceModal {
                             .pb(px(8.0 * scale))
                             .child(
                                 div()
-                                    .text_size(px(11.0 * scale))
+                                    .text_size(px(theme.font_ui_caption()))
                                     .text_color(theme.text_dim)
                                     .child("Projects"),
                             )
@@ -636,13 +637,13 @@ impl Render for NewWorkspaceModal {
                         .pb(px(8.0 * scale))
                         .child(
                             div()
-                                .text_size(px(11.0 * scale))
+                                .text_size(px(theme.font_ui_caption()))
                                 .text_color(theme.text_dim)
                                 .child("Folder"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0 * scale))
+                                .text_size(px(theme.font_ui_caption()))
                                 .text_color(theme.text_dim)
                                 .child(cwd.clone()),
                         )
@@ -688,7 +689,7 @@ impl Render for NewWorkspaceModal {
                         .gap(px(8.0 * scale))
                         .child(
                             div()
-                                .text_size(px(11.0 * scale))
+                                .text_size(px(theme.font_ui_caption()))
                                 .text_color(theme.text_dim)
                                 .child("Agent"),
                         )
@@ -718,7 +719,7 @@ impl Render for NewWorkspaceModal {
                         .gap(px(8.0 * scale))
                         .child(
                             div()
-                                .text_size(px(11.0 * scale))
+                                .text_size(px(theme.font_ui_caption()))
                                 .text_color(theme.text_dim)
                                 .child("Worktree"),
                         )
@@ -748,13 +749,15 @@ impl Render for NewWorkspaceModal {
                                 div()
                                     .id("new-workspace-branch")
                                     .debug_selector(|| "new-workspace-branch".to_string())
-                                    .child(Input::new(input).w_full()),
+                                    .child(
+                                        FormField::label("").control(Input::new(input).w_full()),
+                                    ),
                             )
                         })
                         .when(mode == WorktreeMode::Existing, |el| {
                             el.child(
                                 div()
-                                    .text_size(px(11.0 * scale))
+                                    .text_size(px(theme.font_ui_caption()))
                                     .text_color(theme.text_dim)
                                     .child(branch_hint),
                             )
@@ -790,7 +793,7 @@ impl Render for NewWorkspaceModal {
                         )
                         .child(
                             Button::new("new-workspace-create")
-                                .label("Open thread")
+                                .label("Create thread")
                                 .primary()
                                 .disabled(!can_create)
                                 .on_click(cx.listener(|this, _, _, cx| {
