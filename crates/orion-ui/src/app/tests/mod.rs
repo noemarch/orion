@@ -27,6 +27,9 @@ pub(crate) struct ShellFixture {
     /// The `settings` object `GET /api/preferences` answers with, so a shell
     /// opened around the fixture reads chosen preferences rather than disk.
     settings: Value,
+    /// The one live pane handle this fixture exposes, when a caller asks one
+    /// to attach. Default `None` keeps the shell's placeholder views.
+    pane: Option<Arc<dyn PaneHandle>>,
 }
 
 impl ShellFixture {
@@ -39,6 +42,7 @@ impl ShellFixture {
             git_status: git_status_payload(json!([])),
             calls: Arc::new(Mutex::new(Vec::new())),
             settings: json!({}),
+            pane: None,
         }
     }
 
@@ -46,6 +50,24 @@ impl ShellFixture {
     /// `settings` object.
     pub(crate) fn with_settings(mut self, settings: Value) -> Self {
         self.settings = settings;
+        self
+    }
+
+    /// Answer `GET /api/session` with `snapshot`.
+    pub(crate) fn with_snapshot(mut self, snapshot: Value) -> Self {
+        self.snapshot = snapshot;
+        self
+    }
+
+    /// Answer `GET /api/pane/conversation` with `conversation`.
+    pub(crate) fn with_conversation(mut self, conversation: Value) -> Self {
+        self.conversation = conversation;
+        self
+    }
+
+    /// Expose a live pane handle for `pane_id`, so the shell attaches it.
+    pub(crate) fn with_attached_pane(mut self, pane_id: &str) -> Self {
+        self.pane = Some(Arc::new(FixturePane::new(pane_id)));
         self
     }
 }
@@ -78,8 +100,11 @@ impl Runtime for ShellFixture {
         (200, Value::Null)
     }
 
-    fn pane_by_id(&self, _pane_id: &str) -> Option<Arc<dyn PaneHandle>> {
-        None
+    fn pane_by_id(&self, pane_id: &str) -> Option<Arc<dyn PaneHandle>> {
+        self.pane
+            .as_ref()
+            .filter(|pane| pane.id() == pane_id)
+            .map(Arc::clone)
     }
 
     fn connect(&self, _sink: FrameSink) -> String {
@@ -214,6 +239,133 @@ fn tool_conversation() -> Value {
             }],
         }],
     })
+}
+
+/// A transcript with the three shapes a populated chat shows: the reader's
+/// prompt, the agent's prose answer, and a tool call. Text and stamps are
+/// fixed, so the capture repeats exactly.
+pub(crate) fn populated_conversation() -> Value {
+    json!({
+        "source": "claude-transcript",
+        "history_id": "fixture-history",
+        "turns": [
+            {
+                "role": "user", "ts": "2026-11-27T00:00:00Z",
+                "parts": [{
+                    "kind": "text",
+                    "text": "Add a regression test for the session restore path.",
+                }],
+            },
+            {
+                "role": "assistant", "ts": "2026-11-27T00:00:04Z",
+                "end_ts": "2026-11-27T00:00:12Z",
+                "parts": [
+                    {
+                        "kind": "text",
+                        "text": "Restore is covered already; I added the missing focused-pane assertion.",
+                    },
+                    {
+                        "kind": "tool", "name": "Read",
+                        "summary": "Read: C:/work/orion/crates/orion-ui/src/app/lifecycle.rs",
+                        "input": "{\"file_path\":\"C:/work/orion/crates/orion-ui/src/app/lifecycle.rs\"}",
+                        "output": "    let snapshot = engine.snapshot_value();\n",
+                        "error": false,
+                    },
+                ],
+            },
+        ],
+        "sent": [],
+    })
+}
+
+/// The shell snapshot with no pane start times: the sidebar and the chat both
+/// print an elapsed label from `started_at` against the wall clock, and a
+/// capture that changed every hour would not be comparable with the last one.
+/// A pane that never reported a start is a real state the views already say
+/// plainly ("Work time unavailable", no session suffix).
+pub(crate) fn timeless_shell_snapshot() -> Value {
+    let mut snapshot = shell_snapshot();
+    for pane in snapshot["panes"].as_array_mut().expect("panes") {
+        if let Some(pane) = pane.as_object_mut() {
+            pane.remove("started_at");
+        }
+    }
+    snapshot
+}
+
+/// The fixture's live pane handle: a pane with no process behind it that
+/// accepts an attach and never delivers output.
+///
+/// The shell's own tests each keep a private fake (the split's pane in
+/// `app/tests/terminal.rs`, the diff's in `source_control.rs`), so this one
+/// stays minimal: the id the runtime looks it up by, a cwd for the file tree,
+/// and a status. A populated capture needs the attach to succeed and nothing
+/// more; a sink that never sends keeps the PTY pump waiting quietly instead of
+/// feeding the grid frames a headless capture could not reproduce.
+struct FixturePane {
+    id: String,
+    cwd: std::path::PathBuf,
+}
+
+impl FixturePane {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            cwd: std::path::PathBuf::from("C:/work/orion"),
+        }
+    }
+}
+
+impl PaneHandle for FixturePane {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn cwd(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
+    fn write(&self, _data: &str) -> orion_core::Result<()> {
+        Ok(())
+    }
+
+    fn keys(&self, _keys: &[String]) -> orion_core::Result<()> {
+        Ok(())
+    }
+
+    fn interrupt(&self) -> orion_core::Result<()> {
+        Ok(())
+    }
+
+    fn resize(&self, _cols: u16, _rows: u16) -> orion_core::Result<()> {
+        Ok(())
+    }
+
+    fn clear(&self) {}
+
+    fn status(&self) -> orion_core::protocol::AgentStatus {
+        orion_core::protocol::AgentStatus::Working
+    }
+
+    fn prompt(&self) -> Option<orion_core::prompt::DetectedPrompt> {
+        None
+    }
+
+    fn attach(
+        &self,
+        _connection: &str,
+        _sink: FrameSink,
+        _role: orion_core::engine::pane::Role,
+        _cols: u16,
+        _rows: u16,
+        _keep_size: bool,
+    ) -> orion_core::Result<()> {
+        Ok(())
+    }
+
+    fn detach(&self, _connection: &str) {}
+
+    fn detach_all(&self, _connection: &str) {}
 }
 
 fn git_status_payload(entries: Value) -> Value {

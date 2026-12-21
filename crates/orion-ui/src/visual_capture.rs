@@ -60,6 +60,12 @@
 //!   constructed around the shell tests' fake runtime with preferences pinned
 //!   to the capture theme, so no daemon is started and nothing is read from
 //!   disk.
+//! - `app-window-populated`: the same app and fixture, but with one pane
+//!   attached and a transcript holding the reader's prompt, the agent's prose
+//!   and a tool call, so the real chat view draws turns instead of its loading
+//!   placeholder. Its snapshot carries no pane start times: both the sidebar
+//!   and the chat print an elapsed label against the wall clock, and a capture
+//!   that changed every hour would not compare with the last one.
 //!
 //! ```text
 //! cargo test -p orion-ui --lib visual_capture -- --nocapture
@@ -72,7 +78,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::app::tests::ShellFixture;
+use crate::app::tests::{populated_conversation, timeless_shell_snapshot, ShellFixture};
 use crate::app::OrionApp;
 use crate::settings::Preferences;
 use crate::shell_model::{panel_row_chrome, reference_layout_in};
@@ -982,6 +988,11 @@ fn assert_pair(dark: &Capture, light: &Capture) {
 /// the session snapshot, machines, transcript and git status, with
 /// `GET /api/preferences` answering the pinned capture preferences.
 fn app_runtime(mode: ThemeMode) -> Arc<dyn Runtime> {
+    Arc::new(capture_fixture(mode))
+}
+
+/// The fixture every app capture starts from, with the capture theme pinned.
+fn capture_fixture(mode: ThemeMode) -> ShellFixture {
     let prefs = Preferences {
         theme: mode,
         ..Preferences::default()
@@ -995,7 +1006,20 @@ fn app_runtime(mode: ThemeMode) -> Arc<dyn Runtime> {
         prefs.ui_font_size, None,
         "the app capture pins no body-size override"
     );
-    Arc::new(ShellFixture::new().with_settings(prefs.settings_value()))
+    ShellFixture::new().with_settings(prefs.settings_value())
+}
+
+/// The runtime of the populated app capture: the same fixture, with one pane
+/// attached and a transcript holding a prompt, prose and a tool call. Without
+/// a live pane the shell keeps its placeholder views; with one, the real chat
+/// view fetches the transcript and draws turns.
+fn populated_app_runtime(mode: ThemeMode) -> Arc<dyn Runtime> {
+    Arc::new(
+        capture_fixture(mode)
+            .with_snapshot(timeless_shell_snapshot())
+            .with_conversation(populated_conversation())
+            .with_attached_pane("p1"),
+    )
 }
 
 /// Captures the real [`OrionApp`] opened around the fake runtime in `mode`
@@ -1006,6 +1030,15 @@ fn app_runtime(mode: ThemeMode) -> Arc<dyn Runtime> {
 fn capture_app(mode: ThemeMode, name: &str) -> Capture {
     capture_with(mode, name, APP, move |window, cx| {
         let runtime = app_runtime(mode);
+        cx.new(|cx| OrionApp::with_test_runtime(window, cx, runtime, None))
+    })
+}
+
+/// As [`capture_app`], around the populated fixture: one attached pane whose
+/// transcript the real chat view draws.
+fn capture_populated_app(mode: ThemeMode, name: &str) -> Capture {
+    capture_with(mode, name, APP, move |window, cx| {
+        let runtime = populated_app_runtime(mode);
         cx.new(|cx| OrionApp::with_test_runtime(window, cx, runtime, None))
     })
 }
@@ -1032,5 +1065,9 @@ fn every_scene_renders_in_both_themes() {
 
     let dark = capture_app(ThemeMode::Dark, "app-window");
     let light = capture_app(ThemeMode::Light, "app-window");
+    assert_pair(&dark, &light);
+
+    let dark = capture_populated_app(ThemeMode::Dark, "app-window-populated");
+    let light = capture_populated_app(ThemeMode::Light, "app-window-populated");
     assert_pair(&dark, &light);
 }
