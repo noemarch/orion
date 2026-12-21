@@ -1,51 +1,64 @@
 # Orion Design System
 
-> **Status: mixed - web-era archive with one enforced section.** This document was written for
-> the retired React web client. The only current, machine-checked part is the generated theme
-> table in §2, between the `BEGIN GENERATED THEMES` and `END GENERATED THEMES` markers:
-> `crates/orion-ui/src/theme.rs` parses it and fails the build when a token drifts. Everything
-> else - `.tsx`/`.css` components, xterm.js, HeroUI, browser behavior - is a visual-language
-> archive that the GPUI shell cites for intent only. For the app as it is, read
-> `docs/architecture.md`; for the live tokens, read `crates/orion-ui/src/theme.rs`.
+> **Status: current for the native GPUI shell.** Orion has no web client: the desktop app is
+> `crates/orion-ui`, a native GPUI shell over `orion-core` built on gpui-kit, with no WebView and
+> no JavaScript (`docs/adr/desktop-shell-ownership.md`). Live token values are
+> `crates/orion-ui/src/theme.rs`; only the table in §4 is machine-checked against them. For the
+> app as it is, read `docs/architecture.md`.
 
-## 1. Atmosphere & Identity
+## 1. How to use this document
 
-Orca Neutral: chat surface first, operations console second. Tokens in `theme.rs` (§2 mirrors
-them; drift tests fail on disagreement): near-black ground, flat gray panels, porcelain text in
-dark; derived paper in light. No chrome accent — primary near-white on near-black (inverted in
-light), focus/selection/cursor neutral grays. Only saturated colors are agent states (Working
-neutral-white pulse, Needs input amber, Done green, Error ruby, Idle faint gray, never green),
-always with the state word in text/accessible name. User turns are neutral raised cards; dark
-default, light same hierarchy, density scales without changing architecture (§§3–4).
+- Authority order: `theme.rs` > this document > gpui-kit defaults. When they disagree `theme.rs` wins, and this document is corrected in the same commit.
+- Only §4's generated table (the marked block) is machine-checked: `native_tokens_match_the_design_table` in `theme.rs` parses it and fails the build when a token drifts.
+- A restyle PR updates `theme.rs`, the generated table, and any prose it invalidates in the same commit.
+- Must is a correctness constraint, Should is the default that needs a reason to override, May is an option.
+- For anything not stated here, the gpui-kit Design Guides are normative; this document narrows them for Orion and never contradicts them.
 
-Layout: sidebar grid (projects→threads, workspaces→panes; leading mark/title/trailing state;
-neutral hover/selection, no colored rail; rail = mark+dot at narrow widths) under one full-width
-titlebar (P2: Search under app header, gear/help bottom-left); right column = focused agent's
-panel (Transcript default, cycle-click Source Control/Review, P4); bottom status bar alone
-carries counts — working/hosts/panes left, branch/usage right, version last (§§4–5).
+## 2. Product thesis & task model
 
-Messages say only what's needed now: actionable — one sentence + its control; waiting — one
-muted phrase, one place, never repeated; causes/internals folded (Details) or shown only when
-they apply, a known cause as the sentence; one situation, one message, one place. Resting screen
-calm: destructive controls neutral until they confirm.
+Orion is an agent orchestrator console: it runs AI agent CLIs in real PTYs and lets one person
+watch, steer, and review them across projects. Its value is many agents' state made legible,
+plus a fast path into the one that needs attention.
 
-## 2. Colors
+`Project → Thread → Workspace → Pane → Agent.` A **project** is a repository root on disk; a
+**thread** is a conversation in it; a **workspace** is an isolated checkout (worktree) where
+panes live; a **pane** is one PTY surface (an agent pane, a user-invoked shell terminal, or a
+split); an **agent** is the CLI process in an agent pane, with a session state.
 
-### Palette
+- Sidebar: find and switch project, thread, workspace, pane; read agent state at a glance.
+- Transcript: read what the agent did, answer prompts, send the next message.
+- Terminal lens: inspect the focused pane's live PTY.
+- Right column: review and stage changes (Source Control, Review), read files.
+- Status bar: counts, branch, connection, version.
 
-All colors are authored in `crates/orion-ui/src/theme.rs` as three lockstep token groups over one
-neutral ramp (see Token groups): legacy (`surface_base`…, `accent`, `status_*`), Herd-reference
-(`surface_canvas`…, `diff_*`, badges, chips), `restyle_*` (the shell's paint). Change a value in
-all shared groups or seams mismatch. Dark core ramp: ground `#0a0a0b`, panel `#131315`, elevated
-`#1c1c1f`, border `#26262a`, text `#ececec`/`#a1a1aa`/`#71717a` (full ramp in table); light is
-its derived counterpart (paper `#fafafa`, ink `#18181b`). No saturated chrome accent: primary
-near-white on near-black (inverted in light), focus ring `#d4d4d8`, selection/cursor neutral.
-Saturated color is agent status only — Working neutral-white, Needs input amber `#e5b84b`, Done
-green `#3fb950`, Error ruby `#f85149`, Idle faint `#71717a` — always with its word, never alone.
+Must stay immediately reachable: the focused pane's composer, every running agent's state,
+Search, the focused pane's Terminal lens, and Escape to dismiss the top layer.
 
-The table between the markers is mirrored value-for-value: the drift tests in theme.rs
-(`cargo test -p orion-ui --lib theme`) parse it and fail when code and table disagree. Change a
-value in theme.rs and in the table together, never one alone.
+## 3. Identity: Orca Neutral
+
+Orca Neutral is quiet, keyboard-first, and content-first. Dark is the default: near-black
+ground, flat gray panels, porcelain text; light is the derived paper counterpart with the same
+hierarchy. No chrome accent hue exists: primary actions are near-white on near-black (inverted
+in light), and focus rings, selection fills, and the cursor are neutral grays. Saturated color
+is reserved for agent state (RUN / INPUT / DONE / ERROR), never decoration, and color never
+carries state alone: the state word stays in text and in the accessible name.
+
+## 4. Tokens (generated)
+
+All color is authored in `crates/orion-ui/src/theme.rs` as three lockstep token groups over one
+neutral ramp: legacy (`--bg`…, accent, status, syntax, terminal), Herd-reference
+(`--surface-canvas`…, diff, composer, chips, badges), and `restyle_*` (the shell's actual paint).
+The groups must agree on shared roles (ground, panel, elevated, border, text); retuning one
+alone mismatches seams. A future cleanup Should collapse the three into one Orion group; until
+then every shared value is changed in all of them at once.
+
+No raw color outside `theme.rs`: views read `cx.theme()` semantic tokens or `Theme::current()`.
+Hex, `rgb`, and `rgba` literals belong only in the theme module, or in audited raster data whose
+color is the data (`--pdf-page`). Tints are named tokens at a fixed alpha, never ad hoc
+translucency at a call site.
+
+The table below is mirrored value-for-value. Change a value in `theme.rs` and in the table
+together, never one alone.
 
 <!-- BEGIN GENERATED THEMES -->
 | Role | Token | Dark | Light |
@@ -166,314 +179,123 @@ Normal and bright slots may share a colour to preserve the palette while keeping
 | 15 | `brightWhite` | `#0d0d0d` | `#111111` | `#0d0d0d` | `#4c4f69` | `#4c4f69` | `#3760bf` | `#3c3836` | `#383a42` | `#556a72` | `#545464` | `#464261` |
 <!-- END GENERATED THEMES -->
 
-### Terminal and syntax
+Terminal surfaces are the `--term-*` rows. ANSI-256 in `theme.rs` is the standard palette and is
+theme-independent: programs color their own cells and those colors are drawn as sent, while the
+cursor and selection stay neutral. The light ANSI columns above keep every color at 4.5:1 or
+better on their row's `--term-bg`; dark rows use the palette defaults.
 
-Terminal surfaces (`--term-*`) are table rows; ANSI‑256 in theme.rs is the standard xterm palette,
-theme-independent. Programs color their own cells (box/block glyphs, dim text, TUI accents) drawn
-as sent; cursor/selection stay neutral. Overlays: scrim plain black alpha, menus/popovers on
-elevated ground with hairline, no blur/glass (§7). Code (chat/diff/files) uses `--syntax-*`
-(keyword/string/number/type/variable/meta) readable on panel/elevated; diff add/del use own
-text+fill tokens on tinted washes, hunk strips on elevated — `+`/`-` and words, never color
-alone. `--pdf-page` `#ffffff` both modes: paper, not UI, never tinted. Partial file views say so
-in words+icon beside the meta line (`--notice`); unpreviewable/opening/loading states are one
-plain sentence, never blank; line numbers quieter than code.
+Code in the transcript, diffs, and file reader uses `--syntax-*`, readable on panel and elevated
+ground. Diffs use their own add/del text and fill tokens on tinted washes with hunk strips on
+elevated ground; `+` / `-` signs and words always accompany color. `--pdf-page` is `#ffffff` in
+both modes: paper, not UI, never tinted. Overlays use a plain black scrim; menus and popovers sit
+on elevated ground with a hairline; no blur or glass.
 
-Rules: tints are named tokens/`tint` helper, no ad hoc translucent state colors; theme preference
-(`dark`/`light`/`system`) resolves in theme.rs/settings, no `data-theme`/stylesheet variables.
+## 5. Typography & density
 
-### Token groups
+- Sizes are `Theme` accessors × `density_scale()` × `ui_scale()`, never literals at a call site: body 14 comfortable / 13 compact (or the Interface font size, 11–20), prose 15/14, code 13/12, headings 18/16 or 17/15 with h3 and below as prose, UI body 13, secondary 12, caption 11, titles 14/15, mono 12.5.
+- Line height: prose 1.65 (`CHAT_LINE_HEIGHT`), mono and details 1.5 × density, inline code 0.87em of its line; titles are tight by size step.
+- Faces: the platform sans for interface and prose; monospace only where it carries meaning (inline code, code blocks, tool input/output, diffs, `$` commands, the terminal grid), with the user's terminal families first in a sanitized, capped stack (`terminal_font.rs`).
+- Density tiers: comfortable for sparse decisions and onboarding, standard for chrome, compact for toolbars, menus, and repeated data, extra compact only for exceptional utilities. Orion ships comfortable and compact as one interface setting, never per control; density changes scale, never information architecture, row order, or panels, and never shrinks the 44px touch target.
+- rem rule: layout Must use rem helpers (`p_2`, `gap_3`, `text_sm`, `size_4`) or Orion's density accessors (`space_*`, `radius_*`), never `px()`. `px()` is only for audited physical constants: touch target, icon size, sidebar row heights, status-bar height, terminal cell metrics, hairlines, window insets, and bitmap dimensions.
 
-Three generations over one ramp, same edit in `theme.rs`: Legacy (`surface_*`, `accent`,
-`status_*`, `syntax_*`, terminal — base ramp/focus/status; analytic readers, kit sync
-`sync_gpui_kit`); Herd-reference (`surface_canvas`…, `diff_*`, `composer_*`, chips/badges —
-diff/composer/tab surfaces; sidebar/diffs/composer/status bar); `restyle_*` (window/panel/prompt/
-code — shell's actual paint; chrome/chat/tool rows). Groups must agree on shared roles
-(ground/panel/elevated/border/text) — retuning one alone mismatched seams before P1; drift +
-per-group pinned tests catch it. Status tints derive from hue at fixed alpha, never re-picked
-per component; scrim plain black alpha; selection neutral, never accent wash.
+## 6. Spacing, radii, alignment
 
-## 3. Typography
+- Spacing is a 4px base on `Theme`: `space_1`…`space_5` = 4/8/12/16/24 × density, `panel_gap` 8, `panel_padding` 16. Choose by relationship: 2 optical correction, 4 parts of one control, 8 related controls, 12 one content group, 16 separate groups, 24 separate sections, 32 a region boundary. Inside before outside; equal gaps mean equal relationships; never double padding.
+- Radii: `--radius-sm` 6 (chips, inner controls), `radius_control()` 8 (buttons, inputs, menus), `radius_card()` 10 (cards, prompt blocks, tool rows), `radius_panel()` 12 (panels, columns, popovers). Nested surfaces are concentric: inner ≈ max(0, outer − gap), snapped to the nearest tier; a rounded parent clips or re-rounds its children, and an outward focus ring survives the clip.
+- Physical sizes do not scale with density; the shared constants are in the table below. Sidebar rows are 48 (pane) / 30 (header), status bar 24.
 
-### Scale
+| Token | Default | Compact | Where |
+|-------|---------|---------|-------|
+| `--icon-size` | `18px` | `18px` | control icons, scaled by interface size |
+| `--mark-size` | `22px` | `22px` | brand mark |
+| `--avatar-size` | `32px` | `26px` | agent avatar |
+| `--dot-size` | `7px` | `7px` | agent state dot |
+| `--touch-target` | `44px` | `44px` | minimum hit target |
+- Alignment is structural. Peers attach to shared spines: the sidebar uses one leading mark slot, one title edge, one trailing state lane; transcript rows share gutter and author columns; the right column shares file and status lanes; the status bar's left and right groups sit on one center line. Intended-equal edges and gaps Must be equal to the rendered pixel, fixed at their common owner, never with a raw offset; a deviation must state hierarchy.
 
-Sizes are functions on `Theme` in `crates/orion-ui/src/theme.rs`, scaled by density
-(comfortable `1.0`, compact `0.85`) and by the interface size factor: Settings → Interface font
-size (`uiFontSize`, 11–20px) replaces the density body size (14 comfortable / 13 compact), and
-`ui_scale()` is chosen ÷ density, so every size below follows it. Nothing is a CSS `calc()` —
-the GPUI shell multiplies in code.
+## 7. Shell layout
 
-| Theme accessor | Comfortable | Compact | Typical use |
-|----------------|-------------|---------|-------------|
-| `text_size()` | 14px | 13px | Body text, controls |
-| `font_ui_body()` | 13px | scaled | Composer text, row titles |
-| `font_ui_secondary()` | 12px | scaled | Meta lines, counts, status bar |
-| `chat_prose_size()` | 15px | 14px | Chat prose, the user's prompt card |
-| `chat_code_size()` | 13px | 12px | Code blocks, tool rows, diffs |
-| `chat_heading_size(1)` | 18px | 17px | Markdown h1 |
-| `chat_heading_size(2)` | 16px | 15px | Markdown h2 (h3 and below read as prose) |
-| `font_title()` / `font_title_lg()` | 14px / 15px | scaled | Header and panel titles |
-| `font_mono()` | 12.5px | scaled | Mono details at `--lh-code`-like leading |
+- The window is a column: a 32px titlebar (sidebar toggle, drag title, OS window controls on the right), the panel row (sidebar, conversation, right column), and a full-width 24px status bar.
+- Defaults in `shell_model.rs`: sidebar 300 (264 in the classic two-column layout), conversation 670, right column taking the surplus with a 320 floor. Below a 1200px window the right column collapses and its width goes to the conversation; an open split or a focused shell terminal hides it the same way.
+- The right column cycles Transcript → Source Control → Review from its header button; a source-control row click jumps it to Review so the diff is visible.
+- The sidebar is resizable with a persisted, clamped width; below the rail breakpoint it becomes an icon rail of marks and state dots, words clipped but never removed, so every control keeps the name a reader hears.
+- The terminal stack is one live surface behind the Chat/Terminal lenses: switching lenses never opens a second connection, and the touch key bar rides with the terminal without dismissing the soft keyboard.
+- Only the region whose content overflows scrolls, each on the shared thin scrollbar; code rows keep their own horizontal overflow inside the row. A notice (a refused route, a failed lifecycle command) is one plain line under a hairline inside its column, never a toast across the window or a second copy of a message already on screen.
 
-### Faces
+## 8. Component inventory
 
-- UI and chat prose use the platform sans the GPUI text system resolves by default; no family is
-  pinned for prose. The mono override was removed from the chat turn container in P1 — prose and
-  the composer read in sans.
-- JetBrains Mono stays pinned where monospace carries meaning: inline code spans, fenced code
-  blocks, tool input/output rows, diffs, command lines prefixed `$`, and the terminal itself
-  (its stack lives in `crates/orion-ui/src/terminal_font.rs`, sanitized and capped, with the
-  user's configured family names first).
-- Chat reading: prose sits on `CHAT_LINE_HEIGHT` (1.65); inline code is `0.87em` of its line
-  (`CHAT_INLINE_CODE_RATIO`); `strong` is semibold in the strong text token; a code block is the
-  code size on its own panel; headings follow the table above. Work heads, tool rows and meta
-  lines keep their smaller sizes.
+- **Button / icon button** → kit `Button` + `ButtonVariants`. Variants by meaning: primary only for the commit of a decision area (normally Enter's action), default for ordinary visible actions, ghost in toolbars and inline, danger for destructive commitment, text for the quietest inline action. Icon-only is a ghost Button with `Icon`, an accessible name, and a tooltip.
+- **Input / text area** → kit `Input` / `Textarea` over their state types, with a visible label and help or error beside the field; `RadioGroup` for a small visible set, `Select` for a long one, `Switch` for a setting that applies immediately, `Checkbox` for independent choices.
+- **ListRow** → local wrapper: leading mark slot, title, trailing state lane. Selected is a neutral fill on the row's own surface, never a leading rail or one-sided border.
+- **Panel** → local wrapper over `Theme` panel tokens: `radius_panel()`, a hairline boundary, one tonal step, no shadow at rest; header with title and a menu for secondary actions.
+- **Toolbar** → kit `Toolbar`: the primary action stays visible as a labeled Button, overflow is a `DropdownMenu`, object-scoped commands are a `ContextMenu` and never the only path to an essential command.
+- **StatusPill** → local: a 7px dot plus the state word on neutral badge ground, tint at fixed alpha; color never alone.
+- **EmptyState** → kit `Empty` (`EmptyHeader`, `EmptyTitle`, `EmptyDescription`): what is missing and the way out.
+- **Modal** → local `ModalShell` (scrim, panel, focus on open, Escape restores focus to the opener) for New Workspace and the shell picker only; Settings uses its own `SettingsModal` / `SettingPage` with kit setting controls.
+- **Feedback / chrome** → kit `Alert` (one sentence plus recovery), `Spinner` only for real work, `Skeleton` only while a known shape loads, `TabBar` / `Tab`, `Kbd`, `StatusBar`, and `Icon` / `IconName` from one icon family.
 
-### Line breaking
+## 9. Interaction states & keyboard
 
-Text breaking follows the platform shaping engine; there is no CSS `word-break` keying in the
-GPUI shell. Sidebar paths and subtitles truncate in the middle (`truncate_middle`) so both ends
-of a path survive; chat prose wraps by the shaping engine's rules. Code, commands and terminal
-cells are never treated as words.
+- Every control designs rest, hover, pressed, open, focus-visible, selected, disabled, loading, and error. Disabled is quieter and inert, never color-only; a button that owns a popup stays pressed until it closes; selection persists and is distinct from hover.
+- Focus is a neutral ring (`focus_ring_style`), never a hue, and must never be clipped. Focus order follows visual and task order; Escape dismisses the topmost layer and restores focus to the opener or the next logical target.
+- Shortcuts are shell-owned: default **Mod+Shift+key** (Mod = Command on macOS, Ctrl elsewhere); Settings lists, rebinds, and disables them and refuses duplicates. A handled chord never also reaches the PTY, and terminal input is never intercepted.
+- Drafts are local until an explicit action: never auto-sent on reconnect, refocus, or mode switch, and secrets stay out of undo, persistent storage, and unencrypted storage. `sidebar.focusSearch` stays one keypress away, the touch key bar is terminal input only, and prompt-card number keys follow the agent's numbering.
 
-### Settings that touch type
+## 10. Feedback & overlays
 
-Density (comfortable/compact), the interface font size above, the terminal's independent font
-size (default 13px) and family list, and the theme mode live in the preferences store
-(`crates/orion-ui/src/settings.rs`) as plain values read by `theme.rs`; the chat follows the
-interface size, the terminal keeps its own.
+- Choose the smallest surface: tooltip for a short explanation or shortcut of an unfamiliar icon; menu for a compact action list; popover for contextual controls that do not interrupt; dialog for one focused decision or short form; alert dialog for a consequential, irreversible confirmation that names the object and the consequence; notification for asynchronous status that needs no decision.
+- Orion does not use sheets today: narrow windows collapse columns instead. Status that needs no decision is one plain line inside its column, not a toast.
+- An `Alert` is for exceptional information in the current task, not a decorated container for tips. Never stack overlays; Escape dismisses the topmost; an overlay's actions refer only to objects it shows.
 
-### Density and interface size
+## 11. Data-heavy surfaces
 
-Two independent axes, both resolved in `theme.rs` (`Theme::for_preferences`):
+- Transcript, terminal, source control, and files are dense, not cramped: stable headers and row identity, virtualized collections (`VirtualList`), unchanged keyboard semantics, tabular numerals for counts, line numbers, and diff stats, and right-aligned comparable numbers.
+- Selection follows domain identity (pane, file path, hunk) and survives filtering, reordering, and refresh; focus, hover, active row, and multi-selection are visually distinct.
+- The terminal is a native grid: ANSI colors are drawn as sent, cursor and selection stay neutral, the find bar is ghost glyphs, and focus stays in the grid while the key bar is used.
+- Clipped agent output folds into a tool row that says "full output in Terminal lens". Diffs show signs, gutters, and hunk strips, and `+` / `-` and words always accompany color.
+- File views are bounded and never blank: dim line numbers, a failure with Retry, and a words-plus-icon notice when the view is partial or unpreviewable. Every empty state explains the next action.
 
-- **Density** (comfortable 1.0 / compact 0.85) scales spacing, radii and the `font_*` sizes.
-  It never changes information architecture, row order or which panels exist, and it never
-  shrinks a touch target: `TOUCH_TARGET_PX` (44px) and the sidebar's fixed row heights are
-  physical constants outside the scale.
-- **Interface size** (`uiFontSize`, 11–20px, unset = follow density) scales text and icons
-  through `ui_scale()` = chosen ÷ density body size, clamped to the same range in
-  `for_preferences`. It does not move spacing: a larger interface size grows glyphs and icons
-  (`scaled_icon_size`), not panel gaps.
+## 12. Copy & terminology
 
-Line-heights follow the same split: chat prose on `CHAT_LINE_HEIGHT` (1.65), mono/details on
-`mono_line_height()` (1.5 × density), titles tight by their size steps rather than by a leading
-token. Terminal font families are sanitized before use (separators and control characters
-stripped, names with spaces quoted, 200 characters max — `terminal_font.rs`), and the configured
-names go in front of the built-in stack, never in place of it.
+The lexicon is fixed across toolbar, menu, dialog, shortcut search, and docs: **agent** (an AI CLI in a pane), **workspace** (an isolated checkout), **pane** (one PTY surface), **thread** (a conversation in a project), **session** (a running process behind a pane), and the four agent states **RUN**, **INPUT**, **DONE**, **ERROR** (idle is the absence of all four: faint gray, never green).
 
-## 4. Spacing & Layout
+- Sentence case everywhere: nouns for destinations and objects, verbs for commands, adjectives or short phrases for states; drop wrapper words (`Management`, `Module`, `Page`, and `Settings` inside Settings).
+- Button labels name the result in one or two words (`Send`, `Stop`, `Stage`, `Commit`, `Save`); `Cancel` always leaves without committing, `OK` only acknowledges information, and `…` marks a button that opens a dialog or needs more input.
+- Labels, buttons, tabs, and states take no final period; explanations and errors are complete sentences. An error says what happened and how to recover: `Couldn’t save. Check your connection and try again.` No `successfully`, no exclamation marks, no `please`.
+- ALL CAPS only for the four state words and established acronyms; the ellipsis is the single character `…`.
 
-### Base unit
+## 13. Motion
 
-All spacing derives from a 4px base, exposed as density-scaled accessors on `Theme`
-(`space_1`…`space_5` = 4/8/12/16/24px comfortable, `panel_gap` 8px, `panel_padding` 16px).
-Compact density multiplies every step by `0.85`; spacing is a density concern, never an
-interface-font-size concern.
+- Only state changes move: hover, press, focus, working dots, a fetch spinner, the quota fill, the usage countdown. Containers never animate width or height, and text never pulses.
+- Sidebar dots step alpha 0.55–1.0 on a 250ms timer only while a row is working or blocked; an idle shell does not repaint. The usage bar's width follows the reported percent because width is the quantity being read.
+- Menus, popovers, and modals use kit defaults; there is no custom entrance choreography. The countdown runs at 30s and notifies only when its label changes.
+- Reduced motion: honor the platform preference. State must be fully legible with no motion, because every animated indicator also carries a word, icon, or accessible name. There are no page-load reveals, staggered entrances, drawer slides, or springs.
 
-### Radii
+## 14. Accessibility
 
-| Token | Value | Usage |
-|-------|-------|-------|
-| `--radius-sm` | `6px` | Chips and inner controls (a sidebar constant) |
-| `radius_control()` | `8px` | Buttons, inputs, chips |
-| `radius_card()` | `10px` | Cards, prompt blocks, tool rows |
-| `radius_panel()` | `12px` | Panels, columns, popovers |
+- WCAG 2.2 AA target. Measure contrast in both themes on the actual surface: body and placeholder 4.5:1, large text 3:1; known sub-AA pairs are large or decorative only, and the state word, not the tint, carries meaning.
+- Every action is keyboard-reachable, focus is visible and restored after overlays, and focus order follows task order (the terminal key bar excepted: hardware keys exist and focus stays in the grid).
+- Every control has an accessible name; icon-only controls add a tooltip; toggles expose pressed/selected; dialogs expose role and modality; decorative icons are hidden from assistive technology.
+- Persistent named status elements exist from first render (empty) so words announce on arrival; failures are one sentence plus recovery, in place.
+- Motion is opacity-only and legible unanimated. Touch targets are 44px in buttons and menus; the key bar is terminal input, never app actions.
 
-(The drift tests pin the physical-size rows below against this table; keep their values in sync.)
-
-### Sizes
-
-| Token | Comfortable | Compact | Usage |
-|-------|-------------|---------|-------|
-| `--icon-size` | `18px` | — | Standard icon |
-| `--mark-size` | `22px` | — | Brand mark |
-| `--avatar-size` | `32px` | `26px` | Palette mark box |
-| `--dot-size` | `7px` | — | Connection/status dot |
-| `--touch-target` | `44px` | — | Minimum touch target in both dimensions, even in compact density |
-
-Sidebar rows are fixed physical heights, not density-scaled: pane rows 48px, workspace/thread
-header rows 30px (`PANE_ROW_PX` / `HEADER_ROW_PX` in `sidebar.rs`) — density is gained by
-chrome removal, never by shrinking a row under the 44px touch invariant. The status bar is 24px
-tall and full-width at the root; its one glyph button takes the largest hit area the bar allows
-(24px, P5) instead of growing the bar.
-
-### Focus and layers
-
-Focus is a neutral ring, never a hue: `focus_ring_style` draws the accent gray around the
-focused control (the kit ring and caret are synced from the theme accent in `sync_gpui_kit`).
-Modals host above the panels (absolute, inset over the shell in the app root), popover menus and
-pickers open over their triggers, and the terminal surface, chat and right column are siblings
-in one flex row — nothing is a portal, a `z-index` ladder or a showModal top layer.
-
-### Shell
-
-- The window is a column: one 32px titlebar (sidebar toggle, drag title, OS window controls on
-  the right), the three-column panels row, then the full-width 24px status bar.
-- Reference layout (`shell_model.rs`): sidebar 300px, conversation 670px, right column takes the
-  surplus with a 320px floor; below 1200px window width the right column collapses away and its
-  room goes to the conversation. A shell terminal or a split pane hides the right column the
-  same way. The classic two-column layout keeps the wider 264px sidebar. No geometry changed
-  when the right column's default mode became Transcript (P4).
-- The right column cycles Transcript → Source Control → Review on its header button; a
-  source-control row click still jumps it to Review so the diff is visible.
-- The sidebar is a resizable panel with a persisted width preference; at narrow widths it
-  collapses to a rail (marks and state dots only, words clipped, never `display: none` — every
-  control keeps the name a reader hears).
-- The terminal stack is one live surface behind the Chat/Terminal lenses; changing views never
-  creates a second connection, and the touch key bar (Esc, Tab, Ctrl, Alt, Shift, arrows,
-  Enter) rides with the terminal on touch devices without dismissing the soft keyboard.
-- Split panes are two full canvases side by side in the conversation column; while a split is
-  open or a shell terminal is focused, the right column hides and its width goes to the
-  conversation (`effective_conversation_width`). The classic two-column shell (narrow windows)
-  keeps the sidebar at its wider preference width and drops the right column entirely.
-- The sidebar width is a persisted preference (`sidebar_width`, fed through
-  `ShellLayout::for_width_with_preference`), clamped by the layout module; below the rail
-  breakpoint the sidebar becomes the icon rail instead of a narrower panel. Every scroll area
-  shares the one thin rail: a transparent lane with a `--scrollbar-thumb` thumb, so lists and
-  transcripts read as the surface they scroll on; essential horizontal scrollers (code) keep
-  their own overflow handling inside their rows.
-- Notices (a refused route, a failed lifecycle command) are one plain line inside the column
-  they belong to, under a hairline — never a toast across the window and never a second copy
-  of a message already on screen.
-
-## 5. Components
-
-Shared controls are `gpui_kit::component` (as imported in `crates/orion-ui/src`); `sync_gpui_kit`
-in `theme.rs` pushes Orion tokens into the kit theme. Kit: sizing/states/focus.
-Orion: behavior/state; primitives sit beside their features. Clickables meet `TOUCH_TARGET_PX`
-(44px) unless noted (status-bar refresh glyph excepted, sections 4/8).
-
-- **Buttons/icon-only:** kit `Button`/`ButtonVariants` only (no `IconButton` type): Primary
-  (near-white/black inverse; one per surface), Secondary, Ghost, Text. Icon-only = ghost/text
-  `Button` + icon/tooltip/name. Disabled dims, never fires; danger neutral at rest, confirms
-  first; danger color only for risk/error.
-- **Input:** kit `Input` over `InputState` (search/rename, Settings, commit, new-workspace).
-  Drafts local-only: never persisted unencrypted, auto-dispatched on reconnect/refocus/mode
-  switch, or in undo for secrets; reader reviews, then acts. Placeholder dim; focus ring/caret.
-- **Menus/pickers:** kit `PopupMenu`/`DropdownMenu` (model/access, `@`, `/`, shell menus).
-  Current choice checked for AT; restart-needed items say so; label moves only on pane accept.
-- **Tabs/segments:** `TabBar` (workspace strip; diff scope staged/unstaged/all). Right column:
-  one cycling button naming Transcript/Source Control/Review; leaving Transcript is one click.
-- **Modals:** `ModalShell` (`modal_shell.rs`: scrim/panel, focus on open, Escape/close returns
-  focus to opener, blocks behind) only for New Workspace (`new_workspace.rs:595`) and shell
-  picker (`shell_picker.rs:286`). Settings separate: `SettingsModal`/`SettingPage`
-  (`settings.rs`, kit setting controls, live-applies, restart rows labelled), not `ModalShell`.
-  No sheets/drawers; narrow windows collapse columns.
-- **Chips/dots/marks:** attachment chips 28px pills, truncated label; remove detaches only
-  (44px hit area, reads nothing). Status dots 7px (pulse while working), dot+word in tool rows,
-  neutral badge grounds; brand marks 22px, selected row neutral fill, never a colored rail.
-- **Feedback:** kit `Alert` (one-sentence failure + recovery; danger text for errors), `Empty`
-  (missing + way out), `Spinner` only for real work (review fetch), never decoration.
-- **Icons/settings:** kit `Icon`/`IconName` at 18px (`scaled_icon_size`), never unicode
-  stand-ins; decorative hidden from AT. Kit setting controls live in Settings.
-
-### Orion primitives
-
-- **Prompt card** (`prompt_card.rs`): title/question, numbered Secondary options, custom-answer
-  toggle; number keys = agent numbering, all disabled while pending, failures on-card in one
-  sentence; focused card neutral ring.
-- **Chat/tool rows** (`chat.rs`): user turns neutral cards (stamp in name only); tool rows fold
-  chevron+verb+object (shell `$`), dot+word, mono output, path links, signed tinted diffs,
-  "full output in Terminal Lens" when clipped. Queue lists held messages by name, sends nothing.
-- **Review/diffs** (`review_pane.rs`/`diff_view.rs`): file list + unified diff (signs/gutters/
-  hunks), scope `TabBar`, `Spinner` only while fetching. File reader (`file_reader.rs`):
-  bounded source, dim line numbers, failure+Retry, never blank.
-- **Source control** (`source_control.rs`): staged/unstaged entries, status letters, stage
-  controls; commit draft local-only, never sent by mode switch; Create PR blocked states explicit.
-- **Composer** (`composer.rs`): chip shelf + input; `@`, `/`, Attach, Queue/Steer, access chip
-  (amber only for full access, keyed to mode), model chip (short on chip, full in menu/name).
-  Send/Stop 44px; blocked composer parks draft visibly, refuses send/stop; card owns keyboard.
-- **Sidebar** (`sidebar.rs`): virtualized tree (30px headers, 48px rows), keyboard cursor, ring
-  on cursor row only, hover menus (rename `Input`, close), pulse dots, Search under app header.
-- **Terminal** (`terminal.rs`): native grid, find bar (ghost glyphs), touch key bar, font
-  settings; focus stays in grid while key bar is used.
-
-Cross-cutting: 44px targets; visible neutral focus ring, keyboard-reachable, restored to opener;
-disabled inert/quiet, never color-only; destructive neutral until it confirms; icon-only =
-tooltip+name; state = word+color, never color alone; drafts local until explicit action.
-
-## 6. Motion & Interaction
-
-### Timing
-
-The GPUI shell animates state, not layout. The movements that exist:
-
-| Surface | Motion | Notes |
-|---------|--------|-------|
-| Sidebar status dots | 250ms timer, stepped alpha wave 0.55–1.0 (`session_status::badge_color`) | Only while a row is working/blocked; an idle shell does not repaint. Text never pulses |
-| Kit spinner | Stepped rotation while work runs (review fetch) | One turn of the arc per step; stops when the work stops |
-| Usage bar fill | Width follows the reported percent | The one width that moves, because width is the quantity being read; a small inset element, never a container |
-| Usage countdown | 30s timer, recomputed label | Notifies only when the displayed string actually changes (P5) |
-| Menus, modals, pickers | Kit defaults | No custom entrance choreography in Orion code |
-
-### Rules
-
-- Only state changes move: hover, press, focus, working dots, a fetch spinner, the quota fill.
-  Containers never animate width or height, and nothing pulses text.
-- There are no sheet/drawer slides, waveform surfaces or spring easings in the GPUI shell; the
-  numeric duration/easing tokens of the retired web client do not exist here.
-- State remains legible with no motion at all: every animated indicator also carries its word,
-  icon or accessible name. A timer that exists only to move a countdown still counts as state
-  motion: it runs at 30s, and it stays silent until the displayed minute actually changes.
-
-### What does not animate
-
-There is no page-load choreography, no staggered reveal and no scroll-triggered entrance in
-the GPUI shell: panels mount at their final geometry, lists virtualize without slide-ins, and
-a lens switch swaps views instantly. The retired web client's sheet springs, voice waveform
-and drawer slides have no GPUI counterpart and no token here pretends otherwise — if a surface
-needs motion to say what changed, it says it with a state word or a dot instead.
-
-## 7. Depth & Surface
-
-### Strategy
-
-**Tonal shift + hairline, with shadow reserved for overlays.** Resting shell surfaces have no
-shadow; depth is one tonal step plus a hairline edge.
-
-| Type | Value | Usage |
-|------|-------|-------|
-| Hairline | `border` / `border_subtle()` token | Shell panels, fields, controls, dividers |
-| Strong edge | `border_strong` token | Hover/focus separation, composer border |
-| Dashed edge | Dashed border in the badge/feedback tokens | Unknown or empty states |
-| Tonal lift | Elevated ground on panel ground | Selection, chips, cards, prompt blocks |
-| Tinted lift | Named tint tokens over an opaque surface | Agent states, diff washes, the amber access chip |
-| Overlay shadow | Kit popover/menu shadow from the synced kit theme | Menus, pickers, modal cards only |
-
-Resting content stands flat on its panel: the composer has no shadow and no card edge of its
-own beyond its input ground and border, prompt blocks lift one tonal step over the output
-blocks they answer, and a lifted row earns its edge from the hairline — never a hard offset
-shadow, which belongs to no surface in this shell.
-
-## 8. Accessibility Constraints & Accepted Debt
-
-### Constraints
-- WCAG 2.2 AA target; document contrast only when measured in both themes on the actual surface.
-  Body/placeholder 4.5:1, large text 3:1; known sub-AA pairs (faint on darkest) large/decorative
-  only — state word, not tint, carries meaning.
-- Focus: visible neutral `focus_ring_style` ring; every action keyboard-reachable (key bar
-  excepted: keeps terminal focus, hardware keys exist); keyboard mirrors visuals (sidebar
-  arrows/Home/End, cursor-row ring; modal returns focus to opener). Icon-only = name+tooltip;
-  toggles pressed/selected; dialogs role/modality.
-- Status/loading: persistent named elements present (empty) from first render so words announce
-  on arrival; failures = one sentence + recovery, in place. State = word+color (compact
-  sidebar: word in name/tooltip; elsewhere drawn).
-- Touch in buttons/menus only; rebindable `sidebar.focusSearch` one keypress away; key bar =
-  terminal input only, never app actions.
-- Motion opacity-only (dots), nothing positional; legible unanimated; decorative icons hidden (AT).
-- Shortcuts default **Mod+Shift+key** (Mod=Command Apple/Ctrl elsewhere): Settings lists/changes/
-  disables them, duplicates blocked; Record keeps chords as pressed (e.g. ⌘+PageUp), OS/text
-  chords refused. Shell-owned, not remote/pane; handled chord never also reaches PTY.
-- Text selection/IME keep keys; focus-local nav/reorder ≠ global bindings, never intercept
-  terminal input; global actions target selected pane. Chat-page keys preserve draft/selection/
-  focus (excl. modified/composition/editables); never capture terminal keys.
-- Touch actions in buttons/menus only; `sidebar.focusSearch` (rebindable) one keypress away;
-  key bar = terminal input only, never app actions.
-
-### Accepted debt
+Accepted debt:
 
 | Item | Location | Why accepted | Exit |
 |------|----------|--------------|------|
-| Terminal content accessibility relies on the native grid's text model | `crates/orion-ui/src/terminal_grid.rs` | Cell-text SR access limited | Decide with orion TUI owners |
-| Sidebar has no focus trap | `crates/orion-ui/src/sidebar.rs` | Collapsed unmounted; open trapping unimplemented | Add a shared focus utility |
-| Modal focus is initialized, not fully trapped | `crates/orion-ui/src/modal_shell.rs` | Escape/close work; containment not shared | Add the same focus utility |
+| Terminal content accessibility relies on the native grid's text model | `crates/orion-ui/src/terminal_grid.rs` | Cell-text screen-reader access is limited | Decide with the orion TUI owners |
+| Sidebar has no focus trap | `crates/orion-ui/src/sidebar/` | Collapsed content is unmounted; open trapping is unimplemented | Add a shared focus utility |
+| Modal focus is initialized, not fully trapped | `crates/orion-ui/src/modal_shell.rs` | Escape and close work; containment is not shared | Add the same focus utility |
+
+## 15. Design review checklist
+
+A review judges decisions, not components. Ask, in order:
+
+1. **Is the task clear?** Purpose, primary action, and next step are recognizable without guessing.
+2. **Does every action keep its promise?** Label, control, state, scope, feedback, and result agree.
+3. **Is hierarchy restrained?** One focal point per surface; strong color, primary buttons, badges, and alerts stay scarce.
+4. **Could it do less, better?** Is any entry point, option, or state removable without weakening the task?
+5. **Is the structure exact?** Peers share spines; equal gaps are equal to the rendered pixel; scrollbars sit at their region's edge.
+6. **Does it follow the component system?** Standard controls keep their geometry, states, keyboard behavior, and dismissal; appearance comes from theme and scale tokens.
+7. **Does it hold in every state and constraint?** Keyboard and focus, empty/loading/failure, longer copy, zoom, minimum window, reduced motion.
+8. **Was it tested in a real window?** Complete the task with real content, not an ideal screenshot.
