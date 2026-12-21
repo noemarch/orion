@@ -1,0 +1,254 @@
+//! The shell's tests, split by concern. The shared fixtures live here and each
+//! suite reaches them with `use super::*;`.
+
+use super::*;
+
+use orion_core::runtime::{PaneHandle, PROTOCOL_VERSION};
+use orion_core::FrameSink;
+use serde_json::{json, Value};
+use std::sync::Mutex;
+
+mod columns;
+mod keybindings;
+mod runtime_discovery;
+mod status_bar;
+mod tabs;
+mod terminal;
+mod usage_format;
+
+/// A runtime that answers the shell's local reads and the transcript poll.
+struct ShellFixture {
+    snapshot: Value,
+    machines: Value,
+    machines_status: u16,
+    conversation: Value,
+    git_status: Value,
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl ShellFixture {
+    fn new() -> Self {
+        Self {
+            snapshot: shell_snapshot(),
+            machines: one_host(),
+            machines_status: 200,
+            conversation: tool_conversation(),
+            git_status: git_status_payload(json!([])),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Runtime for ShellFixture {
+    fn identity(&self) -> Value {
+        json!({ "version": "fixture", "protocol": PROTOCOL_VERSION })
+    }
+
+    fn http(&self, method: &str, path: &str, _body: &Value) -> (u16, Value) {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push((method.to_string(), path.to_string()));
+        if method == "GET" && path == "/api/session" {
+            return (200, json!({ "snapshot": self.snapshot }));
+        }
+        if method == "GET" && path == "/api/machines" {
+            return (self.machines_status, self.machines.clone());
+        }
+        if method == "GET" && path == "/api/preferences" {
+            return (200, json!({}));
+        }
+        if method == "GET" && path.starts_with("/api/pane/conversation") {
+            return (200, self.conversation.clone());
+        }
+        if method == "GET" && path.starts_with("/api/git/status") {
+            return (200, self.git_status.clone());
+        }
+        (200, Value::Null)
+    }
+
+    fn pane_by_id(&self, _pane_id: &str) -> Option<Arc<dyn PaneHandle>> {
+        None
+    }
+
+    fn connect(&self, _sink: FrameSink) -> String {
+        "fixture".to_string()
+    }
+
+    fn send_to(&self, _connection: &str, _frame: Value) {}
+
+    fn disconnect(&self, _connection: &str) {}
+
+    fn dispatch_from(
+        &self,
+        _connection: Option<&str>,
+        _request: &Value,
+    ) -> std::result::Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    fn snapshot_value(&self) -> Value {
+        self.snapshot.clone()
+    }
+
+    fn restore(&self) {}
+}
+
+/// A fixture that reports which thread dispatched a tab close, so a test
+/// can prove the route never runs on the UI thread.
+struct CloseThreadFixture {
+    inner: Arc<ShellFixture>,
+    close_threads: flume::Sender<std::thread::ThreadId>,
+}
+
+impl Runtime for CloseThreadFixture {
+    fn identity(&self) -> Value {
+        self.inner.identity()
+    }
+
+    fn http(&self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        let answer = self.inner.http(method, path, body);
+        if method == "POST" && path == "/api/tab/close" {
+            let _ = self.close_threads.send(std::thread::current().id());
+        }
+        answer
+    }
+
+    fn pane_by_id(&self, pane_id: &str) -> Option<Arc<dyn PaneHandle>> {
+        self.inner.pane_by_id(pane_id)
+    }
+
+    fn connect(&self, sink: FrameSink) -> String {
+        self.inner.connect(sink)
+    }
+
+    fn send_to(&self, connection: &str, frame: Value) {
+        self.inner.send_to(connection, frame);
+    }
+
+    fn disconnect(&self, connection: &str) {
+        self.inner.disconnect(connection);
+    }
+
+    fn dispatch_from(
+        &self,
+        connection: Option<&str>,
+        request: &Value,
+    ) -> std::result::Result<Option<Value>, String> {
+        self.inner.dispatch_from(connection, request)
+    }
+
+    fn snapshot_value(&self) -> Value {
+        self.inner.snapshot_value()
+    }
+
+    fn restore(&self) {
+        self.inner.restore();
+    }
+}
+
+fn shell_snapshot() -> Value {
+    json!({
+        "workspaces": [{
+            "workspace_id": "ws-1", "label": "Orion", "active_tab_id": "tab-1",
+            "focused": true, "agent_status": "working",
+        }],
+        "tabs": [{
+            "tab_id": "tab-1", "workspace_id": "ws-1", "label": "main",
+            "layout": "single", "pane_ids": ["p1"], "active_pane_id": "p1",
+            "focused": true, "agent_status": "working",
+        }],
+        "panes": [
+            { "pane_id": "p1", "workspace_id": "ws-1", "tab_id": "tab-1",
+              "label": "Build", "display_agent": "claude", "agent_status": "working",
+              "started_at": "2026-11-27T00:00:00Z", "focused": true },
+            { "pane_id": "p2", "workspace_id": "ws-1", "tab_id": "tab-1",
+              "label": "Review", "display_agent": "codex", "agent_status": "working",
+              "started_at": "2026-11-27T00:00:00Z" },
+            { "pane_id": "p3", "workspace_id": "ws-1", "tab_id": "tab-1",
+              "label": "Idle", "display_agent": "claude", "agent_status": "idle" },
+        ],
+        "focused_pane_id": "p1",
+    })
+}
+
+/// The shell snapshot with every pane settled: closing its tab must not
+/// ask for confirmation.
+fn idle_shell_snapshot() -> Value {
+    let mut snapshot = shell_snapshot();
+    snapshot["workspaces"][0]["agent_status"] = json!("idle");
+    snapshot["tabs"][0]["agent_status"] = json!("idle");
+    for pane in snapshot["panes"].as_array_mut().expect("panes") {
+        pane["agent_status"] = json!("idle");
+    }
+    snapshot
+}
+
+fn one_host() -> Value {
+    json!({ "machines": [{
+            "id": "local", "name": "This PC", "kind": "local",
+            "enabled": true, "state": "connected",
+        }] })
+}
+
+fn tool_conversation() -> Value {
+    json!({
+        "source": "claude-transcript",
+        "turns": [{
+            "role": "assistant", "ts": "2026-11-27T00:00:00Z",
+            "parts": [{
+                "kind": "tool", "name": "Read", "summary": "Read: C:/work/src/main.rs",
+                "input": "{\"file_path\":\"C:/work/src/main.rs\"}",
+                "output": "fn main() {}", "error": false,
+            }],
+        }],
+    })
+}
+
+fn git_status_payload(entries: Value) -> Value {
+    json!({
+        "repository": {
+            "root": "/repo", "branch": "main", "head": "abc123",
+            "detached": false, "unborn": false,
+        },
+        "entries": entries,
+        "upstream": "origin/main",
+        "ahead": 0,
+        "behind": 0,
+        "total": entries.as_array().map_or(0, Vec::len),
+        "truncated": false,
+        "unavailable": null,
+        "limits": {
+            "max_files": 2000, "max_list_bytes": 1048576, "max_patch_bytes": 262144,
+        },
+    })
+}
+
+fn git_entry(path: &str, area: &str, letter: &str) -> Value {
+    json!({
+        "path": path, "old_path": null, "status": letter, "area": area,
+        "added": 3, "deleted": 1, "binary": null,
+    })
+}
+
+fn posts(fixture: &ShellFixture) -> Vec<String> {
+    fixture
+        .calls
+        .lock()
+        .expect("calls lock")
+        .iter()
+        .filter(|(method, _)| method == "POST")
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
+fn open_shell(
+    cx: &mut gpui_kit::TestAppContext,
+    runtime: Arc<dyn Runtime>,
+) -> (gpui_kit::AnyWindowHandle, Entity<OrionApp>) {
+    let window = cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {
+        OrionApp::with_runtime(window, cx, runtime, None)
+    });
+    let root = window.root(cx).expect("the shell window");
+    (window.into(), root)
+}
