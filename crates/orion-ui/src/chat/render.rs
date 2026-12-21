@@ -256,7 +256,16 @@ impl ChatView {
             .gap(px(theme.space_3()))
             .p_3();
         for width in [220.0, 320.0, 180.0] {
-            column = column.child(Skeleton::new().h(px(theme.space_3())).w(px(width)));
+            // The designed width, but never wider than the column: in the narrow
+            // right column a fixed 320 bar ran to the panel edge with no right
+            // inset. Capping at the available width keeps the same 12px inset
+            // the center column shows.
+            column = column.child(
+                Skeleton::new()
+                    .h(px(theme.space_3()))
+                    .w(px(width))
+                    .max_w_full(),
+            );
         }
         column.into_any_element()
     }

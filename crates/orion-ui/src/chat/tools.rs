@@ -240,12 +240,17 @@ impl ChatView {
 
         let mut links = 0usize;
         for line in lines_with_paths(text) {
+            // A long line stays inside the panel with a visible ellipsis, not a
+            // silent cut: the row and every run in it may shrink below their
+            // text's min-content width, and the runs inherit the row's
+            // nowrap/ellipsis. The whole output is still in the Terminal Lens.
             let mut row = div()
                 .id(self.next_row_id())
                 .flex()
                 .flex_row()
                 .w_full()
-                // A long line stays inside the panel.
+                .min_w(px(0.0))
+                .truncate()
                 .overflow_hidden();
             let mut cursor = 0;
             // The link budget is for the whole card, not for one line.
@@ -254,8 +259,10 @@ impl ChatView {
                 if range.start > cursor {
                     if let Some(before) = line.text.get(cursor..range.start) {
                         row = row.child(
-                            StyledText::new(before.to_string())
-                                .with_default_highlights(&text_style, Vec::new()),
+                            div().min_w(px(0.0)).child(
+                                StyledText::new(before.to_string())
+                                    .with_default_highlights(&text_style, Vec::new()),
+                            ),
                         );
                     }
                 }
@@ -268,6 +275,7 @@ impl ChatView {
                         .debug_selector(|| "chat-file-path".to_string())
                         .label(path.clone())
                         .text()
+                        .min_w(px(0.0))
                         .text_color(theme.code_accent())
                         .on_click(cx.listener(move |_this, _, _, cx| {
                             cx.emit(ChatEvent::OpenFile(target.clone()));
@@ -280,8 +288,10 @@ impl ChatView {
             if let Some(rest) = line.text.get(cursor..) {
                 if !rest.is_empty() {
                     row = row.child(
-                        StyledText::new(rest.to_string())
-                            .with_default_highlights(&text_style, Vec::new()),
+                        div().min_w(px(0.0)).child(
+                            StyledText::new(rest.to_string())
+                                .with_default_highlights(&text_style, Vec::new()),
+                        ),
                     );
                 }
             }
