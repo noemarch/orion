@@ -57,6 +57,34 @@ fn code_row_height(theme: &Theme) -> f32 {
 /// This is a physical layout bound, not a density-scaled metric.
 const TAB_MAX_WIDTH: f32 = 320.0;
 
+/// Below this card width the two-column grid leaves each code cell too narrow
+/// to read (a few characters and an ellipsis), so the body draws one unified
+/// column instead: one line-number gutter and the code takes the rest. Above
+/// it the old/new grid stays, because a wide column reads better paired.
+pub const SPLIT_DIFF_MIN_WIDTH: f32 = 560.0;
+
+/// How the review card lays a patch out at the width it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffLayout {
+    /// Old and new side by side: two gutters, two code cells.
+    Split,
+    /// One line-number gutter and one code cell.
+    Unified,
+}
+
+impl DiffLayout {
+    /// The layout for a card of `card_width` logical px. A width of zero means
+    /// the parent has not measured the column yet: keep the split, the layout
+    /// the pane has always drawn, until a real width says otherwise.
+    pub fn for_width(card_width: f32) -> Self {
+        if card_width > 0.0 && card_width < SPLIT_DIFF_MIN_WIDTH {
+            Self::Unified
+        } else {
+            Self::Split
+        }
+    }
+}
+
 /// Plain-language explanation for a patch the server could not supply.
 pub fn patch_unavailable_message(reason: Option<&str>) -> &'static str {
     match reason {
@@ -246,6 +274,9 @@ pub struct ReviewPane {
     /// The one patch on screen, tokenised once until its text changes. The
     /// source is kept beside the hash so a collision cannot show a wrong diff.
     rows_cache: RefCell<RowsCache>,
+    /// Width the parent gave this column (px); `app.rs` pushes it in each
+    /// render so the card can choose a readable diff layout. Zero until then.
+    available_width: f32,
 }
 
 impl ReviewPane {
@@ -258,7 +289,21 @@ impl ReviewPane {
             scroll: ScrollHandle::new(),
             _changes_subscription: subscription,
             rows_cache: RefCell::new(None),
+            available_width: 0.0,
         }
+    }
+
+    /// The width the parent gave this column (px); `app.rs` pushes it in during
+    /// its own render so the diff card can pick a layout that fits.
+    pub fn set_available_width(&mut self, width: f32) {
+        self.available_width = width;
+    }
+
+    /// The layout the diff card draws at this column's width: the column minus
+    /// the body's own horizontal padding and the card's hairline borders.
+    fn diff_layout(&self, theme: &Theme) -> DiffLayout {
+        let card_width = (self.available_width - 2.0 * theme.space_5() - 2.0).max(0.0);
+        DiffLayout::for_width(card_width)
     }
 
     /// Ask the Changes view for fresh list and patch data.
@@ -436,6 +481,7 @@ impl ReviewPane {
         path: &str,
         sequence: usize,
         row: &ReviewRow,
+        unified: bool,
         theme: &Theme,
     ) -> impl IntoElement {
         let line_key = row
@@ -467,6 +513,42 @@ impl ReviewPane {
                 .truncate()
                 .child(row.old_text.clone()),
             kind => {
+                if unified {
+                    // One column: the number that line is filed under on the
+                    // side it belongs to (a context line is both), then the
+                    // code taking every remaining pixel. The old/new pair is
+                    // never repeated here because there is only one gutter.
+                    let (number, gutter_fill, code_fill, color, text) = match kind {
+                        RowKind::Add => (
+                            row.new_no,
+                            theme.diff_add_bg(),
+                            Some(theme.diff_add_bg()),
+                            theme.token_diff_add_text(),
+                            format!("+ {}", row.new_text),
+                        ),
+                        RowKind::Delete => (
+                            row.old_no,
+                            theme.diff_remove_bg(),
+                            Some(theme.diff_remove_bg()),
+                            theme.diff_remove_text(),
+                            format!("- {}", row.old_text),
+                        ),
+                        _ => (
+                            row.new_no.or(row.old_no),
+                            theme.panel_bg(),
+                            None,
+                            theme.text_primary(),
+                            row.old_text.clone(),
+                        ),
+                    };
+                    return div()
+                        .id(id)
+                        .flex()
+                        .flex_row()
+                        .w_full()
+                        .child(gutter_cell(number, gutter_fill, false, theme))
+                        .child(code_cell(text, code_fill, color, false, theme));
+                }
                 let added = kind == RowKind::Add;
                 let deleted = kind == RowKind::Delete;
                 let old_gutter_fill = if deleted {
@@ -537,6 +619,7 @@ impl ReviewPane {
         patch: Option<&RepoDiffFilePatch>,
         scope: RepoDiffScope,
         load: PatchLoad<'_>,
+        unified: bool,
         theme: &Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -748,9 +831,19 @@ impl ReviewPane {
                     rows
                 }
             };
-            let mut grid = div().id("review-grid").flex().flex_col();
+            let mut grid = div()
+                .id("review-grid")
+                .debug_selector(move || {
+                    if unified {
+                        "review-grid-unified".to_string()
+                    } else {
+                        "review-grid-split".to_string()
+                    }
+                })
+                .flex()
+                .flex_col();
             for (sequence, row) in rows.iter().enumerate() {
-                grid = grid.child(self.render_row(&file.path, sequence, row, theme));
+                grid = grid.child(self.render_row(&file.path, sequence, row, unified, theme));
             }
             card = card.child(grid);
         } else {
@@ -830,6 +923,8 @@ impl Render for ReviewPane {
         let files: &[RepoDiffFile] = list.map(|list| list.files.as_slice()).unwrap_or(&[]);
         let active = active_index(patch, files, self.selected);
         let label = header_label(list, base, head);
+        let layout = self.diff_layout(&theme);
+        let unified = layout == DiffLayout::Unified;
 
         Panel::new("review-pane")
             .debug_selector(|| "review-pane".to_string())
@@ -853,6 +948,7 @@ impl Render for ReviewPane {
                         patch,
                         scope,
                         PatchLoad { pending, error },
+                        unified,
                         &theme,
                         cx,
                     )),
@@ -1041,6 +1137,38 @@ mod tests {
         .expect("parse")
     }
 
+    fn text_patch() -> RepoDiffFilePatch {
+        RepoDiffFilePatch::parse(&serde_json::json!({
+            "repository": {
+                "root": "/r", "branch": "main", "head": "abc",
+                "detached": false, "unborn": false,
+            },
+            "scope": "workspace",
+            "file": {
+                "path": "lib.rs", "old_path": null, "status": "modified",
+                "additions": 1, "deletions": 1, "binary": null,
+            },
+            "patch": "@@ -1,2 +1,2 @@\n-old line\n+new line\n same line\n",
+            "unavailable": null,
+            "truncated": false,
+        }))
+        .expect("parse")
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_narrow_card_switches_the_diff_to_one_unified_column() {
+        assert_eq!(DiffLayout::for_width(0.0), DiffLayout::Split);
+        assert_eq!(
+            DiffLayout::for_width(SPLIT_DIFF_MIN_WIDTH - 1.0),
+            DiffLayout::Unified
+        );
+        assert_eq!(
+            DiffLayout::for_width(SPLIT_DIFF_MIN_WIDTH),
+            DiffLayout::Split
+        );
+        assert_eq!(DiffLayout::for_width(1200.0), DiffLayout::Split);
+    }
+
     #[::core::prelude::v1::test]
     fn review_states_unavailable_reasons_map_to_sentences() {
         assert_eq!(patch_unavailable_message(Some("binary")), "Binary file");
@@ -1190,6 +1318,40 @@ mod tests {
     );
 
     crate::orion_test!(
+        fn review_states_narrow_column_draws_one_unified_column(cx: &mut gpui_kit::TestAppContext) {
+            use gpui_kit::{point, size};
+            let cx = cx.add_empty_window();
+            let changes = cx.update(|_window, app| app.new(ChangesView::new));
+            cx.update(|_window, app| {
+                changes.update(app, |v, _cx| {
+                    v.apply_list(one_file_list());
+                    v.apply_patch(text_patch());
+                });
+            });
+            let pane = cx.update(|_window, app| app.new(|cx| ReviewPane::new(changes, cx)));
+            cx.draw(point(px(0.), px(0.)), size(px(320.), px(800.)), |_, cx| {
+                // The real review column at the 320px floor, minus the
+                // body padding the card sits inside.
+                pane.update(cx, |pane, _| pane.set_available_width(320.0));
+                pane.clone().into_any_element()
+            });
+            assert!(
+                cx.debug_bounds("review-grid-unified").is_some(),
+                "a narrow column draws one gutter and one full-width code cell"
+            );
+
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, cx| {
+                pane.update(cx, |pane, _| pane.set_available_width(900.0));
+                pane.clone().into_any_element()
+            });
+            assert!(
+                cx.debug_bounds("review-grid-split").is_some(),
+                "a wide column keeps the old/new grid"
+            );
+        }
+    );
+
+    crate::orion_test!(
         fn no_patch_without_a_fetch_does_not_claim_no_changes(cx: &mut gpui_kit::TestAppContext) {
             use gpui_kit::{point, size};
             let cx = cx.add_empty_window();
@@ -1206,6 +1368,7 @@ mod tests {
                             pending: false,
                             error: None,
                         },
+                        false,
                         &Theme::current(),
                         cx,
                     )

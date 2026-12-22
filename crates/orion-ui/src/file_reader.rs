@@ -55,6 +55,9 @@ pub struct FileReader {
     font_family: Option<gpui_kit::SharedString>,
     /// Whether the family lookup already ran (a miss is cached too).
     font_family_resolved: bool,
+    /// The diff column beside this reader is showing a file: the reader's
+    /// empty state would contradict it, so it is not drawn.
+    placeholder_suppressed: bool,
 }
 
 /// The first family in the terminal's fallback stack that is installed and
@@ -109,9 +112,23 @@ impl FileReader {
             last_body: None,
             font_family: None,
             font_family_resolved: false,
+            placeholder_suppressed: false,
         };
         view.start_poll(cx);
         view
+    }
+
+    /// Whether the empty state is currently suppressed because the diff column
+    /// beside this reader is showing a file.
+    pub fn placeholder_suppressed(&self) -> bool {
+        self.placeholder_suppressed
+    }
+
+    /// Suppress the empty state while another surface on screen shows a file.
+    /// This only changes what the reader says when it has nothing open; it
+    /// never selects or fetches anything.
+    pub fn set_placeholder_suppressed(&mut self, suppressed: bool) {
+        self.placeholder_suppressed = suppressed;
     }
 
     fn next_row_id(&mut self) -> usize {
@@ -323,9 +340,13 @@ impl Render for FileReader {
             .text_color(Theme::current().text);
 
         let Some(path) = self.path.clone() else {
+            if self.placeholder_suppressed {
+                return root;
+            }
             return root.child(
                 EmptyState::new("No file open — pick a file to read it.", "")
                     .id(self.next_row_id())
+                    .debug_selector(|| "file-reader-empty".to_string())
                     .flex_none()
                     .items_start()
                     .justify_start()
@@ -617,6 +638,30 @@ mod tests {
                     "the Retry cleared the failure"
                 );
             });
+        }
+    );
+
+    crate::orion_test!(
+        fn the_empty_state_is_suppressed_while_the_diff_shows_a_file(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let (root, cx) = cx.add_window_view(|_, cx| FileReaderRoot {
+                view: cx.new(FileReader::new),
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("file-reader-empty").is_some(),
+                "a genuinely empty reader explains the next action"
+            );
+            cx.update(|_window, app| {
+                let view = root.read(app).view.clone();
+                view.update(app, |v, _cx| v.set_placeholder_suppressed(true));
+            });
+            cx.update(|window, cx| window.render_frame(cx));
+            assert!(
+                cx.debug_bounds("file-reader-empty").is_none(),
+                "the reader stays quiet while the diff beside it shows a file"
+            );
         }
     );
 

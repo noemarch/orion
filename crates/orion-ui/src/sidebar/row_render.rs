@@ -10,7 +10,7 @@ use crate::session_status;
 use crate::theme::{Theme, ICON_SIZE_PX, MARK_SIZE_PX, TOUCH_TARGET_PX};
 use crate::widgets::{ListRow, StatusPill};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, ThemeStyled};
+use gpui_kit::component::{button::Button, button::ButtonVariants, Icon, ThemeStyled};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::test::TestSupportExt;
 use gpui_kit::*;
@@ -18,6 +18,17 @@ use gpui_kit::{div, px, Context, IntoElement, Styled, Window};
 use orion_core::protocol::AgentStatus;
 use orion_core::session_state::SessionState;
 use serde_json::Value;
+
+/// One letter that stands for a project in the 64px rail: the first
+/// non-space character of its name, upper-cased. Two projects sharing an
+/// initial still differ by the tooltip that names each.
+fn project_initial(label: &str) -> String {
+    label
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "•".to_string())
+}
 
 impl WorkspaceSidebar {
     fn status_indicator(
@@ -74,6 +85,47 @@ impl WorkspaceSidebar {
         }
     }
 
+    /// The rail's one glyph for a row: a single mark that opens the same thing
+    /// the row would, names the item in a tooltip, and carries its state in the
+    /// accessible description. The 64px rail has no room for a chevron, a
+    /// label or an overflow menu, so none of them are drawn there at all.
+    #[allow(clippy::too_many_arguments)]
+    fn rail_glyph(
+        &self,
+        id: String,
+        label: String,
+        description: String,
+        icon: Option<IconName>,
+        initial: Option<String>,
+        row_height: f32,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let theme = Theme::current();
+        let tooltip = if description.is_empty() {
+            label.clone()
+        } else {
+            format!("{label} · {description}")
+        };
+        let mut button = Button::new(id)
+            .ghost()
+            .accessibility_label(label)
+            .tooltip(tooltip)
+            .h(px(row_height))
+            .min_h(px(row_height))
+            .min_w(px(TOUCH_TARGET_PX))
+            .on_click(on_click);
+        if let Some(icon) = icon {
+            button = button.icon(
+                Icon::new(icon)
+                    .size(px(ICON_SIZE_PX))
+                    .text_color(theme.token_text_muted()),
+            );
+        } else if let Some(initial) = initial {
+            button = button.label(initial);
+        }
+        button
+    }
+
     pub(super) fn render_tree_row(
         &self,
         row: &TreeRow,
@@ -102,52 +154,71 @@ impl WorkspaceSidebar {
                     .test_support()
                     .h(px(HEADER_ROW_PX))
                     .min_h(px(HEADER_ROW_PX))
-                    .gap(px(theme.space_2()))
-                    .pl(px(tree_indent(theme, 0)))
-                    .pr(px(theme.space_2()))
                     .role(gpui_kit::Role::TreeItem)
                     .aria_expanded(!collapsed)
                     .aria_label(label.clone())
                     .when(cursor_here, |el| el.aria_active_descendant())
                     .selected(focused)
-                    .on_click(cx.listener({
-                        let id = project_id.clone();
-                        move |this, _, _, cx| {
-                            if this.search_input.read(cx).value().trim().is_empty() {
-                                this.toggle_workspace(&id, cx);
-                            }
-                        }
-                    }))
-                    .child(
-                        Icon::new(chevron)
-                            .size(px(12.0))
-                            .text_color(theme.token_text_muted()),
-                    )
-                    .child(
-                        div()
-                            .id(format!("sidebar-project-{project_id}-label"))
-                            .test_support()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(theme.font_ui_secondary()))
-                            .text_color(theme.text_dim)
-                            .child(if rail { String::new() } else { label.clone() }),
-                    )
-                    .child(
-                        div()
-                            .id(format!("sidebar-project-{project_id}-count"))
-                            .test_support()
-                            .aria_label(format!("{thread_count} threads"))
-                            .flex_none()
-                            .text_size(px(theme.font_ui_secondary()))
-                            .text_color(theme.token_text_muted())
-                            .child(if rail {
-                                String::new()
-                            } else {
-                                thread_count.to_string()
+                    .when(rail, |el| el.justify_center().px(px(0.0)))
+                    .when(!rail, |el| {
+                        el.gap(px(theme.space_2()))
+                            .pl(px(tree_indent(theme, 0)))
+                            .pr(px(theme.space_2()))
+                            .on_click(cx.listener({
+                                let id = project_id.clone();
+                                move |this, _, _, cx| {
+                                    if this.search_input.read(cx).value().trim().is_empty() {
+                                        this.toggle_workspace(&id, cx);
+                                    }
+                                }
+                            }))
+                    })
+                    .when(rail, |el| {
+                        el.child(self.rail_glyph(
+                            format!("sidebar-project-{project_id}-rail"),
+                            label.clone(),
+                            format!("{thread_count} threads"),
+                            None,
+                            Some(project_initial(label)),
+                            HEADER_ROW_PX,
+                            cx.listener({
+                                let id = project_id.clone();
+                                move |this, _, _, cx| {
+                                    if this.search_input.read(cx).value().trim().is_empty() {
+                                        this.toggle_workspace(&id, cx);
+                                    }
+                                }
                             }),
-                    )
+                        ))
+                    })
+                    .when(!rail, |el| {
+                        el.child(
+                            Icon::new(chevron)
+                                .size(px(12.0))
+                                .text_color(theme.token_text_muted()),
+                        )
+                        .child(
+                            div()
+                                .id(format!("sidebar-project-{project_id}-label"))
+                                .test_support()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme.font_ui_secondary()))
+                                .text_color(theme.text_dim)
+                                .child(label.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(format!("sidebar-project-{project_id}-count"))
+                                .test_support()
+                                .aria_label(format!("{thread_count} threads"))
+                                .flex_none()
+                                .text_size(px(theme.font_ui_secondary()))
+                                .text_color(theme.token_text_muted())
+                                .child(thread_count.to_string()),
+                        )
+                    })
             }
             TreeRow::Thread {
                 thread,
@@ -195,90 +266,118 @@ impl WorkspaceSidebar {
                                 .focus_ring_style(window, cx),
                         )
                     })
-                    .on_click(cx.listener({
-                        let pane_id = pane_id.clone();
-                        move |this, _, _, cx| {
-                            if let Some(pane_id) = pane_id.clone() {
-                                this.focus_pane_async(&pane_id, cx);
-                                cx.emit(SidebarEvent::PaneFocused(pane_id));
+                    .when(!rail, |el| {
+                        el.on_click(cx.listener({
+                            let pane_id = pane_id.clone();
+                            move |this, _, _, cx| {
+                                if let Some(pane_id) = pane_id.clone() {
+                                    this.focus_pane_async(&pane_id, cx);
+                                    cx.emit(SidebarEvent::PaneFocused(pane_id));
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(theme.space_2()))
-                            .w_full()
-                            .child(
-                                div()
-                                    .id(format!("sidebar-thread-{}-state", thread.id))
-                                    .test_support()
-                                    .w(px(MARK_SIZE_PX))
-                                    .flex_none()
-                                    .flex()
-                                    .justify_center()
-                                    .child(match state {
-                                        session_status::RowState::Working
-                                        | session_status::RowState::Idle => {
-                                            self.status_indicator(&thread.id, thread.status, theme)
-                                        }
-                                        session_status::RowState::None => div().into_any_element(),
-                                        session_status::RowState::Offline => {
-                                            Icon::new(IconName::TriangleAlert)
+                        }))
+                    })
+                    .when(rail, |el| {
+                        el.items_center().justify_center().child(self.rail_glyph(
+                            format!("sidebar-thread-{}-rail", thread.id),
+                            thread.label.clone(),
+                            status_line.clone(),
+                            Some(*brand),
+                            None,
+                            PANE_ROW_PX,
+                            cx.listener({
+                                let pane_id = pane_id.clone();
+                                move |this, _, _, cx| {
+                                    if let Some(pane_id) = pane_id.clone() {
+                                        this.focus_pane_async(&pane_id, cx);
+                                        cx.emit(SidebarEvent::PaneFocused(pane_id));
+                                    }
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .when(!rail, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme.space_2()))
+                                .w_full()
+                                .child(
+                                    div()
+                                        .id(format!("sidebar-thread-{}-state", thread.id))
+                                        .test_support()
+                                        .w(px(MARK_SIZE_PX))
+                                        .flex_none()
+                                        .flex()
+                                        .justify_center()
+                                        .child(match state {
+                                            session_status::RowState::Working
+                                            | session_status::RowState::Idle => self
+                                                .status_indicator(&thread.id, thread.status, theme),
+                                            session_status::RowState::None => {
+                                                div().into_any_element()
+                                            }
+                                            session_status::RowState::Offline => {
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(ICON_SIZE_PX))
+                                                    .text_color(theme.warning_amber)
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("sidebar-thread-{}-brand", thread.id))
+                                        .test_support()
+                                        .aria_label(
+                                            thread
+                                                .agent
+                                                .clone()
+                                                .unwrap_or_else(|| "Agent".to_string()),
+                                        )
+                                        .child(
+                                            Icon::new(*brand)
                                                 .size(px(ICON_SIZE_PX))
-                                                .text_color(theme.warning_amber)
-                                                .into_any_element()
-                                        }
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("sidebar-thread-{}-brand", thread.id))
-                                    .test_support()
-                                    .aria_label(
-                                        thread.agent.clone().unwrap_or_else(|| "Agent".to_string()),
-                                    )
-                                    .child(
-                                        Icon::new(*brand)
-                                            .size(px(ICON_SIZE_PX))
-                                            .text_color(theme.token_text_muted()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("sidebar-thread-{}-title", thread.id))
-                                    .test_support()
-                                    .aria_label(thread.label.clone())
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(theme.font_ui_body()))
-                                    .text_color(theme.text_primary())
-                                    .child(if rail {
-                                        String::new()
-                                    } else {
-                                        thread.label.clone()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("sidebar-thread-{}-model", thread.id))
-                                    .test_support()
-                                    .aria_label(model_line.clone())
-                                    .flex_none()
-                                    .truncate()
-                                    .text_size(px(theme.font_ui_secondary()))
-                                    .text_color(theme.token_text_muted())
-                                    .child(if rail {
-                                        String::new()
-                                    } else {
-                                        model_line.clone()
-                                    }),
-                            ),
-                    )
+                                                .text_color(theme.token_text_muted()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("sidebar-thread-{}-title", thread.id))
+                                        .test_support()
+                                        .aria_label(thread.label.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(theme.font_ui_body()))
+                                        .text_color(theme.text_primary())
+                                        .child(if rail {
+                                            String::new()
+                                        } else {
+                                            thread.label.clone()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("sidebar-thread-{}-model", thread.id))
+                                        .test_support()
+                                        .aria_label(model_line.clone())
+                                        .flex_none()
+                                        .truncate()
+                                        .text_size(px(theme.font_ui_secondary()))
+                                        .text_color(theme.token_text_muted())
+                                        .child(if rail {
+                                            String::new()
+                                        } else {
+                                            model_line.clone()
+                                        }),
+                                ),
+                        )
+                    })
                     .when(!status_line.is_empty() && !rail, |el| {
                         el.child(
                             div()
@@ -310,17 +409,8 @@ impl WorkspaceSidebar {
                 let count = header_count(*working, *agent_count);
                 ListRow::new(format!("sidebar-workspace-{}", workspace.id))
                     .test_support()
-                    .on_hover(cx.listener({
-                        let target = RowTarget::Workspace(id.clone());
-                        move |this, hovered: &bool, _, cx| {
-                            this.set_hovered(&target, *hovered, cx);
-                        }
-                    }))
                     .h(px(HEADER_ROW_PX))
                     .min_h(px(HEADER_ROW_PX))
-                    .gap(px(theme.space_2()))
-                    .pl(px(tree_indent(theme, 0)))
-                    .pr(px(2.0 * TOUCH_TARGET_PX + theme.space_1()))
                     .role(gpui_kit::Role::TreeItem)
                     .aria_expanded(!collapsed)
                     .aria_label(workspace.label.clone())
@@ -339,77 +429,101 @@ impl WorkspaceSidebar {
                                 .focus_ring_style(window, cx),
                         )
                     })
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| {
-                            if this.search_input.read(cx).value().trim().is_empty() {
-                                this.toggle_workspace(&id, cx);
+                    .when(rail, |el| el.justify_center().px(px(0.0)))
+                    .when(!rail, |el| {
+                        el.on_hover(cx.listener({
+                            let target = RowTarget::Workspace(id.clone());
+                            move |this, hovered: &bool, _, cx| {
+                                this.set_hovered(&target, *hovered, cx);
                             }
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id(format!("sidebar-workspace-{}-state", workspace.id))
-                            .test_support()
-                            .w(px(MARK_SIZE_PX))
-                            .flex_none()
-                            .flex()
-                            .justify_center()
-                            .child(self.aggregate_indicator(&workspace.id, *state, theme)),
-                    )
-                    // The rail has no room for a chevron beside the row menu;
-                    // clicking the row still expands it.
+                        }))
+                        .gap(px(theme.space_2()))
+                        .pl(px(tree_indent(theme, 0)))
+                        .pr(px(2.0 * TOUCH_TARGET_PX + theme.space_1()))
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _, _, cx| {
+                                if this.search_input.read(cx).value().trim().is_empty() {
+                                    this.toggle_workspace(&id, cx);
+                                }
+                            }
+                        }))
+                    })
+                    .when(rail, |el| {
+                        el.child(self.rail_glyph(
+                            format!("sidebar-workspace-{}-rail", workspace.id),
+                            workspace.label.clone(),
+                            count.clone(),
+                            Some(IconName::Folder),
+                            None,
+                            HEADER_ROW_PX,
+                            cx.listener({
+                                let id = id.clone();
+                                move |this, _, _, cx| {
+                                    if this.search_input.read(cx).value().trim().is_empty() {
+                                        this.toggle_workspace(&id, cx);
+                                    }
+                                }
+                            }),
+                        ))
+                    })
                     .when(!rail, |el| {
                         el.child(
+                            div()
+                                .id(format!("sidebar-workspace-{}-state", workspace.id))
+                                .test_support()
+                                .w(px(MARK_SIZE_PX))
+                                .flex_none()
+                                .flex()
+                                .justify_center()
+                                .child(self.aggregate_indicator(&workspace.id, *state, theme)),
+                        )
+                        .child(
                             Icon::new(chevron)
                                 .size(px(12.0))
                                 .text_color(theme.token_text_muted()),
                         )
-                    })
-                    .when(!editing, |el| {
-                        el.child(
+                        .when(!editing, |el| {
+                            el.child(
+                                div()
+                                    .id(format!("sidebar-workspace-{}-label", workspace.id))
+                                    .test_support()
+                                    .aria_label(workspace.label.clone())
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(theme.font_ui_secondary()))
+                                    .text_color(theme.text_primary())
+                                    .child(workspace.label.clone()),
+                            )
+                        })
+                        .when(editing, |el| {
+                            el.child(self.rename_field(&format!("sidebar-workspace-{id}"), cx))
+                        })
+                        .child(
                             div()
-                                .id(format!("sidebar-workspace-{}-label", workspace.id))
+                                .id(format!("sidebar-workspace-{}-count", workspace.id))
                                 .test_support()
-                                .aria_label(workspace.label.clone())
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(theme.font_ui_secondary()))
-                                .text_color(theme.text_primary())
-                                .child(if rail {
+                                .aria_label(if count.is_empty() {
                                     String::new()
                                 } else {
-                                    workspace.label.clone()
-                                }),
+                                    format!("{count} working agents")
+                                })
+                                .flex_none()
+                                .text_size(px(theme.font_ui_secondary()))
+                                .text_color(theme.token_text_muted())
+                                .child(count),
                         )
+                        .child(self.render_row_controls(
+                            &RowTarget::Workspace(id.clone()),
+                            HEADER_ROW_PX,
+                            scale,
+                            focused,
+                            rail,
+                            None,
+                            cx,
+                        ))
                     })
-                    .when(editing, |el| {
-                        el.child(self.rename_field(&format!("sidebar-workspace-{id}"), cx))
-                    })
-                    .child(
-                        div()
-                            .id(format!("sidebar-workspace-{}-count", workspace.id))
-                            .test_support()
-                            .aria_label(if count.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{count} working agents")
-                            })
-                            .flex_none()
-                            .text_size(px(theme.font_ui_secondary()))
-                            .text_color(theme.token_text_muted())
-                            .child(if rail { String::new() } else { count }),
-                    )
-                    .child(self.render_row_controls(
-                        &RowTarget::Workspace(id.clone()),
-                        HEADER_ROW_PX,
-                        scale,
-                        focused || rail,
-                        rail,
-                        None,
-                        cx,
-                    ))
             }
             TreeRow::Pane {
                 agent,
@@ -442,15 +556,17 @@ impl WorkspaceSidebar {
                     && matches!(cursor, Some(TreeCursor::Pane(id)) if id == &agent.pane_id);
                 ListRow::new(format!("sidebar-pane-{}", agent.pane_id))
                     .test_support()
-                    .on_hover(cx.listener({
-                        let target = RowTarget::Pane(pane_id.clone());
-                        move |this, hovered: &bool, _, cx| {
-                            this.set_hovered(&target, *hovered, cx);
-                        }
-                    }))
+                    .when(!rail, |el| {
+                        el.on_hover(cx.listener({
+                            let target = RowTarget::Pane(pane_id.clone());
+                            move |this, hovered: &bool, _, cx| {
+                                this.set_hovered(&target, *hovered, cx);
+                            }
+                        }))
+                    })
                     .role(gpui_kit::Role::Row)
                     .aria_selected(selected)
-                    .aria_label(row_title)
+                    .aria_label(row_title.clone())
                     .when(!status_line.is_empty(), |el| {
                         el.aria_description(status_line.clone())
                     })
@@ -475,114 +591,141 @@ impl WorkspaceSidebar {
                                 .focus_ring_style(window, cx),
                         )
                     })
-                    .on_click(cx.listener({
-                        let pane_id = pane_id.clone();
-                        move |this, _, _, cx| {
-                            this.focus_pane_async(&pane_id, cx);
-                            cx.emit(SidebarEvent::PaneFocused(pane_id.clone()));
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(theme.space_2()))
-                            .pr(px(96.0 * scale))
-                            .w_full()
-                            .child(
-                                div()
-                                    .id(format!("sidebar-pane-{}-state", agent.pane_id))
-                                    .test_support()
-                                    .w(px(MARK_SIZE_PX))
-                                    .flex_none()
-                                    .flex()
-                                    .justify_center()
-                                    .child(match state {
-                                        session_status::RowState::Working
-                                        | session_status::RowState::Idle => self.status_indicator(
-                                            &agent.pane_id,
-                                            agent.status,
-                                            theme,
-                                        ),
-                                        session_status::RowState::None => div().into_any_element(),
-                                        session_status::RowState::Offline => {
-                                            Icon::new(IconName::TriangleAlert)
-                                                .size(px(ICON_SIZE_PX))
-                                                .text_color(theme.warning_amber)
-                                                .into_any_element()
-                                        }
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(format!("sidebar-pane-{}-brand", agent.pane_id))
-                                    .test_support()
-                                    .aria_label(agent.agent_name.clone())
-                                    .child(
-                                        Icon::new(*brand)
-                                            .size(px(ICON_SIZE_PX))
-                                            .text_color(theme.token_text_muted()),
-                                    ),
-                            )
-                            .when(!editing, |el| {
-                                el.child(
+                    .when(!rail, |el| {
+                        el.on_click(cx.listener({
+                            let pane_id = pane_id.clone();
+                            move |this, _, _, cx| {
+                                this.focus_pane_async(&pane_id, cx);
+                                cx.emit(SidebarEvent::PaneFocused(pane_id.clone()));
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .when(rail, |el| {
+                        el.items_center().justify_center().child(self.rail_glyph(
+                            format!("sidebar-pane-{}-rail", agent.pane_id),
+                            row_title.clone(),
+                            status_line.clone(),
+                            Some(*brand),
+                            None,
+                            PANE_ROW_PX,
+                            cx.listener({
+                                let pane_id = pane_id.clone();
+                                move |this, _, _, cx| {
+                                    this.focus_pane_async(&pane_id, cx);
+                                    cx.emit(SidebarEvent::PaneFocused(pane_id.clone()));
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .when(!rail, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme.space_2()))
+                                .pr(px(96.0 * scale))
+                                .w_full()
+                                .child(
                                     div()
-                                        .id(format!("sidebar-pane-{}-title", agent.pane_id))
+                                        .id(format!("sidebar-pane-{}-state", agent.pane_id))
                                         .test_support()
-                                        .aria_label(agent.title.clone())
-                                        .flex_1()
-                                        .min_w(px(0.0))
+                                        .w(px(MARK_SIZE_PX))
+                                        .flex_none()
+                                        .flex()
+                                        .justify_center()
+                                        .child(match state {
+                                            session_status::RowState::Working
+                                            | session_status::RowState::Idle => self
+                                                .status_indicator(
+                                                    &agent.pane_id,
+                                                    agent.status,
+                                                    theme,
+                                                ),
+                                            session_status::RowState::None => {
+                                                div().into_any_element()
+                                            }
+                                            session_status::RowState::Offline => {
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(ICON_SIZE_PX))
+                                                    .text_color(theme.warning_amber)
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(format!("sidebar-pane-{}-brand", agent.pane_id))
+                                        .test_support()
+                                        .aria_label(agent.agent_name.clone())
+                                        .child(
+                                            Icon::new(*brand)
+                                                .size(px(ICON_SIZE_PX))
+                                                .text_color(theme.token_text_muted()),
+                                        ),
+                                )
+                                .when(!editing, |el| {
+                                    el.child(
+                                        div()
+                                            .id(format!("sidebar-pane-{}-title", agent.pane_id))
+                                            .test_support()
+                                            .aria_label(agent.title.clone())
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .truncate()
+                                            .text_size(px(theme.font_ui_body()))
+                                            .text_color(theme.text_primary())
+                                            .child(if rail {
+                                                String::new()
+                                            } else {
+                                                display_name.clone()
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(format!("sidebar-pane-{}-model", agent.pane_id))
+                                        .test_support()
+                                        .aria_label(model_line.clone())
+                                        .flex_none()
                                         .truncate()
-                                        .text_size(px(theme.font_ui_body()))
-                                        .text_color(theme.text_primary())
+                                        .text_size(px(theme.font_ui_secondary()))
+                                        .text_color(theme.token_text_muted())
                                         .child(if rail {
                                             String::new()
                                         } else {
-                                            display_name.clone()
+                                            model_line.clone()
                                         }),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .id(format!("sidebar-pane-{}-model", agent.pane_id))
-                                    .test_support()
-                                    .aria_label(model_line.clone())
-                                    .flex_none()
-                                    .truncate()
-                                    .text_size(px(theme.font_ui_secondary()))
-                                    .text_color(theme.token_text_muted())
-                                    .child(if rail {
-                                        String::new()
+                                .when(editing, |el| {
+                                    el.child(
+                                        self.rename_field(&format!("sidebar-pane-{pane_id}"), cx),
+                                    )
+                                })
+                                .when(needs_input, |el| {
+                                    el.child(
+                                        StatusPill::from_state(SessionState::NeedsInput, theme, 0)
+                                            .id(format!("sidebar-pane-{}-badge", agent.pane_id))
+                                            .test_support(),
+                                    )
+                                })
+                                .child(self.render_row_controls(
+                                    &RowTarget::Pane(pane_id.clone()),
+                                    TOUCH_TARGET_PX,
+                                    scale,
+                                    keyboard_reveal || rail,
+                                    rail,
+                                    Some(if status_line.is_empty() {
+                                        "Session".to_string()
                                     } else {
-                                        model_line.clone()
+                                        status_line.clone()
                                     }),
-                            )
-                            .when(editing, |el| {
-                                el.child(self.rename_field(&format!("sidebar-pane-{pane_id}"), cx))
-                            })
-                            .when(needs_input, |el| {
-                                el.child(
-                                    StatusPill::from_state(SessionState::NeedsInput, theme, 0)
-                                        .id(format!("sidebar-pane-{}-badge", agent.pane_id))
-                                        .test_support(),
-                                )
-                            })
-                            .child(self.render_row_controls(
-                                &RowTarget::Pane(pane_id.clone()),
-                                TOUCH_TARGET_PX,
-                                scale,
-                                keyboard_reveal || rail,
-                                rail,
-                                Some(if status_line.is_empty() {
-                                    "Session".to_string()
-                                } else {
-                                    status_line.clone()
-                                }),
-                                cx,
-                            )),
-                    )
+                                    cx,
+                                )),
+                        )
+                    })
             }
         }
     }

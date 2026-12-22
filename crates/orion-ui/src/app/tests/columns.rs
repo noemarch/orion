@@ -578,3 +578,83 @@ crate::orion_test!(
         }
     }
 );
+
+crate::orion_test!(
+    fn the_changes_lens_suppresses_the_files_reader_empty_state_while_the_diff_shows_a_file(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::files_entities::{RepoDiffFileList, RepoDiffFilePatch};
+
+        let path = "crates/orion-ui/src/review_pane.rs";
+        let file = json!({
+            "path": path, "old_path": null, "status": "modified",
+            "additions": 2, "deletions": 1, "binary": null,
+        });
+        let repository = json!({
+            "root": "C:/work/orion", "branch": "main",
+            "head": "4c1f0d2e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+            "detached": false, "unborn": false,
+        });
+        let list = RepoDiffFileList::parse(&json!({
+            "repository": repository,
+            "scope": "workspace", "base": null, "head": null,
+            "files": [file], "total": 1, "truncated": false,
+        }))
+        .expect("list");
+        let patch = RepoDiffFilePatch::parse(&json!({
+            "repository": repository,
+            "scope": "workspace", "base": null, "head": null,
+            "file": file,
+            "patch": "@@ -1,2 +1,2 @@\n-old\n+new\n same\n",
+            "unavailable": null, "truncated": false,
+        }))
+        .expect("patch");
+
+        let fixture = Arc::new(ShellFixture::new().with_attached_pane("p1"));
+        let runtime: Arc<dyn Runtime> = fixture;
+        // 1100 wide: below the review-column breakpoint, so the classic layout
+        // paints the Files surface beside the Changes surface.
+        let window = cx.open_window(size(px(1100.0), px(800.0)), |window, cx| {
+            OrionApp::with_runtime(window, cx, runtime, None)
+        });
+        let root = window.root(cx).expect("the shell window");
+        let handle: gpui_kit::AnyWindowHandle = window.into();
+        cx.update_window(handle, |_, _, app| {
+            root.update(app, |app, cx| {
+                app.set_lens_for_test(Lens::Changes, cx);
+                let changes = app.changes_view_for_test().clone();
+                changes.update(cx, |view, _cx| {
+                    view.apply_list(list);
+                    view.apply_patch(patch);
+                });
+            });
+        })
+        .expect("the window");
+        let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+        // The pane attach is a one-shot task spawned from the first render;
+        // park so the file tree learns its root, then render again so the
+        // diff's selection can open in the reader.
+        cx.run_until_parked();
+        let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+        cx.update(|app| {
+            let root = root.read(app);
+            assert_eq!(
+                root.changes_view_for_test().read(app).selected_path(),
+                Some(path),
+                "the diff column auto-selected the changed file"
+            );
+            let reader = root.file_tree_for_test().read(app);
+            let reader = reader.file_reader().read(app);
+            assert_eq!(
+                reader.path(),
+                None,
+                "the Files reader still holds nothing open"
+            );
+            assert!(
+                reader.placeholder_suppressed(),
+                "the reader does not claim nothing is open while the diff shows a file"
+            );
+        });
+    }
+);

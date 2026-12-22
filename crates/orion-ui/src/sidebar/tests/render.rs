@@ -855,3 +855,42 @@ crate::orion_test!(
         );
     }
 );
+crate::orion_test!(
+    fn the_narrow_rail_shows_one_identity_glyph_and_no_overflow_menu(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::size;
+        use gpui_kit::test::TestWindowExt;
+
+        let runtime: Arc<dyn Runtime> = Arc::new(TreeFixture::new(tree_snapshot()));
+        // A real 64px-wide window: the rail is chosen from the window's own
+        // bounds, so a drawn element in a wider window would stay wide.
+        let window = cx.open_window(size(px(64.0), px(800.0)), |window, cx| {
+            let sidebar = cx.new(|cx| WorkspaceSidebar::new(window, cx));
+            sidebar.update(cx, |sidebar, _cx| sidebar.attach(runtime));
+            gpui_kit::base::Root::new(sidebar, window, cx)
+        });
+        let handle: AnyWindowHandle = window.into();
+        let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+        cx.update_window(handle, |_, window, _| {
+            assert!(
+                window.try_find("sidebar-workspace-ws-1-rail").is_some(),
+                "the workspace keeps one identity glyph in the rail"
+            );
+            assert!(
+                window.try_find("sidebar-workspace-ws-1-menu").is_none(),
+                "the rail does not draw the overflow menu it cannot fit"
+            );
+            assert!(
+                window.try_find("sidebar-pane-p1-rail").is_some(),
+                "the pane keeps one identity glyph in the rail"
+            );
+            assert!(
+                window.try_find("sidebar-pane-p1-menu").is_none(),
+                "the pane's overflow menu is hidden in the rail, not clipped"
+            );
+        })
+        .expect("the sidebar window");
+    }
+);

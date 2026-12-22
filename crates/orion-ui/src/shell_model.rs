@@ -99,8 +99,16 @@ pub const SPLITTER_WIDTH_PX: f32 = 8.0;
 /// Clamp a requested tree width so the reader keeps [`READER_WIDTH_MIN`] of
 /// whatever room the view received, with the splitter's column taken off too.
 pub fn clamp_tree_width(requested: f32, available: f32) -> f32 {
-    let max = (available - READER_WIDTH_MIN - SPLITTER_WIDTH_PX).max(TREE_WIDTH_MIN);
-    requested.clamp(TREE_WIDTH_MIN, max)
+    if available <= 0.0 {
+        // No room measured yet: keep the tree's own minimum so the first
+        // frame still shows a tree.
+        return TREE_WIDTH_MIN;
+    }
+    // The reader's floor is a readability floor, so it wins over the tree's
+    // preferred minimum when the room cannot hold both: the tree shrinks
+    // first, and only a view narrower than the reader alone leaves it nothing.
+    let max = (available - READER_WIDTH_MIN - SPLITTER_WIDTH_PX).max(0.0);
+    requested.clamp(TREE_WIDTH_MIN.min(max), max)
 }
 
 pub struct HeaderModel {
@@ -575,8 +583,12 @@ mod tests {
             clamp_tree_width(10_000.0, FILES_SURFACE_WIDTH_WIDE),
             FILES_SURFACE_WIDTH_WIDE - READER_WIDTH_MIN - SPLITTER_WIDTH_PX
         );
-        // Narrow room still leaves the reader its floor.
-        assert_eq!(clamp_tree_width(TREE_WIDTH_DEFAULT, 300.0), TREE_WIDTH_MIN);
+        // Narrow room: the reader's floor wins, so the tree shrinks below its
+        // preferred minimum and the reader still gets READER_WIDTH_MIN.
+        let narrow = 300.0;
+        let tree = clamp_tree_width(TREE_WIDTH_DEFAULT, narrow);
+        assert_eq!(tree, narrow - READER_WIDTH_MIN - SPLITTER_WIDTH_PX);
+        assert_eq!(narrow - tree - SPLITTER_WIDTH_PX, READER_WIDTH_MIN);
     }
 
     #[::core::prelude::v1::test]

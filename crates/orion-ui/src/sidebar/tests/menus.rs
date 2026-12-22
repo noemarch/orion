@@ -479,7 +479,7 @@ crate::orion_test!(
         // The confirmation is a Root-owned overlay, so the sidebar is
         // opened under a kit Root, as production's `gpui_kit::open_window`
         // puts it, instead of as a bare test-window root.
-        let window = cx.open_window(size(px(264.0), px(800.0)), |window, cx| {
+        let window = cx.open_window(size(px(1000.0), px(800.0)), |window, cx| {
             let sidebar = cx.new(|cx| WorkspaceSidebar::new(window, cx));
             sidebar.update(cx, |sidebar, _cx| sidebar.attach(runtime.clone()));
             gpui_kit::base::Root::new(sidebar, window, cx)
@@ -513,7 +513,7 @@ crate::orion_test!(
         snapshot["workspaces"][0]["agent_status"] = json!("working");
         let fixture = Arc::new(TreeFixture::new(snapshot));
         let runtime: Arc<dyn Runtime> = fixture.clone();
-        let window = cx.open_window(size(px(264.0), px(800.0)), |window, cx| {
+        let window = cx.open_window(size(px(1000.0), px(800.0)), |window, cx| {
             let sidebar = cx.new(|cx| WorkspaceSidebar::new(window, cx));
             sidebar.update(cx, |sidebar, _cx| sidebar.attach(runtime.clone()));
             gpui_kit::base::Root::new(sidebar, window, cx)

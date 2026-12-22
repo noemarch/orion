@@ -1333,7 +1333,17 @@ impl Render for ChangesView {
                     // Hunk-state-driven: diff_line_numbers owns both the line
                     // numbers and the classification the colors come from.
                     let diff = diff_line_numbers(text);
-                    let mut patch_lines = div().id(self.next_row_id()).flex().flex_col().px_3();
+                    // Code is never character-wrapped: each line keeps its full
+                    // width and the patch column scrolls horizontally instead,
+                    // so a token like `Panel::new("review-pane")` stays intact.
+                    // `items_start` stops the column from stretching a row to
+                    // the viewport, which is what lets the row keep its width.
+                    let mut patch_lines = div()
+                        .id(self.next_row_id())
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .px_3();
                     for line in diff {
                         let shown = if line.text.is_empty() {
                             " ".to_string()
@@ -1345,29 +1355,34 @@ impl Render for ChangesView {
                                 .id(self.next_row_id())
                                 .flex()
                                 .flex_row()
+                                .flex_none()
                                 .child(diff_gutter(line.old_no, None, &theme))
                                 .child(diff_gutter(line.new_no, None, &theme))
-                                // The diff reader is the narrowest column: let
-                                // the line shrink and wrap inside it instead of
-                                // running under its right edge, cut mid-word.
-                                .child(div().flex_1().min_w(px(0.0)).child(
-                                    StyledText::new(shown).with_default_highlights(
-                                        &TextStyle {
-                                            color: patch_color(line.kind),
-                                            font_size: px(theme.font_ui_secondary()).into(),
-                                            ..Default::default()
-                                        },
-                                        [(0..line.text.len(), patch_highlight(line.kind))],
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .debug_selector(|| "changes-patch-line".to_string())
+                                        .flex_none()
+                                        .whitespace_nowrap()
+                                        .child(StyledText::new(shown).with_default_highlights(
+                                            &TextStyle {
+                                                color: patch_color(line.kind),
+                                                font_size: px(theme.font_ui_secondary()).into(),
+                                                ..Default::default()
+                                            },
+                                            [(0..line.text.len(), patch_highlight(line.kind))],
+                                        )),
+                                ),
                         );
                     }
                     patch_column = patch_column.child(
                         div()
                             .id("changes-patch-scroll")
+                            .debug_selector(|| "changes-patch-scroll".to_string())
                             .flex_1()
+                            .min_w(px(0.0))
                             .min_h(px(0.0))
                             .overflow_y_scroll()
+                            .overflow_x_scroll()
                             .track_scroll(&self.patch_scroll)
                             .child(patch_lines),
                     );
@@ -2119,6 +2134,38 @@ mod tests {
             assert!(
                 cx.debug_bounds("changes-row").is_none(),
                 "a clean tree lists no files"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn a_long_patch_line_scrolls_instead_of_wrapping(cx: &mut gpui_kit::TestAppContext) {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|_window, app| app.new(ChangesView::new));
+            let long = "x".repeat(200);
+            let patch = format!("@@ -1 +1 @@ {long}\n");
+            cx.draw(point(px(0.), px(0.)), size(px(400.), px(600.)), |_, cx| {
+                view.update(cx, |v, _cx| {
+                    v.set_available_width(400.0);
+                    v.apply_patch(
+                        RepoDiffFilePatch::parse(&patch_json("a.rs", Some(patch.as_str()), None))
+                            .expect("parse"),
+                    );
+                });
+                div().w(px(400.0)).h_full().child(view.clone())
+            });
+            let scroll = cx
+                .debug_bounds("changes-patch-scroll")
+                .expect("the patch scroll container");
+            let line = cx
+                .debug_bounds("changes-patch-line")
+                .expect("the first patch line");
+            assert!(
+                line.size.width > scroll.size.width,
+                "a long code line keeps its width and overflows into the horizontal \
+                 scroll instead of wrapping (line {}, viewport {})",
+                line.size.width,
+                scroll.size.width
             );
         }
     );

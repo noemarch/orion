@@ -239,6 +239,12 @@ impl OrionApp {
         &self.changes_view
     }
 
+    /// The Files surface, so a test can prove its reader agrees with the diff
+    /// column about the open file.
+    pub(crate) fn file_tree_for_test(&self) -> &Entity<crate::files_view::FileTree> {
+        &self.file_tree
+    }
+
     /// The main terminal view, so a capture can prove the fixture's PTY output
     /// reached the grid instead of the starting placeholder.
     pub(crate) fn terminal_pane_for_test(&self) -> &Entity<TerminalPane> {

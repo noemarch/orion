@@ -385,6 +385,15 @@ impl FileTree {
         self.refresh(cx);
     }
 
+    /// Tell the reader whether the diff column beside it is showing a file.
+    /// When one is, the reader's "No file open" empty state is suppressed: it
+    /// would contradict the diff on screen. Nothing is fetched or selected.
+    pub fn set_review_has_file(&mut self, has_file: bool, cx: &mut Context<Self>) {
+        self.file_reader.update(cx, |reader, _cx| {
+            reader.set_placeholder_suppressed(has_file)
+        });
+    }
+
     /// The reader asked for the data again: clear the failure and re-issue
     /// the fetches.
     pub fn retry(&mut self, cx: &mut Context<Self>) {

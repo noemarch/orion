@@ -208,14 +208,15 @@ impl Render for OrionApp {
                     // and each keeps its own inner split. Each view is told the
                     // width its surface really receives so its splitter clamps
                     // against real room.
-                    let mut main_room = window_w - sidebar_w;
+                    let mut main_room =
+                        (window_w - sidebar_w - panel_row_chrome(&Theme::current())).max(0.0);
                     if split_second.is_some() {
                         // The split canvas shows a second pane beside this one;
                         // each half gets half the main column.
                         main_room /= 2.0;
                     }
                     // In the classic layout both surfaces are cramped. Files
-                    // takes at most its design width and at most 48% of the
+                    // takes at most its design width and at most 52% of the
                     // room, so the diff reader keeps the larger share instead
                     // of being the narrowest column.
                     let files_room = if layout.rail {
@@ -232,6 +233,13 @@ impl Render for OrionApp {
                         .update(cx, |view, _cx| view.set_available_width(files_room));
                     self.changes_view
                         .update(cx, |view, _cx| view.set_available_width(changes_room));
+                    // The diff column auto-selects the first changed file. The
+                    // Files reader does not claim nothing is open while the
+                    // review column is showing one: its empty state is
+                    // suppressed, and comes back when there is nothing to show.
+                    let diff_showing = self.changes_view.read(cx).selected_path().is_some();
+                    self.file_tree
+                        .update(cx, |view, cx| view.set_review_has_file(diff_showing, cx));
                     let files_surface = div()
                         .id("changes-left")
                         .flex()
@@ -283,7 +291,9 @@ impl Render for OrionApp {
                         // Same two-surface layout as the main canvas, inside
                         // this half of the split, with the half's width pushed
                         // to both views.
-                        let split_room = (window_w - sidebar_w) / 2.0;
+                        let split_room =
+                            (window_w - sidebar_w - panel_row_chrome(&Theme::current())).max(0.0)
+                                / 2.0;
                         let files_room = if layout.rail {
                             split_room
                         } else {
@@ -298,6 +308,12 @@ impl Render for OrionApp {
                             .update(cx, |view, _cx| view.set_available_width(files_room));
                         self.split_changes_view
                             .update(cx, |view, _cx| view.set_available_width(changes_room));
+                        // Same coherence as the main canvas: the diff's
+                        // auto-selection suppresses this surface's empty copy.
+                        let diff_showing =
+                            self.split_changes_view.read(cx).selected_path().is_some();
+                        self.split_file_tree
+                            .update(cx, |view, cx| view.set_review_has_file(diff_showing, cx));
                         let files_surface = div()
                             .id("split-changes-left")
                             .flex()
@@ -458,13 +474,29 @@ impl Render for OrionApp {
                                     },
                                 ),
                         )
-                        .child(match self.right_column_mode {
-                            RightColumnMode::Review => self.review_pane.clone().into_any_element(),
-                            RightColumnMode::Transcript => {
-                                self.transcript_view.clone().into_any_element()
-                            }
-                            RightColumnMode::SourceControl => {
-                                self.source_control.clone().into_any_element()
+                        .child({
+                            // The diff card chooses a readable layout from the
+                            // column's real width, not the window's: the
+                            // reference split already took the sidebar, the
+                            // conversation and the row chrome off it.
+                            let review_room = reference.review_w
+                                + if sidebar_visible(self.sidebar_open) {
+                                    0.0
+                                } else {
+                                    reference.sidebar_w
+                                };
+                            self.review_pane
+                                .update(cx, |view, _cx| view.set_available_width(review_room));
+                            match self.right_column_mode {
+                                RightColumnMode::Review => {
+                                    self.review_pane.clone().into_any_element()
+                                }
+                                RightColumnMode::Transcript => {
+                                    self.transcript_view.clone().into_any_element()
+                                }
+                                RightColumnMode::SourceControl => {
+                                    self.source_control.clone().into_any_element()
+                                }
                             }
                         }),
                 );
