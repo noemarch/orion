@@ -30,6 +30,15 @@ pub(crate) struct ShellFixture {
     /// The one live pane handle this fixture exposes, when a caller asks one
     /// to attach. Default `None` keeps the shell's placeholder views.
     pane: Option<Arc<dyn PaneHandle>>,
+    /// Optional answers for the richer surfaces (Review, Source Control and
+    /// Changes). Left `Null` they answer exactly as before, so a test that
+    /// never asks for them sees no change.
+    diff_files: Value,
+    diff_file_patch: Value,
+    directories: Value,
+    git_history: Value,
+    git_compare: Value,
+    git_pr: Value,
 }
 
 impl ShellFixture {
@@ -43,6 +52,12 @@ impl ShellFixture {
             calls: Arc::new(Mutex::new(Vec::new())),
             settings: json!({}),
             pane: None,
+            diff_files: Value::Null,
+            diff_file_patch: Value::Null,
+            directories: Value::Null,
+            git_history: Value::Null,
+            git_compare: Value::Null,
+            git_pr: Value::Null,
         }
     }
 
@@ -68,6 +83,55 @@ impl ShellFixture {
     /// Expose a live pane handle for `pane_id`, so the shell attaches it.
     pub(crate) fn with_attached_pane(mut self, pane_id: &str) -> Self {
         self.pane = Some(Arc::new(FixturePane::new(pane_id)));
+        self
+    }
+
+    /// Expose a live pane handle that also pushes `output` through the attach
+    /// sink, as a real PTY reader would. Each entry is one `pty-data` chunk.
+    pub(crate) fn with_attached_pane_output(mut self, pane_id: &str, output: Vec<String>) -> Self {
+        self.pane = Some(Arc::new(FixturePane::with_output(pane_id, output)));
+        self
+    }
+
+    /// Answer `GET /api/workspace/diff/files` with `files`.
+    pub(crate) fn with_diff_files(mut self, files: Value) -> Self {
+        self.diff_files = files;
+        self
+    }
+
+    /// Answer `GET /api/workspace/diff/file` with `patch`.
+    pub(crate) fn with_diff_file_patch(mut self, patch: Value) -> Self {
+        self.diff_file_patch = patch;
+        self
+    }
+
+    /// Answer `GET /api/workspace/directories` with `listing`.
+    pub(crate) fn with_directories(mut self, listing: Value) -> Self {
+        self.directories = listing;
+        self
+    }
+
+    /// Answer `GET /api/git/status` with `status`.
+    pub(crate) fn with_git_status(mut self, status: Value) -> Self {
+        self.git_status = status;
+        self
+    }
+
+    /// Answer `GET /api/git/history` with `history`.
+    pub(crate) fn with_git_history(mut self, history: Value) -> Self {
+        self.git_history = history;
+        self
+    }
+
+    /// Answer `GET /api/git/compare` with `compare`.
+    pub(crate) fn with_git_compare(mut self, compare: Value) -> Self {
+        self.git_compare = compare;
+        self
+    }
+
+    /// Answer `GET /api/git/pr` with `pr`.
+    pub(crate) fn with_git_pr(mut self, pr: Value) -> Self {
+        self.git_pr = pr;
         self
     }
 }
@@ -96,6 +160,25 @@ impl Runtime for ShellFixture {
         }
         if method == "GET" && path.starts_with("/api/git/status") {
             return (200, self.git_status.clone());
+        }
+        if method == "GET" && path.starts_with("/api/git/history") {
+            return (200, self.git_history.clone());
+        }
+        if method == "GET" && path.starts_with("/api/git/compare") {
+            return (200, self.git_compare.clone());
+        }
+        if method == "GET" && path.starts_with("/api/git/pr") {
+            return (200, self.git_pr.clone());
+        }
+        // `/files` is a prefix of `/file`, so the longer route is matched first.
+        if method == "GET" && path.starts_with("/api/workspace/diff/files") {
+            return (200, self.diff_files.clone());
+        }
+        if method == "GET" && path.starts_with("/api/workspace/diff/file") {
+            return (200, self.diff_file_patch.clone());
+        }
+        if method == "GET" && path.starts_with("/api/workspace/directories") {
+            return (200, self.directories.clone());
         }
         (200, Value::Null)
     }
@@ -305,6 +388,9 @@ pub(crate) fn timeless_shell_snapshot() -> Value {
 struct FixturePane {
     id: String,
     cwd: std::path::PathBuf,
+    /// Chunks the attach sink pushes as `pty-data`, in order. Empty by default:
+    /// the plain fixture never delivers output.
+    output: Vec<String>,
 }
 
 impl FixturePane {
@@ -312,6 +398,14 @@ impl FixturePane {
         Self {
             id: id.to_string(),
             cwd: std::path::PathBuf::from("C:/work/orion"),
+            output: Vec::new(),
+        }
+    }
+
+    fn with_output(id: &str, output: Vec<String>) -> Self {
+        Self {
+            output,
+            ..Self::new(id)
         }
     }
 }
@@ -354,12 +448,15 @@ impl PaneHandle for FixturePane {
     fn attach(
         &self,
         _connection: &str,
-        _sink: FrameSink,
+        sink: FrameSink,
         _role: orion_core::engine::pane::Role,
         _cols: u16,
         _rows: u16,
         _keep_size: bool,
     ) -> orion_core::Result<()> {
+        for chunk in &self.output {
+            sink(json!({ "type": "pty-data", "pane_id": self.id, "data": chunk }));
+        }
         Ok(())
     }
 

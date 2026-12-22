@@ -202,6 +202,48 @@ impl OrionApp {
     ) -> Self {
         Self::with_runtime(window, cx, engine, notice)
     }
+
+    /// Test seams for the offscreen captures (`visual_capture.rs`): reach the
+    /// state a click would reach, without a pointer. They change only local
+    /// shell state; the next render lays it out exactly as a click would.
+    pub(crate) fn set_right_column_mode_for_test(
+        &mut self,
+        mode: RightColumnMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_column_mode = mode;
+        cx.notify();
+    }
+
+    pub(crate) fn set_sidebar_open_for_test(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.sidebar_open = open;
+        cx.notify();
+    }
+
+    pub(crate) fn set_lens_for_test(&mut self, lens: Lens, cx: &mut Context<Self>) {
+        self.set_lens(lens, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_settings_for_test(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |view, cx| {
+            view.open_with_focus(None);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// The shared diff view, so a capture can prove it holds a file list and a
+    /// patch instead of a still-loading column.
+    pub(crate) fn changes_view_for_test(&self) -> &Entity<ChangesView> {
+        &self.changes_view
+    }
+
+    /// The main terminal view, so a capture can prove the fixture's PTY output
+    /// reached the grid instead of the starting placeholder.
+    pub(crate) fn terminal_pane_for_test(&self) -> &Entity<TerminalPane> {
+        &self.terminal_pane
+    }
 }
 
 pub fn run() {

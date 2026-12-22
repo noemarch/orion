@@ -67,6 +67,28 @@
 //!   and the chat print an elapsed label against the wall clock, and a capture
 //!   that changed every hour would not compare with the last one.
 //!
+//! The settled scenes below drive the real app to a populated state and let
+//! its fetches answer before capturing; each asserts the state it reached
+//! (an observed selector, a forbidden one, or the view's own content flag), so
+//! an empty column fails the test instead of writing a blank PNG.
+//!
+//! - `app-window-review`: the right column switched to Review, with the
+//!   fixture answering a two-file diff list and the selected file's patch.
+//! - `app-window-source-control`: the right column switched to Source Control,
+//!   with git status and commit history loaded. Compare and the PR section
+//!   stay idle: they are fetched only on a click.
+//! - `app-window-settings`: the settings modal open over the populated shell.
+//! - `app-window-terminal`: the Terminal lens, after the fixture pane pushed a
+//!   fixed agent session through the attach sink into the grid.
+//! - `app-window-changes`: the Changes lens at 1100 wide, the classic layout
+//!   where Files and the diff sit side by side, with a directory listing, a
+//!   changed file and its patch.
+//! - `app-window-narrow`: the populated shell at 760 wide, below the narrow
+//!   breakpoint: the sidebar is the rail and the review column is collapsed.
+//! - `app-window-sidebar-collapsed`: the populated shell with the sidebar
+//!   hidden, so the review column takes the whole row and no sessions list is
+//!   mounted.
+//!
 //! ```text
 //! cargo test -p orion-ui --lib visual_capture -- --nocapture
 //! ```
@@ -77,11 +99,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::app::tests::{populated_conversation, timeless_shell_snapshot, ShellFixture};
-use crate::app::OrionApp;
+use crate::app::{Lens, OrionApp};
 use crate::settings::Preferences;
-use crate::shell_model::{panel_row_chrome, reference_layout_in};
+use crate::shell_model::{panel_row_chrome, reference_layout_in, RightColumnMode};
 use crate::theme::{Density, Theme, ThemeMode, MARK_SIZE_PX, TOUCH_TARGET_PX};
 use crate::widgets::{EmptyState, ListRow, Panel, Segment, Segmented, StatusPill};
 use gpui_kit::assets::IconName;
@@ -99,6 +122,7 @@ use gpui_kit::{
 };
 use orion_core::runtime::Runtime;
 use orion_core::session_state::SessionState;
+use serde_json::{json, Value};
 
 /// Where captures are written. Outside the repository on purpose; see the
 /// module docs.
@@ -122,6 +146,16 @@ const SHELL: (f32, f32) = (1280.0, 800.0);
 /// The logical size of the real-app capture: 1280x800 logical, 2560x1600
 /// device px.
 const APP: (f32, f32) = (1280.0, 800.0);
+
+/// The logical size of the classic-layout capture: wide enough for a full
+/// sidebar, narrow enough that the review column collapses (below
+/// `REVIEW_COLLAPSE_BREAKPOINT_PX`), so the Changes lens shows Files beside
+/// the diff instead of the three-column layout.
+const CLASSIC: (f32, f32) = (1100.0, 800.0);
+
+/// The logical size of the narrow capture: below `NARROW_BREAKPOINT_PX`, so
+/// the sidebar becomes the 64px rail and the shell keeps the classic layout.
+const NARROW_APP: (f32, f32) = (760.0, 800.0);
 
 /// The baseline view: a themed window ground, a panel with a title, and the
 /// empty state that fills it. Small, but every token a design change usually
@@ -772,13 +806,13 @@ fn ready<T: 'static>(task: Task<T>) -> T {
     }
 }
 
-/// Renders one frame of the view `build` constructs in `mode` at `logical`
-/// size and returns the window to capture from.
-fn render<V: Render + 'static>(
+/// Opens the headless window for the view `build` constructs in `mode` at
+/// `logical` size, before any frame is drawn.
+fn open<V: Render + 'static>(
     mode: ThemeMode,
     logical: (f32, f32),
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
-) -> (AnyWindowHandle, HeadlessAppContext) {
+) -> (AnyWindowHandle, Entity<V>, HeadlessAppContext) {
     // The kit's asset source, so components that draw icons find them.
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_text_system(),
@@ -823,17 +857,20 @@ fn render<V: Render + 'static>(
         )
     });
     cx.run_until_parked();
-    let (handle, _) = ready(opening).expect("the headless window opens");
+    let (handle, entity) = ready(opening).expect("the headless window opens");
+    (handle, entity, cx)
+}
 
-    // Draw once so the window holds a scene to rasterise, after proving the
-    // geometry the capture is read against: the logical window size, the 2x
-    // device scale factor and the rem every kit size is relative to.
-    //
-    // The rem is not gpui's 16px default: `gpui_kit::open_window` wraps the
-    // view in the kit `Root`, and `Root` copies the kit theme's font size into
-    // `Window::set_rem_size`. `sync_gpui_kit` sets that font size from
-    // `Theme::text_size` (14 logical px at the pinned scale), so 14 is the
-    // value every `rems(..)` in a kit component resolves against here.
+/// Draws one frame after proving the geometry the capture is read against:
+/// the logical window size, the 2x device scale factor and the rem every kit
+/// size is relative to.
+fn frame(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    logical: (f32, f32),
+    mode: ThemeMode,
+) {
+    let (width, height) = logical;
     cx.update_window(handle, |_, window, cx| {
         assert_eq!(
             window.scale_factor(),
@@ -870,6 +907,17 @@ fn render<V: Render + 'static>(
         );
     })
     .expect("the window renders a frame");
+}
+
+/// Renders one frame of the view `build` constructs in `mode` at `logical`
+/// size and returns the window to capture from.
+fn render<V: Render + 'static>(
+    mode: ThemeMode,
+    logical: (f32, f32),
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> (AnyWindowHandle, HeadlessAppContext) {
+    let (handle, _entity, mut cx) = open(mode, logical, build);
+    frame(&mut cx, handle, logical, mode);
     (handle, cx)
 }
 
@@ -915,6 +963,80 @@ fn capture_with<V: Render + 'static>(
     build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
 ) -> Capture {
     let (handle, mut cx) = render(mode, logical, build);
+    capture_from(handle, &mut cx, name, logical, mode)
+}
+
+/// As [`capture_with`], after letting the app settle: `prepare` reaches the
+/// state a click would (a lens, a right-column mode, an open modal), then
+/// several render/park passes let the fetches it starts answer and repaint.
+/// `required` names debug selectors the settled tree must hold (observed
+/// elements only: `try_find` sees registrations, not bare debug selectors),
+/// `forbidden` names ones it must not, and `verify` reads the populated view
+/// state itself. A scene that silently rendered an empty state fails instead
+/// of writing a blank capture.
+#[allow(clippy::too_many_arguments)]
+fn capture_settled<V: Render + 'static>(
+    mode: ThemeMode,
+    name: &str,
+    logical: (f32, f32),
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    prepare: impl FnOnce(&mut App, &Entity<V>),
+    required: &[&str],
+    forbidden: &[&str],
+    verify: impl FnOnce(&mut App, &Entity<V>),
+    frames: usize,
+    clock_step: Duration,
+) -> Capture {
+    let (handle, entity, mut cx) = open(mode, logical, build);
+    cx.update(|app| prepare(app, &entity));
+    for _ in 0..frames {
+        frame(&mut cx, handle, logical, mode);
+        // The fetches the frame started run on the background executor; the
+        // clock step releases the views' timers (the 5s diff poll) so the
+        // next frame paints their answers.
+        cx.run_until_parked();
+        cx.advance_clock(clock_step);
+        cx.run_until_parked();
+    }
+    // The last park may have applied an answer after the last paint; draw it
+    // so the capture is the settled state the assertions below verify.
+    frame(&mut cx, handle, logical, mode);
+    // `update_window` runs a `'static` closure, and `try_find` wants an
+    // owned `ElementId`: a `String` converts by value, so each check
+    // takes one off the owned list.
+    let required = required.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let forbidden = forbidden
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    cx.update_window(handle, move |_, window, _| {
+        for selector in &required {
+            assert!(
+                window.try_find(selector.clone()).is_some(),
+                "{name}: `{selector}` is not in the rendered tree; the scene is empty"
+            );
+        }
+        for selector in &forbidden {
+            assert!(
+                window.try_find(selector.clone()).is_none(),
+                "{name}: `{selector}` is in the rendered tree; the scene is not the one asked for"
+            );
+        }
+    })
+    .expect("the scene selectors are checked");
+    cx.update(|app| verify(app, &entity));
+    capture_from(handle, &mut cx, name, logical, mode)
+}
+
+/// Rasterises the last drawn frame, asserts its size against the logical
+/// window at [`DEVICE_SCALE`], and writes it to [`OUT_DIR`].
+fn capture_from(
+    handle: AnyWindowHandle,
+    cx: &mut HeadlessAppContext,
+    name: &str,
+    logical: (f32, f32),
+    mode: ThemeMode,
+) -> Capture {
     let image = cx
         .capture_screenshot(handle)
         .expect("the headless renderer reads the frame back");
@@ -1014,12 +1136,16 @@ fn capture_fixture(mode: ThemeMode) -> ShellFixture {
 /// a live pane the shell keeps its placeholder views; with one, the real chat
 /// view fetches the transcript and draws turns.
 fn populated_app_runtime(mode: ThemeMode) -> Arc<dyn Runtime> {
-    Arc::new(
-        capture_fixture(mode)
-            .with_snapshot(timeless_shell_snapshot())
-            .with_conversation(populated_conversation())
-            .with_attached_pane("p1"),
-    )
+    Arc::new(populated_fixture(mode))
+}
+
+/// The populated fixture every settled scene starts from: the timeless
+/// snapshot, a real transcript, and one attached pane.
+fn populated_fixture(mode: ThemeMode) -> ShellFixture {
+    capture_fixture(mode)
+        .with_snapshot(timeless_shell_snapshot())
+        .with_conversation(populated_conversation())
+        .with_attached_pane("p1")
 }
 
 /// Captures the real [`OrionApp`] opened around the fake runtime in `mode`
@@ -1041,6 +1167,419 @@ fn capture_populated_app(mode: ThemeMode, name: &str) -> Capture {
         let runtime = populated_app_runtime(mode);
         cx.new(|cx| OrionApp::with_test_runtime(window, cx, runtime, None))
     })
+}
+
+// ---------------------------------------------------------------------------
+// Settled real-app scenes
+// ---------------------------------------------------------------------------
+
+/// The repository identity every git and diff answer names.
+fn repository() -> Value {
+    json!({
+        "root": "C:/work/orion",
+        "branch": "main",
+        "head": "4c1f0d2e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        "detached": false,
+        "unborn": false,
+    })
+}
+
+fn diff_limits() -> Value {
+    json!({
+        "max_files": 2000, "max_list_bytes": 1048576, "max_patch_bytes": 262144,
+    })
+}
+
+/// One changed file, as the diff list, the review tabs and the Source Control
+/// changes all spell it.
+fn diff_file(path: &str, additions: u64, deletions: u64) -> Value {
+    json!({
+        "path": path, "old_path": null, "status": "modified",
+        "additions": additions, "deletions": deletions, "binary": null,
+    })
+}
+
+fn diff_files_payload(files: Vec<Value>) -> Value {
+    let total = files.len();
+    json!({
+        "repository": repository(),
+        "scope": "workspace", "base": null, "head": null,
+        "files": files, "total": total, "truncated": false,
+        "limits": diff_limits(),
+    })
+}
+
+fn diff_patch_payload(file: Value, patch: &str) -> Value {
+    json!({
+        "repository": repository(),
+        "scope": "workspace", "base": null, "head": null,
+        "file": file, "patch": patch, "unavailable": null,
+        "truncated": false, "limits": diff_limits(),
+    })
+}
+
+/// The patch the Review and Changes scenes render: a modified Rust file whose
+/// hunk removes two lines and adds two.
+const REVIEW_PATCH: &str = r#"diff --git a/crates/orion-ui/src/review_pane.rs b/crates/orion-ui/src/review_pane.rs
+index 4c1f0d2..9a8b7c6 100644
+--- a/crates/orion-ui/src/review_pane.rs
++++ b/crates/orion-ui/src/review_pane.rs
+@@ -860,5 +860,5 @@ impl Render for ReviewPane {
+         Panel::new("review-pane")
+             .debug_selector(|| "review-pane".to_string())
+-            .size(px(10.0))
+-            .min_w(px(0.0))
++            .min_w_0()
++            .size_full()
+             .overflow_hidden()
+"#;
+
+/// The one directory listing the Files surface reads: the pane's root with
+/// three folders and two files.
+fn directory_listing() -> Value {
+    json!({
+        "path": "C:/work/orion",
+        "parent": null,
+        "home": "C:/Users/reader",
+        "directories": ["crates", "docs", "scripts"],
+        "truncated": false,
+        "files": [
+            {"name": "Cargo.toml", "size": 512},
+            {"name": "README.md", "size": 2048},
+        ],
+    })
+}
+
+/// One Source Control change entry.
+fn status_entry(path: &str, area: &str, letter: &str) -> Value {
+    json!({
+        "path": path, "old_path": null, "status": letter, "area": area,
+        "added": 3, "deleted": 1, "binary": null,
+    })
+}
+
+fn source_status_payload(entries: Value) -> Value {
+    let total = entries.as_array().map_or(0, Vec::len);
+    json!({
+        "repository": repository(),
+        "entries": entries,
+        "upstream": "origin/main",
+        "ahead": 1,
+        "behind": 0,
+        "total": total,
+        "truncated": false,
+        "unavailable": null,
+        "limits": diff_limits(),
+    })
+}
+
+/// The newest commits the Source Control panel lists. Fixed author, date and
+/// subject, so the capture repeats.
+fn source_history() -> Value {
+    json!({
+        "repository": repository(),
+        "commits": [
+            {
+                "sha": "4c1f0d2e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+                "short": "4c1f0d2",
+                "author": "A. Reader",
+                "date": "2026-11-24T09:15:00Z",
+                "subject": "Review column shows the file list and patch",
+            },
+            {
+                "sha": "3b2a1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b",
+                "short": "3b2a1c0",
+                "author": "A. Reader",
+                "date": "2026-11-23T17:40:00Z",
+                "subject": "Source Control reads status and history",
+            },
+            {
+                "sha": "2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b",
+                "short": "2a1b0c9",
+                "author": "M. Builder",
+                "date": "2026-11-22T11:05:00Z",
+                "subject": "Changes lens: files beside the diff",
+            },
+        ],
+        "total": 3,
+        "truncated": false,
+        "unavailable": null,
+        "limits": diff_limits(),
+    })
+}
+
+/// The branch comparison the Source Control panel reads only after the reader
+/// clicks Compare. It is answered here so the fixture covers every git route;
+/// the capture never clicks, so the section stays in its real idle state.
+fn branch_compare() -> Value {
+    json!({
+        "repository": repository(),
+        "base": "main",
+        "base_sha": "3b2a1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b",
+        "merge_base": "3b2a1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b",
+        "head": "4c1f0d2e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        "head_sha": "4c1f0d2e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        "ahead": 1, "behind": 0,
+        "commits": [],
+        "total": 1, "truncated": false, "unavailable": null,
+        "limits": diff_limits(),
+    })
+}
+
+/// The pull request the Source Control panel reads only after the reader asks
+/// for it; same reasoning as [`branch_compare`].
+fn pull_request() -> Value {
+    json!({
+        "number": 42,
+        "title": "Review column shows the file list and patch",
+        "state": "OPEN",
+        "url": "https://github.com/noemarch/orion/pull/42",
+        "draft": false,
+        "author": "reader",
+        "base": "main",
+        "head": "review-column",
+        "body": "Populates the review column from the workspace diff.",
+        "comments": [],
+        "reviews": [],
+        "checks": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        "mergeable": "MERGEABLE",
+        "merge_state": "CLEAN",
+        "updated_at": "2026-11-24T09:15:00Z",
+    })
+}
+
+/// A short, fixed agent session for the terminal grid. The first chunk carries
+/// colour through SGR sequences, like a real CLI's prompt line.
+fn terminal_output() -> Vec<String> {
+    vec![
+        "\u{1b}[38;5;110mclaude\u{1b}[0m \u{1b}[90morion · main\u{1b}[0m\r\n".to_string(),
+        "$ cargo test -p orion-ui --lib visual_capture\r\n".to_string(),
+        "running 1 test\r\n".to_string(),
+        "test every_scene_renders_in_both_themes ... ok\r\n".to_string(),
+        "\r\ntest result: ok. 1 passed; 0 failed\r\n".to_string(),
+    ]
+}
+
+/// The settled capture of a real [`OrionApp`] around `fixture`, prepared and
+/// verified by the caller's closures.
+#[allow(clippy::too_many_arguments)]
+fn settled_app(
+    mode: ThemeMode,
+    name: &str,
+    logical: (f32, f32),
+    fixture: ShellFixture,
+    prepare: impl FnOnce(&mut App, &Entity<OrionApp>),
+    required: &[&str],
+    forbidden: &[&str],
+    verify: impl FnOnce(&mut App, &Entity<OrionApp>),
+    frames: usize,
+    clock_step: Duration,
+) -> Capture {
+    capture_settled(
+        mode,
+        name,
+        logical,
+        move |window, cx| {
+            let runtime: Arc<dyn Runtime> = Arc::new(fixture);
+            cx.new(|cx| OrionApp::with_test_runtime(window, cx, runtime, None))
+        },
+        prepare,
+        required,
+        forbidden,
+        verify,
+        frames,
+        clock_step,
+    )
+}
+
+/// The Review column after the diff poll answered: the fixture's two files in
+/// the tab strip and the selected file's patch in the body.
+fn capture_review_app(mode: ThemeMode) -> Capture {
+    let file = diff_file("crates/orion-ui/src/review_pane.rs", 2, 1);
+    let fixture = populated_fixture(mode)
+        .with_diff_files(diff_files_payload(vec![
+            file.clone(),
+            diff_file("crates/orion-ui/src/theme.rs", 4, 1),
+        ]))
+        .with_diff_file_patch(diff_patch_payload(file, REVIEW_PATCH));
+    settled_app(
+        mode,
+        "app-window-review",
+        APP,
+        fixture,
+        |app, root| {
+            root.update(app, |app, cx| {
+                app.set_right_column_mode_for_test(RightColumnMode::Review, cx)
+            });
+        },
+        &["review-column", "right-column-mode-control", "review-scope"],
+        &[],
+        |app, root| {
+            let root = root.read(app);
+            let changes = root.changes_view_for_test().read(app);
+            assert_eq!(
+                changes.file_list().map_or(0, |list| list.files.len()),
+                2,
+                "the review column holds the fixture's two changed files"
+            );
+            assert!(
+                changes.current_patch().is_some(),
+                "the review column holds the selected file's patch"
+            );
+        },
+        8,
+        // The diff view polls every 5s; the clock step releases that timer.
+        Duration::from_secs(5),
+    )
+}
+
+/// The Source Control column with status and commit history loaded. Compare
+/// and the PR section stay in their real idle state: neither is fetched until
+/// the reader clicks.
+fn capture_source_control_app(mode: ThemeMode) -> Capture {
+    let fixture = populated_fixture(mode)
+        .with_git_status(source_status_payload(json!([
+            status_entry("crates/orion-ui/src/app/view.rs", "unstaged", "M"),
+            status_entry("crates/orion-ui/src/theme.rs", "staged", "M"),
+            status_entry("docs/visual-capture.md", "untracked", "?"),
+        ])))
+        .with_git_history(source_history())
+        .with_git_compare(branch_compare())
+        .with_git_pr(pull_request());
+    settled_app(
+        mode,
+        "app-window-source-control",
+        APP,
+        fixture,
+        |app, root| {
+            root.update(app, |app, cx| {
+                app.set_right_column_mode_for_test(RightColumnMode::SourceControl, cx)
+            });
+        },
+        &[
+            "source-control-stage-all",
+            "source-control-commit:4c1f0d2e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+        ],
+        &[],
+        |_, _| {},
+        6,
+        Duration::from_millis(20),
+    )
+}
+
+/// The settings modal open over the populated shell, on its default page.
+fn capture_settings_app(mode: ThemeMode) -> Capture {
+    settled_app(
+        mode,
+        "app-window-settings",
+        APP,
+        populated_fixture(mode),
+        |app, root| root.update(app, |app, cx| app.open_settings_for_test(cx)),
+        &["settings-close"],
+        &[],
+        |_, _| {},
+        4,
+        Duration::from_millis(20),
+    )
+}
+
+/// The Terminal lens after the fixture pane pushed its fixed session through
+/// the attach sink. The grid is not an observed element, so the verification
+/// reads the terminal view's own content flag instead of a selector.
+fn capture_terminal_app(mode: ThemeMode) -> Capture {
+    let fixture = populated_fixture(mode).with_attached_pane_output("p1", terminal_output());
+    settled_app(
+        mode,
+        "app-window-terminal",
+        APP,
+        fixture,
+        |app, root| root.update(app, |app, cx| app.set_lens_for_test(Lens::Terminal, cx)),
+        &["right-column-mode-control"],
+        &[],
+        |app, root| {
+            let root = root.read(app);
+            let terminal = root.terminal_pane_for_test().read(app);
+            assert!(
+                terminal.has_content(),
+                "the fixture's PTY output reached the terminal grid"
+            );
+        },
+        8,
+        Duration::from_millis(20),
+    )
+}
+
+/// The Changes lens in the classic layout (1100 wide: below the review
+/// collapse breakpoint, above the narrow one), so Files sits beside the diff
+/// instead of the conversation taking the middle column.
+fn capture_changes_app(mode: ThemeMode) -> Capture {
+    let file = diff_file("crates/orion-ui/src/review_pane.rs", 2, 1);
+    let fixture = populated_fixture(mode)
+        .with_directories(directory_listing())
+        .with_diff_files(diff_files_payload(vec![file.clone()]))
+        .with_diff_file_patch(diff_patch_payload(file, REVIEW_PATCH));
+    settled_app(
+        mode,
+        "app-window-changes",
+        CLASSIC,
+        fixture,
+        |app, root| root.update(app, |app, cx| app.set_lens_for_test(Lens::Changes, cx)),
+        // The diff rows are keyed by a per-frame integer id, so only the
+        // named shell controls are observable; the populated list and patch
+        // are asserted from the view state below instead.
+        &["workspace-sidebar"],
+        &["review-column"],
+        |app, root| {
+            let root = root.read(app);
+            let changes = root.changes_view_for_test().read(app);
+            assert!(
+                changes
+                    .file_list()
+                    .is_some_and(|list| !list.files.is_empty()),
+                "the Changes lens holds the fixture's file list"
+            );
+            assert!(
+                changes.current_patch().is_some(),
+                "the Changes lens holds the selected file's patch"
+            );
+        },
+        6,
+        Duration::from_millis(20),
+    )
+}
+
+/// The populated shell at 760 wide: below the narrow breakpoint, so the
+/// sidebar is the 64px rail and the review column is collapsed.
+fn capture_narrow_app(mode: ThemeMode) -> Capture {
+    settled_app(
+        mode,
+        "app-window-narrow",
+        NARROW_APP,
+        populated_fixture(mode),
+        |_, _| {},
+        &["workspace-sidebar"],
+        &["review-column"],
+        |_, _| {},
+        4,
+        Duration::from_millis(20),
+    )
+}
+
+/// The populated shell with the sidebar hidden: the review column takes the
+/// room the sessions list gave up, and no sidebar is mounted at all.
+fn capture_sidebar_collapsed_app(mode: ThemeMode) -> Capture {
+    settled_app(
+        mode,
+        "app-window-sidebar-collapsed",
+        APP,
+        populated_fixture(mode),
+        |app, root| root.update(app, |app, cx| app.set_sidebar_open_for_test(false, cx)),
+        &["review-column"],
+        &["workspace-sidebar"],
+        |_, _| {},
+        4,
+        Duration::from_millis(20),
+    )
 }
 
 // One test, every scene: `Theme::current()` is process-wide, so two tests
@@ -1069,5 +1608,33 @@ fn every_scene_renders_in_both_themes() {
 
     let dark = capture_populated_app(ThemeMode::Dark, "app-window-populated");
     let light = capture_populated_app(ThemeMode::Light, "app-window-populated");
+    assert_pair(&dark, &light);
+
+    let dark = capture_review_app(ThemeMode::Dark);
+    let light = capture_review_app(ThemeMode::Light);
+    assert_pair(&dark, &light);
+
+    let dark = capture_source_control_app(ThemeMode::Dark);
+    let light = capture_source_control_app(ThemeMode::Light);
+    assert_pair(&dark, &light);
+
+    let dark = capture_settings_app(ThemeMode::Dark);
+    let light = capture_settings_app(ThemeMode::Light);
+    assert_pair(&dark, &light);
+
+    let dark = capture_terminal_app(ThemeMode::Dark);
+    let light = capture_terminal_app(ThemeMode::Light);
+    assert_pair(&dark, &light);
+
+    let dark = capture_changes_app(ThemeMode::Dark);
+    let light = capture_changes_app(ThemeMode::Light);
+    assert_pair(&dark, &light);
+
+    let dark = capture_narrow_app(ThemeMode::Dark);
+    let light = capture_narrow_app(ThemeMode::Light);
+    assert_pair(&dark, &light);
+
+    let dark = capture_sidebar_collapsed_app(ThemeMode::Dark);
+    let light = capture_sidebar_collapsed_app(ThemeMode::Light);
     assert_pair(&dark, &light);
 }
