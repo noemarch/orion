@@ -1931,6 +1931,7 @@ impl Render for TerminalPane {
             .flex_col()
             .flex_1()
             .w_full()
+            .pt(px(theme.space_1()))
             .overflow_hidden()
             .relative()
             .on_children_prepainted(move |bounds, _window, _cx| {

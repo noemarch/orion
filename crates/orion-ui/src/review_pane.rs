@@ -12,16 +12,13 @@
 //! function decides, so the row geometry is testable without a window.
 
 use crate::diff_view::{
-    diff_gutter, diff_line_numbers, no_counts_label, ChangesView, DiffLine, PatchKind,
+    diff_gutter, diff_line_numbers, no_counts_label, status_mark, ChangesView, DiffLine, PatchKind,
 };
-use crate::files_entities::{
-    RepoDiffFile, RepoDiffFileList, RepoDiffFilePatch, RepoDiffScope, RepoDiffStatus,
-};
+use crate::files_entities::{RepoDiffFile, RepoDiffFileList, RepoDiffFilePatch, RepoDiffScope};
 use crate::theme::{Theme, TOUCH_TARGET_PX};
 use crate::widgets::{EmptyState, Panel};
 use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::toolbar::Toolbar;
@@ -48,11 +45,6 @@ fn band_height(theme: &Theme) -> f32 {
 /// The file-tab strip: a band plus the tab row's own content.
 fn tabs_height(theme: &Theme) -> f32 {
     band_height(theme) + theme.space_5()
-}
-
-/// One file tab's width: nine widest spacing steps.
-fn tab_width(theme: &Theme) -> f32 {
-    theme.space_5() * 9.0
 }
 
 /// One code row: mono text at its line height, snapped to the spacing scale.
@@ -241,17 +233,6 @@ fn scope_label(list: Option<&RepoDiffFileList>) -> &'static str {
     }
 }
 
-/// The color a changed file's status mark reads in.
-fn status_color(status: RepoDiffStatus, theme: &Theme) -> Rgba {
-    match status {
-        RepoDiffStatus::Added | RepoDiffStatus::Untracked => theme.diff_add,
-        RepoDiffStatus::Deleted => theme.diff_del,
-        RepoDiffStatus::Unmerged => theme.status_blocked,
-        RepoDiffStatus::Modified => theme.warning_amber,
-        _ => theme.text_muted,
-    }
-}
-
 /// The review column: one [`ChangesView`]'s data, laid out as a PR/diff pane.
 pub struct ReviewPane {
     /// The view that owns the repository data this pane presents.
@@ -393,8 +374,9 @@ impl ReviewPane {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        // The strip owns the horizontal scrollbar; the kit TabBar lays the
-        // file tabs out inside it at their content width.
+        // The TabBar owns its own horizontal scroll and, with `menu`, an
+        // overflow menu for the files that do not fit. A visible scrollbar
+        // here read as a stray underline under the file row.
         let strip = div()
             .id("review-tabs")
             .debug_selector(|| "review-tabs".to_string())
@@ -406,12 +388,12 @@ impl ReviewPane {
             .min_w_0()
             .flex_shrink_0()
             .border_b_1()
-            .border_color(theme.border_subtle())
-            .overflow_x_scrollbar();
+            .border_color(theme.border_subtle());
 
         strip.child(
             TabBar::new("review-tab-bar")
                 .flex_shrink_0()
+                .menu(true)
                 .max_width(px(TAB_MAX_WIDTH))
                 .bg(theme.panel_bg())
                 .when_some(active, |bar, active| bar.selected_index(active))
@@ -441,7 +423,6 @@ impl ReviewPane {
 
                     Tab::new()
                         .debug_selector(|| "review-tab".to_string())
-                        .w(px(tab_width(theme)))
                         .prefix(Icon::new(IconName::FileText).small())
                         .label(file_basename(&file.path).to_string())
                         .suffix(stats)
@@ -483,8 +464,7 @@ impl ReviewPane {
                 .font_family(theme.font_mono_family())
                 .text_size(px(theme.font_mono()))
                 .text_color(theme.token_text_muted())
-                .overflow_hidden()
-                .whitespace_nowrap()
+                .truncate()
                 .child(row.old_text.clone()),
             kind => {
                 let added = kind == RowKind::Add;
@@ -705,8 +685,7 @@ impl ReviewPane {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
+                    .truncate()
                     .text_color(theme.text_primary())
                     .child(file.path.clone()),
             );
@@ -736,22 +715,14 @@ impl ReviewPane {
                 }
             }
         }
-        head = head.child(stats).child(
-            div()
-                .text_size(px(theme.font_ui_secondary()))
-                .px(px(theme.space_1()))
-                .rounded(px(theme.radius_control()))
-                .border_1()
-                .border_color(theme.border_subtle())
-                .bg(theme.hover_bg())
-                .text_color(status_color(file.status, theme))
-                .child(file.status.mark().to_string()),
-        );
+        head = head.child(stats).child(status_mark(file.status, theme));
 
         let mut card = div()
             .id(ElementId::Name(format!("review-card:{}", file.path).into()))
             .flex()
             .flex_col()
+            .w_full()
+            .min_w(px(0.0))
             .mt(px(theme.space_5()))
             .border_1()
             .border_color(theme.border_subtle())
@@ -826,18 +797,21 @@ fn code_cell(
         .flex_row()
         .items_center()
         .px(px(theme.space_2()))
-        .overflow_hidden()
         .font_family(theme.font_mono_family())
         .text_size(px(theme.font_mono()))
         .text_color(color)
-        .whitespace_nowrap();
+        // The column is narrower than any real code line: cut it with an
+        // ellipsis instead of hiding the tail behind a hard edge.
+        .truncate();
     if let Some(fill) = fill {
         cell = cell.bg(fill);
     }
     if edge {
         cell = cell.border_l_1().border_color(theme.border_subtle());
     }
-    cell.child(text)
+    // The cell's own truncate needs a shrinkable child to cut: the text is
+    // that child, so the tail ends in an ellipsis instead of a hard edge.
+    cell.child(div().min_w(px(0.0)).truncate().child(text))
 }
 
 impl Render for ReviewPane {
@@ -889,6 +863,7 @@ impl Render for ReviewPane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files_entities::RepoDiffStatus;
 
     fn rows(patch: &str) -> Vec<ReviewRow> {
         build_rows(&diff_line_numbers(patch))
@@ -1348,12 +1323,12 @@ mod tests {
                 strip.size.width,
             );
             assert!(
-                strip.size.width > pane_bounds.size.width,
-                "eight tabs must form a scrollable content row wider than the pane"
+                strip.size.width <= pane_bounds.size.width,
+                "the tab strip stays inside the column; the TabBar scrolls its own row"
             );
             assert!(
-                cx.debug_bounds("scrollbar-overlay").is_some(),
-                "the tab strip must own a horizontal scrollbar"
+                cx.debug_bounds("scrollbar-overlay").is_none(),
+                "the file row overflows through its menu, not a stray scrollbar"
             );
 
             let narrow_layout = crate::shell_model::reference_layout(1260.0);

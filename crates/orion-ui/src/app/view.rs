@@ -214,15 +214,19 @@ impl Render for OrionApp {
                         // each half gets half the main column.
                         main_room /= 2.0;
                     }
+                    // In the classic layout both surfaces are cramped. Files
+                    // takes at most its design width and at most 48% of the
+                    // room, so the diff reader keeps the larger share instead
+                    // of being the narrowest column.
                     let files_room = if layout.rail {
                         main_room
                     } else {
-                        FILES_SURFACE_WIDTH_WIDE
+                        FILES_SURFACE_WIDTH_WIDE.min(main_room * 0.52)
                     };
                     let changes_room = if layout.rail {
                         main_room
                     } else {
-                        main_room - FILES_SURFACE_WIDTH_WIDE
+                        main_room - files_room
                     };
                     self.file_tree
                         .update(cx, |view, _cx| view.set_available_width(files_room));
@@ -251,7 +255,7 @@ impl Render for OrionApp {
                             .flex_row()
                             .child(
                                 files_surface
-                                    .w(px(FILES_SURFACE_WIDTH_WIDE))
+                                    .w(px(files_room))
                                     .min_w(px(0.0))
                                     .flex_shrink_0(),
                             )
@@ -283,12 +287,12 @@ impl Render for OrionApp {
                         let files_room = if layout.rail {
                             split_room
                         } else {
-                            FILES_SURFACE_WIDTH_WIDE
+                            FILES_SURFACE_WIDTH_WIDE.min(split_room * 0.52)
                         };
                         let changes_room = if layout.rail {
                             split_room
                         } else {
-                            split_room - FILES_SURFACE_WIDTH_WIDE
+                            split_room - files_room
                         };
                         self.split_file_tree
                             .update(cx, |view, _cx| view.set_available_width(files_room));
@@ -317,7 +321,7 @@ impl Render for OrionApp {
                                 .flex_row()
                                 .child(
                                     files_surface
-                                        .w(px(FILES_SURFACE_WIDTH_WIDE))
+                                        .w(px(files_room))
                                         .min_w(px(0.0))
                                         .flex_shrink_0(),
                                 )

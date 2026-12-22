@@ -1137,7 +1137,6 @@ impl Render for SettingsModal {
         let voice_model_input = voice_model_path_input(window, cx);
 
         let appearance_page = SettingPage::new("Appearance")
-            .icon(IconName::Palette)
             .default_open(true)
             .resettable(false)
             .groups([
@@ -1302,7 +1301,6 @@ impl Render for SettingsModal {
             ]);
 
         let key_bar_page = SettingPage::new("Key bar")
-            .icon(IconName::Keyboard)
             .default_open(true)
             .resettable(false)
             .groups([
@@ -1349,7 +1347,6 @@ impl Render for SettingsModal {
 
         let dependents_disabled = alerts_dependents_disabled(&cx.global::<SettingsStore>().prefs);
         let keybindings_page = SettingPage::new("Keybindings")
-            .icon(IconName::Keyboard)
             .default_open(false)
             .resettable(false)
             .groups([SettingGroup::new()
@@ -1390,7 +1387,6 @@ impl Render for SettingsModal {
                 .layout(Axis::Vertical)])]);
 
         let alerts_page = SettingPage::new("Alerts")
-            .icon(IconName::Bell)
             .default_open(true)
             .resettable(false)
             .groups([SettingGroup::new().title("Notifications").items([
@@ -1449,7 +1445,6 @@ impl Render for SettingsModal {
             .map(|kind| (kind.wire_kind().into(), kind.display_name().into()))
             .collect();
         let terminal_page = SettingPage::new("Terminal")
-            .icon(IconName::Terminal)
             .default_open(true)
             .resettable(false)
             .groups([SettingGroup::new().title("Default shell").items([
@@ -1504,7 +1499,6 @@ impl Render for SettingsModal {
 
         let update_check_view = cx.weak_entity();
         let about_page = SettingPage::new("About")
-            .icon(IconName::Info)
             .default_open(true)
             .resettable(false)
             .groups([SettingGroup::new().title("Version").items([
@@ -1737,7 +1731,6 @@ impl Render for SettingsModal {
             }));
         }
         let devices_page = SettingPage::new("Devices")
-            .icon(IconName::Globe)
             .default_open(true)
             .resettable(false)
             .groups([SettingGroup::new()

@@ -286,6 +286,22 @@ pub(crate) fn diff_gutter_width(theme: &Theme) -> f32 {
     theme.font_mono() * 2.4 + theme.space_2()
 }
 
+/// One git status mark, drawn the same on every surface: a fixed mono lane
+/// with the neutral ink from [`RepoDiffStatus::mark_color`]. The changes list,
+/// the review header and the source-control rows all go through this, so a
+/// status cannot be a bare letter in one place and a tinted pill in another.
+pub(crate) fn status_mark(status: RepoDiffStatus, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .justify_center()
+        .w(px(theme.font_mono() * 1.5))
+        .font_family(theme.font_mono_family())
+        .text_size(px(theme.font_mono()))
+        .text_color(status.mark_color(theme))
+        .child(status.mark())
+}
+
 /// The tab/list label for a file whose line counts are null. Never a bare dash.
 pub fn no_counts_label(file: &RepoDiffFile) -> &'static str {
     if file.binary == Some(true) {
@@ -1150,8 +1166,6 @@ impl Render for ChangesView {
         if let Some(list) = self.list.clone() {
             for file in &list.files {
                 let selected = self.selected_path.as_deref() == Some(file.path.as_str());
-                let mark = file.status.mark();
-                let mark_color = file.status.mark_color(&theme);
                 let counts = match (file.additions, file.deletions) {
                     (Some(a), Some(d)) => format!("+{a} -{d}"),
                     _ => no_counts_label(file).to_string(),
@@ -1201,21 +1215,20 @@ impl Render for ChangesView {
                                 .gap_2()
                                 .w_full()
                                 .text_size(px(theme.font_ui_secondary()))
+                                .child(status_mark(file.status, &theme))
                                 .child(
                                     div()
                                         .id(self.next_row_id())
-                                        .text_color(mark_color)
-                                        .child(mark.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .id(self.next_row_id())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
                                         .text_color(theme.text)
                                         .child(label),
                                 )
                                 .child(
                                     div()
                                         .id(self.next_row_id())
+                                        .flex_none()
                                         .text_color(theme.text_dim)
                                         .child(counts),
                                 ),
@@ -1334,13 +1347,18 @@ impl Render for ChangesView {
                                 .flex_row()
                                 .child(diff_gutter(line.old_no, None, &theme))
                                 .child(diff_gutter(line.new_no, None, &theme))
-                                .child(StyledText::new(shown).with_default_highlights(
-                                    &TextStyle {
-                                        color: patch_color(line.kind),
-                                        font_size: px(theme.font_ui_secondary()).into(),
-                                        ..Default::default()
-                                    },
-                                    [(0..line.text.len(), patch_highlight(line.kind))],
+                                // The diff reader is the narrowest column: let
+                                // the line shrink and wrap inside it instead of
+                                // running under its right edge, cut mid-word.
+                                .child(div().flex_1().min_w(px(0.0)).child(
+                                    StyledText::new(shown).with_default_highlights(
+                                        &TextStyle {
+                                            color: patch_color(line.kind),
+                                            font_size: px(theme.font_ui_secondary()).into(),
+                                            ..Default::default()
+                                        },
+                                        [(0..line.text.len(), patch_highlight(line.kind))],
+                                    ),
                                 )),
                         );
                     }

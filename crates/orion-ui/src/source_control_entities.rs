@@ -735,23 +735,23 @@ mod tests {
         }
         assert_eq!(
             RepoDiffStatus::Added.mark_color(&theme),
-            theme.diff_add,
-            "added reads with the shared add color"
+            theme.text_primary(),
+            "added reads with the neutral new-content ink"
         );
         assert_eq!(
             RepoDiffStatus::Deleted.mark_color(&theme),
-            theme.diff_del,
-            "deleted reads with the shared delete color"
+            theme.text_faint,
+            "deleted reads with the neutral removed-content ink"
         );
         assert_eq!(
             RepoDiffStatus::Unmerged.mark_color(&theme),
-            theme.status_blocked,
-            "unmerged reads with the blocked status color"
+            theme.text_primary(),
+            "unmerged reads with the neutral attention ink, not a state color"
         );
         assert_eq!(
             RepoDiffStatus::Modified.mark_color(&theme),
-            theme.warning_amber,
-            "modified reads with the attention color"
+            theme.token_text_muted(),
+            "modified reads with the neutral changed-content ink"
         );
     }
 

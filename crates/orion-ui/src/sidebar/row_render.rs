@@ -357,11 +357,15 @@ impl WorkspaceSidebar {
                             .justify_center()
                             .child(self.aggregate_indicator(&workspace.id, *state, theme)),
                     )
-                    .child(
-                        Icon::new(chevron)
-                            .size(px(12.0))
-                            .text_color(theme.token_text_muted()),
-                    )
+                    // The rail has no room for a chevron beside the row menu;
+                    // clicking the row still expands it.
+                    .when(!rail, |el| {
+                        el.child(
+                            Icon::new(chevron)
+                                .size(px(12.0))
+                                .text_color(theme.token_text_muted()),
+                        )
+                    })
                     .when(!editing, |el| {
                         el.child(
                             div()
@@ -402,6 +406,7 @@ impl WorkspaceSidebar {
                         HEADER_ROW_PX,
                         scale,
                         focused || rail,
+                        rail,
                         None,
                         cx,
                     ))
@@ -569,6 +574,7 @@ impl WorkspaceSidebar {
                                 TOUCH_TARGET_PX,
                                 scale,
                                 keyboard_reveal || rail,
+                                rail,
                                 Some(if status_line.is_empty() {
                                     "Session".to_string()
                                 } else {

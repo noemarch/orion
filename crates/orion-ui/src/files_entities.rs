@@ -159,18 +159,21 @@ impl RepoDiffStatus {
         }
     }
 
-    /// The one shared color for this status's [`Self::mark`] letter, read from
-    /// theme tokens. The changes list and the review pane both use this so a
-    /// given status reads identically on every surface (issue #16) — no
-    /// per-site ad-hoc color match.
+    /// The one shared ink for this status's [`Self::mark`] letter: the neutral
+    /// text ramp, never the agent-state palette. A git mark is metadata, and
+    /// reusing RUN/INPUT/DONE colours made an untracked file read as finished
+    /// and a modified one as waiting on the reader; the letter itself carries
+    /// the type. New content is the brightest, removed content the faintest.
     pub fn mark_color(self, theme: &Theme) -> Rgba {
         match self {
-            RepoDiffStatus::Added | RepoDiffStatus::Untracked => theme.diff_add,
-            RepoDiffStatus::Deleted => theme.diff_del,
-            RepoDiffStatus::Unmerged => theme.status_blocked,
-            RepoDiffStatus::Modified | RepoDiffStatus::TypeChanged => theme.warning_amber,
-            RepoDiffStatus::Renamed | RepoDiffStatus::Copied => theme.status_working,
-            RepoDiffStatus::Unknown => theme.text_muted,
+            RepoDiffStatus::Added | RepoDiffStatus::Untracked | RepoDiffStatus::Unmerged => {
+                theme.text_primary()
+            }
+            RepoDiffStatus::Modified
+            | RepoDiffStatus::Renamed
+            | RepoDiffStatus::Copied
+            | RepoDiffStatus::TypeChanged => theme.token_text_muted(),
+            RepoDiffStatus::Deleted | RepoDiffStatus::Unknown => theme.text_faint,
         }
     }
 }
@@ -510,18 +513,38 @@ mod tests {
     #[::core::prelude::v1::test]
     fn status_marks_use_shared_token_colors() {
         let theme = Theme::dark();
-        assert_eq!(RepoDiffStatus::Added.mark_color(&theme), theme.diff_add);
-        assert_eq!(RepoDiffStatus::Untracked.mark_color(&theme), theme.diff_add);
-        assert_eq!(RepoDiffStatus::Deleted.mark_color(&theme), theme.diff_del);
+        // The neutral text ramp, typed by the letter: new content brightest,
+        // changed content muted, removed content faint.
+        assert_eq!(
+            RepoDiffStatus::Added.mark_color(&theme),
+            theme.text_primary()
+        );
+        assert_eq!(
+            RepoDiffStatus::Untracked.mark_color(&theme),
+            theme.text_primary()
+        );
+        assert_eq!(RepoDiffStatus::Deleted.mark_color(&theme), theme.text_faint);
         assert_eq!(
             RepoDiffStatus::Modified.mark_color(&theme),
-            theme.warning_amber
+            theme.token_text_muted()
         );
-        assert_eq!(RepoDiffStatus::Unknown.mark_color(&theme), theme.text_muted);
+        assert_eq!(RepoDiffStatus::Unknown.mark_color(&theme), theme.text_faint);
         assert_ne!(
             RepoDiffStatus::Added.mark_color(&theme),
             RepoDiffStatus::Deleted.mark_color(&theme),
             "added and deleted must not share a color"
+        );
+        // A git mark is metadata, never an agent state: an untracked file must
+        // not read as DONE, nor a modified one as INPUT.
+        assert_ne!(
+            RepoDiffStatus::Untracked.mark_color(&theme),
+            theme.status_done,
+            "untracked is not a finished agent"
+        );
+        assert_ne!(
+            RepoDiffStatus::Modified.mark_color(&theme),
+            theme.status_blocked,
+            "modified is not an agent waiting on input"
         );
     }
 

@@ -250,6 +250,9 @@ impl WorkspaceSidebar {
         row_height: f32,
         scale: f32,
         reveal: bool,
+        // The icon rail: one row menu only. A close button beside it would
+        // overflow the 64px rail, and the chevron already lives in the menu.
+        compact: bool,
         status: Option<String>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -286,7 +289,9 @@ impl WorkspaceSidebar {
                         .tooltip(status.unwrap_or_else(|| "Actions".to_string()))
                         .h(px(row_height))
                         .min_h(px(row_height))
-                        .min_w(px(TOUCH_TARGET_PX))
+                        // The rail has room for one control; give the menu a
+                        // narrow lane so it clears the state dot and brand.
+                        .min_w(px(if compact { 24.0 } else { TOUCH_TARGET_PX }))
                         // Framework limitation (pinned gpui-component 1.0.0,
                         // `menu/popup_menu.rs`): `PopupMenuItem` has no
                         // `Styled` impl and no size/min-height setter, so
@@ -348,23 +353,25 @@ impl WorkspaceSidebar {
                         }),
                 ),
             )
-            .child(
-                div().when(!revealed, |el| el.invisible()).child(
-                    Button::new(format!("{prefix}-close"))
-                        .ghost()
-                        .icon(IconName::X)
-                        .tooltip("Close")
-                        .h(px(row_height))
-                        .min_h(px(row_height))
-                        .min_w(px(TOUCH_TARGET_PX))
-                        .on_click(cx.listener({
-                            let target = target.clone();
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.request_close(target.clone(), window, cx);
-                            }
-                        })),
-                ),
-            )
+            .when(!compact, |el| {
+                el.child(
+                    div().when(!revealed, |el| el.invisible()).child(
+                        Button::new(format!("{prefix}-close"))
+                            .ghost()
+                            .icon(IconName::X)
+                            .tooltip("Close")
+                            .h(px(row_height))
+                            .min_h(px(row_height))
+                            .min_w(px(TOUCH_TARGET_PX))
+                            .on_click(cx.listener({
+                                let target = target.clone();
+                                move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.request_close(target.clone(), window, cx);
+                                }
+                            })),
+                    ),
+                )
+            })
     }
 }

@@ -11,7 +11,7 @@
 //! the Message draft is held locally in an `InputState` and is never
 //! dispatched by a refresh.
 
-use crate::diff_view::ChangesView;
+use crate::diff_view::{status_mark, ChangesView};
 use crate::files_entities::{url_encode, RepoDiffRepository, RepoDiffScope};
 use crate::source_control_entities::{
     count_label, primary_action, BranchCompare, CommitHistory, PrimaryAction, PullRequestView,
@@ -21,7 +21,6 @@ use crate::theme::{Theme, TOUCH_TARGET_PX};
 use crate::widgets::{EmptyState, FormField, ListRow, Panel};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::toolbar::Toolbar;
 use gpui_kit::component::Disableable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -31,6 +30,16 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 const STATUS_ERROR: &str = "Couldn't check the repository status.";
+
+/// One text field in this panel. The kit input resolves both its fill and its
+/// edge from the single `input` token, which on the dark panel mixes back into
+/// the surface behind it; the elevated ground plus the border token keeps the
+/// field's bounds visible in both themes.
+fn field_input(input: &Entity<InputState>, theme: &Theme) -> Input {
+    Input::new(input)
+        .bg(theme.surface_elevated)
+        .border_color(theme.border)
+}
 
 /// The branch half of the header. An unborn repository has no commit to name,
 /// so it says that instead of claiming a detached HEAD.
@@ -754,7 +763,9 @@ impl SourceControl {
     /// repository state calls for Create PR, so the panel keeps its normal
     /// height for every other action.
     fn render_pr_fields(&self, theme: &Theme) -> impl IntoElement {
-        let field = |label: &'static str, input: &Entity<InputState>| FormField::new(label, input);
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            FormField::label(label).control(field_input(input, theme))
+        };
         div()
             .id("source-control-pr-fields")
             .debug_selector(|| "source-control-pr-fields".to_string())
@@ -778,7 +789,7 @@ impl SourceControl {
             .px(px(theme.space_4()))
             .pt(px(theme.space_3()))
             .min_h(px(TOUCH_TARGET_PX))
-            .child(FormField::new("Message", &self.message))
+            .child(FormField::label("Message").control(field_input(&self.message, theme)))
     }
 
     fn render_actions(
@@ -787,16 +798,25 @@ impl SourceControl {
         theme: &Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let mut row = Toolbar::new("source-control-actions")
+        // One action row, not a toolbar: every control shares the right edge
+        // and the touch-target height, so Stage All lines up with Load PR and
+        // Compare instead of hanging shorter off the message field.
+        let mut row = div()
+            .id("source-control-actions")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
             .gap(px(theme.space_2()))
             .px(px(theme.space_4()))
             .pt(px(theme.space_3()))
-            .pb(px(0.0))
-            .content(
+            .child(
                 Button::new("source-control-stage-all")
                     .debug_selector(|| "source-control-stage-all".to_string())
                     .secondary()
                     .label("Stage All")
+                    .h(px(TOUCH_TARGET_PX))
+                    .min_h(px(TOUCH_TARGET_PX))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let (path, body) = action_request(
                             PrimaryAction::StageAll,
@@ -817,11 +837,13 @@ impl SourceControl {
             action,
             PrimaryAction::None | PrimaryAction::StageAll | PrimaryAction::CreatePr
         ) {
-            row = row.content(
+            row = row.child(
                 Button::new("source-control-primary")
                     .debug_selector(|| "source-control-primary".to_string())
                     .primary()
                     .label(action.label())
+                    .h(px(TOUCH_TARGET_PX))
+                    .min_h(px(TOUCH_TARGET_PX))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let action = this.primary_action(cx);
                         let (base, title, body) = this.pr_values(cx);
@@ -1059,12 +1081,9 @@ impl SourceControl {
                     .flex_row()
                     .items_center()
                     .gap(px(theme.space_2()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(FormField::label("").control(Input::new(&self.compare_base))),
-                    )
+                    .child(div().flex_1().min_w(px(0.0)).child(
+                        FormField::label("").control(field_input(&self.compare_base, theme)),
+                    ))
                     .child(
                         Button::new("source-control-compare-button")
                             .debug_selector(|| "source-control-compare-button".to_string())
@@ -1266,8 +1285,6 @@ impl SourceControl {
         for entry in &status.entries {
             let path = entry.path.clone();
             let area = entry.area;
-            let mark = entry.status.mark();
-            let mark_color = entry.status.mark_color(theme);
             let counts = count_label(entry);
             let selected = self.changes.read(cx).selected_path() == Some(path.as_str());
             list = list.child(
@@ -1283,12 +1300,7 @@ impl SourceControl {
                 })
                 .test_support()
                 .selected(selected)
-                .leading(
-                    div()
-                        .w(px(14.0))
-                        .text_color(mark_color)
-                        .child(mark.to_string()),
-                )
+                .leading(status_mark(entry.status, theme))
                 .title(path.clone())
                 .trailing(
                     div()

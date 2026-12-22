@@ -15,8 +15,7 @@ use gpui_kit::base::component_traits::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::{Icon, IconName, Sizable, ThemeStyled};
-use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
 use gpui_kit::{
     div, px, App, Context, FocusHandle, ImageFormat, IntoElement, KeyDownEvent, MouseButton,
@@ -2075,11 +2074,18 @@ impl Render for Composer {
                 )
             });
 
+        // One hairline, not the kit's 3px half-opacity ring: the ring is the
+        // heaviest line on a light screen and all but vanishes on the dark
+        // ground. A neutral edge that steps up on focus reads in both themes.
+        let focused = self.focus_handle.is_focused(window);
         let input = div()
             .id("composer-input")
             .debug_selector(|| "composer-input".to_string())
-            .when(self.focus_handle.is_focused(window), |el| {
-                el.focus_ring_style(window, cx)
+            .border_1()
+            .border_color(if focused {
+                theme.text_dim
+            } else {
+                theme.border_subtle()
             })
             .flex()
             .flex_col()
