@@ -658,3 +658,104 @@ crate::orion_test!(
         });
     }
 );
+
+crate::orion_test!(
+    fn the_changes_lens_at_1100_gives_the_diff_the_room_the_files_reader_leaves(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::files_entities::{RepoDiffFileList, RepoDiffFilePatch};
+        use crate::shell_model::{
+            CHANGES_LIST_WIDTH_DEFAULT, READER_WIDTH_MIN, SPLITTER_WIDTH_PX, TREE_WIDTH_DEFAULT,
+        };
+
+        let path = "crates/orion-ui/src/review_pane.rs";
+        let file = json!({
+            "path": path, "old_path": null, "status": "modified",
+            "additions": 2, "deletions": 1, "binary": null,
+        });
+        let repository = json!({
+            "root": "C:/work/orion", "branch": "main",
+            "head": "4c1f0d2e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+            "detached": false, "unborn": false,
+        });
+        let list = RepoDiffFileList::parse(&json!({
+            "repository": repository,
+            "scope": "workspace", "base": null, "head": null,
+            "files": [file], "total": 1, "truncated": false,
+        }))
+        .expect("list");
+        let patch = RepoDiffFilePatch::parse(&json!({
+            "repository": repository,
+            "scope": "workspace", "base": null, "head": null,
+            "file": file,
+            "patch": "@@ -1,2 +1,2 @@\n-old\n+new\n same\n",
+            "unavailable": null, "truncated": false,
+        }))
+        .expect("patch");
+
+        let fixture = Arc::new(ShellFixture::new().with_attached_pane("p1"));
+        let runtime: Arc<dyn Runtime> = fixture;
+        // 1100 wide: below the review-column breakpoint, so the classic layout
+        // paints the Files surface beside the Changes surface.
+        let window = cx.open_window(size(px(1100.0), px(800.0)), |window, cx| {
+            OrionApp::with_runtime(window, cx, runtime, None)
+        });
+        let root = window.root(cx).expect("the shell window");
+        let handle: gpui_kit::AnyWindowHandle = window.into();
+        cx.update_window(handle, |_, _, app| {
+            root.update(app, |app, cx| {
+                app.set_lens_for_test(Lens::Changes, cx);
+                let changes = app.changes_view_for_test().clone();
+                changes.update(cx, |view, _cx| {
+                    view.apply_list(list);
+                    view.apply_patch(patch);
+                });
+            });
+        })
+        .expect("the window");
+        let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+        let _ = cx.update_window(handle, |_, window, cx| window.render_frame(cx));
+
+        let bounds = |cx: &mut gpui_kit::TestAppContext, selector: &'static str| {
+            cx.update_window(handle, |_, window, _| {
+                window.try_find(selector).map(|snap| snap.bounds())
+            })
+            .expect("the window")
+        };
+
+        // The Files reader has nothing open, so it is folded away: the tree is
+        // the whole Files surface instead of a column of blank reader beside it.
+        let tree = bounds(cx, "files-left").expect("the Files tree column");
+        assert_eq!(
+            tree.size.width,
+            px(TREE_WIDTH_DEFAULT),
+            "the tree is the whole Files surface"
+        );
+        assert!(
+            bounds(cx, "files-right").is_none(),
+            "the empty reader takes no column"
+        );
+
+        // The Changes surface splits its room between the list and the diff,
+        // and the diff keeps a readable body.
+        let changes = bounds(cx, "changes-view").expect("the Changes surface");
+        let list = bounds(cx, "changes-file-list").expect("the file list");
+        let diff = bounds(cx, "changes-diff").expect("the diff");
+        assert_eq!(
+            list.size.width,
+            px(CHANGES_LIST_WIDTH_DEFAULT),
+            "the file list gets its own width"
+        );
+        assert!(
+            diff.size.width >= px(READER_WIDTH_MIN),
+            "the diff keeps its readable minimum at 1100 (got {})",
+            diff.size.width
+        );
+        assert_eq!(
+            f32::from(list.size.width) + f32::from(diff.size.width) + SPLITTER_WIDTH_PX,
+            f32::from(changes.size.width),
+            "the list, the splitter and the diff are the whole Changes surface"
+        );
+    }
+);

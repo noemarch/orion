@@ -8,7 +8,7 @@ use crate::settings::KeyBarExtras;
 use crate::shell_model::{
     cycle_lens, effective_conversation_width, panel_row_chrome, reference_layout_in,
     review_column_visible_for_terminal, sidebar_visible, RightColumnMode, ShellLayout,
-    FILES_SURFACE_WIDTH_WIDE,
+    FILES_SURFACE_WIDTH_WIDE, TREE_WIDTH_DEFAULT,
 };
 use crate::sidebar::{focus_search, FocusSidebarSearch};
 use crate::theme::{Theme, TOUCH_TARGET_PX};
@@ -218,11 +218,16 @@ impl Render for OrionApp {
                     // In the classic layout both surfaces are cramped. Files
                     // takes at most its design width and at most 52% of the
                     // room, so the diff reader keeps the larger share instead
-                    // of being the narrowest column.
+                    // of being the narrowest column. With nothing open in the
+                    // Files reader it is folded away, so Files asks only for
+                    // its tree and the diff gets the rest.
+                    let files_reader_open = self.file_tree.read(cx).reader_has_file(cx);
                     let files_room = if layout.rail {
                         main_room
-                    } else {
+                    } else if files_reader_open {
                         FILES_SURFACE_WIDTH_WIDE.min(main_room * 0.52)
+                    } else {
+                        TREE_WIDTH_DEFAULT.min(main_room * 0.52)
                     };
                     let changes_room = if layout.rail {
                         main_room
@@ -294,10 +299,15 @@ impl Render for OrionApp {
                         let split_room =
                             (window_w - sidebar_w - panel_row_chrome(&Theme::current())).max(0.0)
                                 / 2.0;
+                        // Same width rule as the main canvas: the empty Files
+                        // reader folds away, so Files asks only for its tree.
+                        let files_reader_open = self.split_file_tree.read(cx).reader_has_file(cx);
                         let files_room = if layout.rail {
                             split_room
-                        } else {
+                        } else if files_reader_open {
                             FILES_SURFACE_WIDTH_WIDE.min(split_room * 0.52)
+                        } else {
+                            TREE_WIDTH_DEFAULT.min(split_room * 0.52)
                         };
                         let changes_room = if layout.rail {
                             split_room

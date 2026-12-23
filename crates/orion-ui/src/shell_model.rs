@@ -92,6 +92,11 @@ pub const TREE_WIDTH_MIN: f32 = 140.0;
 pub const READER_WIDTH_MIN: f32 = 240.0;
 /// The tree's width before the reader drags the splitter (px).
 pub const TREE_WIDTH_DEFAULT: f32 = 212.0;
+/// The Changes file list's width before the reader drags the splitter (px).
+/// Wider than the Files tree: a row carries a repository path, a status mark
+/// and its line counts, and the measured path text alone is ~245px at the
+/// secondary UI size.
+pub const CHANGES_LIST_WIDTH_DEFAULT: f32 = 300.0;
 /// The splitter's own column width (px). One definition for every split view,
 /// so a drag on one lens costs the same as a drag on another.
 pub const SPLITTER_WIDTH_PX: f32 = 8.0;

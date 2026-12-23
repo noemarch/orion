@@ -29,9 +29,10 @@
 use crate::files_entities::{
     url_encode, RepoDiffFile, RepoDiffFileList, RepoDiffFilePatch, RepoDiffScope, RepoDiffStatus,
 };
-use crate::shell_model::{clamp_tree_width, SPLITTER_WIDTH_PX, TREE_WIDTH_DEFAULT};
+use crate::shell_model::{clamp_tree_width, CHANGES_LIST_WIDTH_DEFAULT, SPLITTER_WIDTH_PX};
 use crate::theme::{scaled_icon_size, Theme, TOUCH_TARGET_PX};
 use crate::widgets::{EmptyState, FormField, Segment, Segmented};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -652,7 +653,7 @@ impl ChangesView {
     /// clamped so the diff keeps its minimum.
     fn effective_list_width(&self) -> f32 {
         clamp_tree_width(
-            self.list_width.unwrap_or(TREE_WIDTH_DEFAULT),
+            self.list_width.unwrap_or(CHANGES_LIST_WIDTH_DEFAULT),
             self.available_width,
         )
     }
@@ -1039,6 +1040,7 @@ impl Render for ChangesView {
         let mut root = div()
             .id("changes-view")
             .debug_selector(|| "changes-view".to_string())
+            .test_support()
             .when(self.focus_handle.is_focused(window), |el| {
                 el.focus_ring_style(window, cx)
             })
@@ -1145,11 +1147,25 @@ impl Render for ChangesView {
                     .iter()
                     .filter(|f| matches!(f.status, RepoDiffStatus::Deleted))
                     .count();
-                format!(
-                    "{} file(s) · {added} added · {modified} modified · {deleted} deleted{}",
-                    total,
-                    if list.truncated { " (truncated)" } else { "" }
-                )
+                // Only the counts that exist: zeroes are noise in a narrow
+                // column, and dropping them keeps the line from wrapping.
+                let mut parts = vec![format!(
+                    "{total} {}",
+                    if total == 1 { "file" } else { "files" }
+                )];
+                for (count, label) in [
+                    (added, "added"),
+                    (modified, "modified"),
+                    (deleted, "deleted"),
+                ] {
+                    if count > 0 {
+                        parts.push(format!("{count} {label}"));
+                    }
+                }
+                if list.truncated {
+                    parts.push("truncated".to_string());
+                }
+                parts.join(" · ")
             }
             None => "Loading…".to_string(),
         };
@@ -1158,6 +1174,7 @@ impl Render for ChangesView {
                 .id(self.next_row_id())
                 .px_3()
                 .py_1()
+                .truncate()
                 .text_size(px(Theme::current().font_ui_caption()))
                 .text_color(Theme::current().text_dim)
                 .child(header),
@@ -1260,6 +1277,7 @@ impl Render for ChangesView {
             div()
                 .id("changes-file-list")
                 .debug_selector(|| "changes-file-list".to_string())
+                .test_support()
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
@@ -1313,6 +1331,7 @@ impl Render for ChangesView {
         let mut patch_column = div()
             .id("changes-diff")
             .debug_selector(|| "changes-diff".to_string())
+            .test_support()
             .flex()
             .flex_col()
             .flex_1()
@@ -1336,28 +1355,47 @@ impl Render for ChangesView {
                     // Code is never character-wrapped: each line keeps its full
                     // width and the patch column scrolls horizontally instead,
                     // so a token like `Panel::new("review-pane")` stays intact.
-                    // `items_start` stops the column from stretching a row to
-                    // the viewport, which is what lets the row keep its width.
-                    let mut patch_lines = div()
-                        .id(self.next_row_id())
+                    // The rows are the scroll container's own children (not a
+                    // nested column): the scroll's content width is measured
+                    // from its direct children, so only this shape gives the
+                    // horizontal overflow a real extent to scroll and a thumb
+                    // for the scrollbar. `items_start` stops the rows from
+                    // stretching to the viewport.
+                    let mut patch_rows = div()
+                        .id("changes-patch-scroll")
+                        .debug_selector(|| "changes-patch-scroll".to_string())
                         .flex()
                         .flex_col()
                         .items_start()
-                        .px_3();
+                        .size_full()
+                        .overflow_y_scroll()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.patch_scroll)
+                        // The right padding is the scroll's end stop: fully
+                        // scrolled, the last character sits off the edge, not
+                        // under it.
+                        .pl(px(theme.space_3()))
+                        .pr(px(theme.space_3()));
                     for line in diff {
                         let shown = if line.text.is_empty() {
                             " ".to_string()
                         } else {
                             line.text.clone()
                         };
-                        patch_lines = patch_lines.child(
+                        // Git headers and `@@` strips carry no line numbers:
+                        // the two empty gutters would only cost the widest
+                        // lines their room, so only numbered lines reserve them.
+                        let numbered = !matches!(line.kind, PatchKind::Header | PatchKind::Hunk);
+                        patch_rows = patch_rows.child(
                             div()
                                 .id(self.next_row_id())
                                 .flex()
                                 .flex_row()
                                 .flex_none()
-                                .child(diff_gutter(line.old_no, None, &theme))
-                                .child(diff_gutter(line.new_no, None, &theme))
+                                .when(numbered, |row| {
+                                    row.child(diff_gutter(line.old_no, None, &theme))
+                                        .child(diff_gutter(line.new_no, None, &theme))
+                                })
                                 .child(
                                     div()
                                         .debug_selector(|| "changes-patch-line".to_string())
@@ -1376,15 +1414,21 @@ impl Render for ChangesView {
                     }
                     patch_column = patch_column.child(
                         div()
-                            .id("changes-patch-scroll")
-                            .debug_selector(|| "changes-patch-scroll".to_string())
+                            .relative()
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .overflow_x_scroll()
-                            .track_scroll(&self.patch_scroll)
-                            .child(patch_lines),
+                            .child(patch_rows)
+                            // The scroll's own affordance: the thumb only shows
+                            // when the patch really overflows, so a clipped line
+                            // reads as scrollable instead of cut.
+                            .child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::new(&self.patch_scroll)
+                                        .id("changes-patch-scrollbar")
+                                        .mode(ScrollbarMode::Always),
+                                ),
+                            ),
                     );
                 } else {
                     let reason = patch
@@ -1612,7 +1656,7 @@ mod tests {
                 view.update(app, |v, _cx| {
                     // Plenty of room: the default passes through.
                     v.set_available_width(640.0);
-                    assert_eq!(v.effective_list_width(), TREE_WIDTH_DEFAULT);
+                    assert_eq!(v.effective_list_width(), CHANGES_LIST_WIDTH_DEFAULT);
                     // Too small a request: the list keeps its own minimum.
                     v.list_width = Some(10.0);
                     assert_eq!(v.effective_list_width(), TREE_WIDTH_MIN);
@@ -2167,6 +2211,13 @@ mod tests {
                 line.size.width,
                 scroll.size.width
             );
+            // The scrollbar rides the same handle: a real horizontal extent is
+            // what gives it a thumb to draw, so the cut line reads as scrollable.
+            let max = cx.update(|_window, app| view.read(app).patch_scroll.max_offset());
+            assert!(
+                max.x > px(0.0),
+                "the patch overflows horizontally, so the scrollbar has a thumb ({max:?})"
+            );
         }
     );
 
@@ -2188,13 +2239,13 @@ mod tests {
                 .expect("the file list at 1280");
             assert_eq!(
                 list.size.width,
-                px(TREE_WIDTH_DEFAULT),
+                px(CHANGES_LIST_WIDTH_DEFAULT),
                 "the default list width holds"
             );
             let diff = cx.debug_bounds("changes-diff").expect("the diff at 1280");
             assert_eq!(
                 diff.size.width,
-                px(640.0 - TREE_WIDTH_DEFAULT - SPLITTER_WIDTH_PX),
+                px(640.0 - CHANGES_LIST_WIDTH_DEFAULT - SPLITTER_WIDTH_PX),
                 "the diff takes the room the list does not need"
             );
             assert!(
@@ -2216,7 +2267,7 @@ mod tests {
                 .expect("the file list at 800");
             assert_eq!(
                 list.size.width,
-                px(TREE_WIDTH_DEFAULT),
+                px(CHANGES_LIST_WIDTH_DEFAULT),
                 "the default list width holds at the narrow breakpoint"
             );
             let diff = cx.debug_bounds("changes-diff").expect("the diff at 800");
@@ -2251,7 +2302,7 @@ mod tests {
             let before = cx.debug_bounds("changes-file-list").expect("the file list");
             assert_eq!(
                 before.size.width,
-                px(TREE_WIDTH_DEFAULT),
+                px(CHANGES_LIST_WIDTH_DEFAULT),
                 "the list starts at its default"
             );
 
@@ -2293,13 +2344,13 @@ mod tests {
             let after = cx.debug_bounds("changes-file-list").expect("the file list");
             assert_eq!(
                 after.size.width,
-                px(TREE_WIDTH_DEFAULT - 60.0),
+                px(CHANGES_LIST_WIDTH_DEFAULT - 60.0),
                 "the drag made the list 60px narrower"
             );
             let diff = cx.debug_bounds("changes-diff").expect("the diff");
             assert_eq!(
                 diff.size.width,
-                px(640.0 - (TREE_WIDTH_DEFAULT - 60.0) - SPLITTER_WIDTH_PX),
+                px(640.0 - (CHANGES_LIST_WIDTH_DEFAULT - 60.0) - SPLITTER_WIDTH_PX),
                 "the diff took the room"
             );
         }

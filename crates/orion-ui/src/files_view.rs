@@ -501,6 +501,13 @@ impl FileTree {
         &self.file_reader
     }
 
+    /// Whether the reader beside the tree has a file open. The reader's
+    /// column only earns its width when it has something to show: with
+    /// nothing open it is folded away and the tree takes the whole surface.
+    pub fn reader_has_file(&self, cx: &App) -> bool {
+        self.file_reader.read(cx).path().is_some()
+    }
+
     /// The tree column's content: the root label, the failure (with a Retry),
     /// and the expandable rows in a scroll container.
     fn render_tree(&mut self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -720,6 +727,7 @@ impl Render for FileTree {
         self.row_seq = 0;
         let theme = Theme::current();
         let tree = self.render_tree(window, cx);
+        let reader_open = self.reader_has_file(cx);
         let tree_width = self.effective_tree_width();
 
         let mut surface = div()
@@ -739,20 +747,25 @@ impl Render for FileTree {
                 div()
                     .id("files-left")
                     .debug_selector(|| "files-left".to_string())
+                    .test_support()
                     .flex()
                     .flex_col()
-                    // The tree takes the width the reader dragged (or the
-                    // default), clamped so the reader beside it keeps a body
-                    // instead of being squeezed to nothing (issue #13).
-                    .w(px(tree_width))
-                    .flex_shrink_0()
+                    // With a file open the tree takes the width the reader
+                    // dragged (or the default), clamped so the reader beside it
+                    // keeps a body instead of being squeezed to nothing (issue
+                    // #13). With nothing open the reader is folded away and the
+                    // tree is the whole surface.
+                    .when(reader_open, |el| el.w(px(tree_width)).flex_shrink_0())
+                    .when(!reader_open, |el| el.flex_1().min_w(px(0.0)))
                     .child(tree),
-            )
+            );
+
+        if reader_open {
             // The splitter keeps its 8px layout column so the reader's minimum
             // still holds; the drag handlers live on a 44px transparent hit
             // area centred on the hairline. The visible line stays thin while
             // the touch target meets TOUCH_TARGET_PX.
-            .child(
+            surface = surface.child(
                 div()
                     .relative()
                     .w(px(SPLITTER_WIDTH_PX))
@@ -788,17 +801,19 @@ impl Render for FileTree {
                                 }),
                             ),
                     ),
-            )
-            .child(
+            );
+            surface = surface.child(
                 div()
                     .id("files-right")
                     .debug_selector(|| "files-right".to_string())
+                    .test_support()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w(px(0.0))
                     .child(self.file_reader.clone()),
             );
+        }
 
         // While the reader holds the splitter, a layer over the whole surface
         // tracks the pointer. The handle is eight pixels wide, and gpui only
@@ -857,6 +872,16 @@ mod tests {
         .expect("parse")
     }
 
+    /// Put a file in the reader, the way a click in the tree does, so the
+    /// surface renders its split instead of the tree alone.
+    fn open_reader_file(view: &Entity<FileTree>, cx: &mut gpui_kit::VisualTestContext) {
+        cx.update(|_window, app| {
+            view.update(app, |view, cx| {
+                view.open_file("/proj/main.rs".to_string(), cx)
+            });
+        });
+    }
+
     // The old fixed-column test, rewritten for the split: `files-left` is
     // the tree's own column now, so its width is the tree's width (the
     // reader's drag, or the default), not the shell's — and the reader
@@ -865,6 +890,7 @@ mod tests {
         fn the_reader_keeps_a_body_beside_the_tree(cx: &mut gpui_kit::TestAppContext) {
             let cx = cx.add_empty_window();
             let view = cx.update(|_window, app| app.new(FileTree::new));
+            open_reader_file(&view, cx);
 
             // The app gives the surface its own column; the tree takes its
             // default width and the reader keeps the rest.
@@ -892,9 +918,59 @@ mod tests {
     );
 
     crate::orion_test!(
+        fn an_empty_reader_folds_away_and_the_tree_takes_the_surface(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|_window, app| app.new(FileTree::new));
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, cx| {
+                view.update(cx, |v, _cx| v.set_available_width(FILES_SURFACE_WIDTH_WIDE));
+                div()
+                    .w(px(FILES_SURFACE_WIDTH_WIDE))
+                    .h_full()
+                    .child(view.clone().into_any_element())
+            });
+
+            let surface = cx.debug_bounds("files-surface").expect("the surface");
+            let tree = cx.debug_bounds("files-left").expect("the tree column");
+            assert_eq!(
+                tree.size.width, surface.size.width,
+                "with nothing open the tree is the whole surface"
+            );
+            assert!(
+                cx.debug_bounds("files-right").is_none(),
+                "the empty reader takes no column"
+            );
+            assert!(
+                cx.debug_bounds("files-splitter").is_none(),
+                "nothing open means nothing to split"
+            );
+
+            // The reader returns with a file open, and the split with it.
+            open_reader_file(&view, cx);
+            cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, cx| {
+                view.update(cx, |v, _cx| v.set_available_width(FILES_SURFACE_WIDTH_WIDE));
+                div()
+                    .w(px(FILES_SURFACE_WIDTH_WIDE))
+                    .h_full()
+                    .child(view.clone().into_any_element())
+            });
+            assert!(
+                cx.debug_bounds("files-right").is_some(),
+                "the reader returns when a file opens"
+            );
+            assert!(
+                cx.debug_bounds("files-splitter").is_some(),
+                "the split returns with the reader"
+            );
+        }
+    );
+
+    crate::orion_test!(
         fn the_files_surface_shows_the_tree_and_reader(cx: &mut gpui_kit::TestAppContext) {
             let cx = cx.add_empty_window();
             let view = cx.update(|_window, app| app.new(FileTree::new));
+            open_reader_file(&view, cx);
             cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, cx| {
                 view.update(cx, |v, _cx| v.set_available_width(FILES_SURFACE_WIDTH_WIDE));
                 div()
@@ -1062,6 +1138,7 @@ mod tests {
         fn the_tree_and_reader_split_drags(cx: &mut gpui_kit::TestAppContext) {
             let cx = cx.add_empty_window();
             let view = cx.update(|_window, app| app.new(FileTree::new));
+            open_reader_file(&view, cx);
             cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, cx| {
                 view.update(cx, |v, _cx| v.set_available_width(FILES_SURFACE_WIDTH_WIDE));
                 div()
@@ -1141,6 +1218,7 @@ mod tests {
         fn the_splitter_hit_area_is_a_44px_touch_target(cx: &mut gpui_kit::TestAppContext) {
             let cx = cx.add_empty_window();
             let view = cx.update(|_window, app| app.new(FileTree::new));
+            open_reader_file(&view, cx);
             cx.draw(point(px(0.), px(0.)), size(px(1280.), px(800.)), |_, cx| {
                 view.update(cx, |v, _cx| v.set_available_width(FILES_SURFACE_WIDTH_WIDE));
                 div()
@@ -1172,6 +1250,7 @@ mod tests {
         ) {
             let cx = cx.add_empty_window();
             let view = cx.update(|_window, app| app.new(FileTree::new));
+            open_reader_file(&view, cx);
 
             // 1280px window: the app gives the surface 460px; the default split
             // leaves the reader exactly its minimum.
