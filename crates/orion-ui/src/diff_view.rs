@@ -1418,6 +1418,12 @@ impl Render for ChangesView {
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
+                            // The viewport ends one spacing step before the
+                            // panel border. The scrollbar overlay below is
+                            // inset to this same box, so its track follows.
+                            // Without it a long line is cut flush against the
+                            // edge and reads as broken instead of scrollable.
+                            .mr(px(theme.space_3()))
                             .child(patch_rows)
                             // The scroll's own affordance: the thumb only shows
                             // when the patch really overflows, so a clipped line
@@ -2217,6 +2223,40 @@ mod tests {
             assert!(
                 max.x > px(0.0),
                 "the patch overflows horizontally, so the scrollbar has a thumb ({max:?})"
+            );
+        }
+    );
+
+    crate::orion_test!(
+        fn the_patch_scroll_viewport_keeps_a_right_inset_from_the_panel_border(
+            cx: &mut gpui_kit::TestAppContext,
+        ) {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|_window, app| app.new(ChangesView::new));
+            let long = "x".repeat(200);
+            let patch = format!("@@ -1 +1 @@ {long}\n");
+            cx.draw(point(px(0.), px(0.)), size(px(400.), px(600.)), |_, cx| {
+                view.update(cx, |v, _cx| {
+                    v.set_available_width(400.0);
+                    v.apply_patch(
+                        RepoDiffFilePatch::parse(&patch_json("a.rs", Some(patch.as_str()), None))
+                            .expect("parse"),
+                    );
+                });
+                div().w(px(400.0)).h_full().child(view.clone())
+            });
+            let diff = cx.debug_bounds("changes-diff").expect("the diff column");
+            let scroll = cx
+                .debug_bounds("changes-patch-scroll")
+                .expect("the patch scroll container");
+            let inset = f32::from(diff.right() - scroll.right());
+            assert_eq!(
+                inset,
+                Theme::current().space_3(),
+                "the scroll viewport ends one spacing step before the panel border \
+                 (diff right {}, scroll right {})",
+                f32::from(diff.right()),
+                f32::from(scroll.right()),
             );
         }
     );
